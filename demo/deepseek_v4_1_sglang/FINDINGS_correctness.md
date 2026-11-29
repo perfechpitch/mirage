@@ -4533,3 +4533,52 @@ SIG 没有覆盖的东西，或者派生在图内引入了资源层面的副作�
 
 **给后续的规矩**：报"某配置算错"时必须写明**参考是什么**、**HOP 开没开**、**gate 开没开**、**warm-up 步数**。
 这四个参数在 12.59 这一段里每一个都曾经单独把结论翻转过一次。
+
+## 12.61 融合内核的 span 就是"最重那个 SM 的忙时"：**−557 µs 在桌上**，但 rebalancer 被计划表的编号挡住（2026-11-29）
+
+图（12.60）把 host 提交拿掉之后，剩下的时间几乎全是内核 span，所以下一刀必须落在 span 上。用 `--task-times`
+（`DSV41_FUSE_COSTS`，40 层、位置 31906 的每个 task 的 start/end/busy）算出来的数非常干净：
+
+```
+40 个融合层合计：sum(每个 SM 的忙时之和的最大值) = 3402 µs
+                sum(每个 SM 的平均忙时)         = 2845 µs
+                sum(内核自己的 span)            = 3415 µs
+平均每层：最重 SM 85.1 µs，平均 SM 71.1 µs，span 85.4 µs
+```
+
+**span == 最重 SM 的忙时**（3402 vs 3415，差 0.4%），也就是说层内没有"大家一起等一条依赖"的空转；那 20% 的
+SM 间不均衡就是全部的空隙。**把任务从最重 SM 挪到最轻 SM 的理论收益 = 3402 − 2845 = 557 µs/步**，占 span 的
+16%、占 3.93 ms 整步的 14% —— 比图那一跳（−263 µs）还大。
+
+**为什么不均衡**：融合层的计划表是"两个子层各自的 schedule 按 SM 下标直接拼接"（`_plan` 的 loop）。两个子层
+**各自内部**是均衡的，但拼起来不是：注意力那头拿到最重列表的 SM，MoE 那头也拿到了最重的（L2 的 SM 40-43 各背
+一个 38.9 µs 的 `gemm_fp8_tile`）。
+
+**rebalancer（`_balance`，append-only + 8 卡 `check_deadlock_free` 验证）现在的状态：动不了。**日志把原因钉住了：
+
+```
+[fuse] balance: 236 schedule entries are not this GPU's tasks:
+       act_quant x1 | gemm_fp8_tile x144 | gemm_tile x91
+       unknown pos [[0,1,0], [0,2,0], [0,3,0], [1,1,0], ...]  (y > 0)
+[fuse] balance: the per-GPU check rejects the plain plan; unknown sample [...]
+                 present per GPU [0, 0, 0, 0, 0, 0, 0, 0]
+```
+
+即：子层 schedule 里这些节点的 grid 有 y 轴（10×4），而融合图里同名节点的 `n.grid` 是 (10,1,1)，于是
+`gpu_tasks` 只产出 y=0 的 10 个位置，计划表里另外 30 个位置（y=1..3）**对不上任何 fused task id**。这 236/681
+个条目让 `check_deadlock_free` 收到的每卡任务表是空的（`present per GPU` 全是 0），连**原计划**都过不了校验，
+于是每一次试挪都被当成"会产生环"拒绝。
+
+**所以这不是"平衡后没收益"的测量，是"没测到"**——`_balance` 的 try/except 每次都回退到原计划，40 层的数
+（3.93 ms）就是原计划的数。**下一步（按顺序）**：
+
+1. 让 `merged` 里的 grid 真的落到节点上（`apply_grids`→`kn_graph.regrid` 之后 `n.grid` 仍是 (10,1,1)，说明
+   这些节点的 y 没被设进去——先查 regrid 对这些节点的规则，或者直接把子层 schedule 的 grid 写进计划并让
+   `gpu_tasks` 用计划里的 grid，而不是 `n.grid`）；
+2. 对齐之后先要求"原计划能过校验且 0 移动"（这一步本身就能证明编号对了），再放开移动；
+3. 4 层的 span 若从 345 µs 降到 ~290 µs，再跑 40 层 + 12.60 的全套证书。
+
+**顺手纠正一条我自己写过的读数**：`stage1 − stage0` 不是"等待生产者"的指标。`gemm_fp8_tile` 的
+`stage1 − stage0 ≈ busy`（例如 busy 38.9 µs、差 38.3 µs），说明 stage1 打的是**最后一级 load 落地**的时间戳，所以
+这个差就是任务本身的长度。上一条"MoE 的 task 在核内等 attention 的计数"的推论没有数据支持，本条以 task 忙时
+为准（span == max busy，也没有留下等待的余地）。

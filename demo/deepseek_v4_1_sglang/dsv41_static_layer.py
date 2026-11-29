@@ -1089,7 +1089,23 @@ def _balance(per_sm: list, tasks: list, nodes: list, groups: list, num_sms: int,
     lists = [[(e[0], tuple(e[1])) for e in q] for q in per_sm]
     unknown = {k for q in lists for k in q if k not in tid}   # not this GPU's tasks: kept in place, no cost model
     if unknown and os.environ.get("DSV41_FUSE_LOG"):
-        print(f"[fuse] balance: {len(unknown)} schedule entries are not this GPU's tasks (kept in place)", flush=True)
+        # (diagnostic only; must never change the plan -- the caller's try/except would fall back to the plain lists)
+        try:
+            import collections as _c
+            _u = sorted(unknown)
+            _per = _c.Counter(name[k[0]] for k in _u)
+            _g = {n.graph_idx: tuple(n.grid) for n in nodes}
+            _inv = {}
+            for _i, _nm in name.items():
+                _inv.setdefault(_nm, _i)
+            _have = _c.Counter(k[0] for k in tid)
+            print(f"[fuse] balance: {len(unknown)} entries are not this GPU's tasks: "
+                  + " | ".join(f"{nm} x{_per[nm]} grid={_g.get(_inv.get(nm))} have={_have.get(_inv.get(nm))}"
+                               for nm in _per)
+                  + f" | unknown pos {[list(k[1]) for k in _u[:8]]}"
+                  + f" | have pos {[list(k[1]) for k in tid if k[0] == _inv.get(list(_per)[0])][:8]}", flush=True)
+        except Exception as _e:   # a diagnostic must not cost the attempt
+            print(f"[fuse] balance: (diagnostic failed: {_e!r})", flush=True)
 
     def ok(ls):
         # compile_plan's own path, per GPU: lists_of_gpu maps the shared plan to that GPU's task ids (and raises on a
