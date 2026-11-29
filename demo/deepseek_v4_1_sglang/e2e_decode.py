@@ -960,11 +960,11 @@ def _sublayer(i: int) -> None:
 
 def _segment(lo: int, hi: int) -> None:
     for i in range(lo, hi + 1):
-        if EG_ON and EG_ASYNC and i > lo and i in EG_LAYERS:
-            # (FINDINGS 12.59.15, the diagnosis in progress) the multi-segment path derives X_EG between segments on
-            # the host; a segment that STARTS at an Engram layer gets it from the caller before this runs, so only
-            # the strictly-inner ones are derived here. A single-segment capture reaches neither, which is why it
-            # needed this at all.
+        if EG_ON and EG_ASYNC and i in EG_LAYERS:
+            # (FINDINGS 12.59.18) the derivation is device-side, so it belongs inside the graph wherever the layer is
+            # -- including at a segment's FIRST layer. Excluding that case (i > lo) is what made "a break just before
+            # an Engram layer, derivation still captured" unbuildable, i.e. it left seg3 and seg1 differing by two
+            # things at once instead of one.
             X_EG[0].copy_(eg_next_x(moe[i - 1], i, dev))
             _SX = X_EG
         _sublayer(i)
@@ -1230,7 +1230,7 @@ def step():
                 # variable under test (FINDINGS 12.59.18). (12.59.18) only an Engram layer's entry needs the
                 # re-derivation; a plain cut takes its entry from the previous hop's fixed buffers.
                 torch.cuda.synchronize(dev)
-                if EG_ON and lo in EG_LAYERS:
+                if (not EG_ASYNC) and EG_ON and lo in EG_LAYERS:
                     X_EG[0].copy_(eg_next_x(moe[lo - 1], lo, dev))
             _G[k].replay()
         return
