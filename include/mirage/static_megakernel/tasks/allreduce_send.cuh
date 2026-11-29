@@ -145,14 +145,20 @@ __device__ __forceinline__ void
 // (this task is their one reader: REARM, after the send)
 // TO_T (11-20, DSV41_ENGRAM=2): the rows into a graph tensor instead of the
 // exchange region: tmc its multicast address, trv its local one ([GPUS][T][W]
-// bf16, GPU g.rank's row at its place; one set: the tensor's reader re-arms it)
+// bf16, GPU g.rank's row at its place; the tensor's reader re-arms it).
+// gen_off (FINDINGS 12.59.6): the generation this store goes to, in bytes, the
+// caller's (gen % 3) * GPUS*T*W*2. The tensor is three generations long and a
+// store lands in exactly ONE of them: writing all three made the generation
+// index meaningless (a reader a step behind saw a NEWER value and its sentinel
+// never fired, so the drift was silent instead of caught).
 template <int NSLICE, int NSPLIT, int W, size_t OFF, bool TO_T = false>
 __device__ __forceinline__ void
     allreduce_send_slots_task(G const &g,
                               float const *src,
                               int x,
                               unsigned char *tmc = nullptr,
-                              unsigned char *trv = nullptr) {
+                              unsigned char *trv = nullptr,
+                              size_t gen_off = 0) {
   constexpr int C8 = W / 8;
   int const nb = T * C8, blo = (int)((long long)nb * x / NSLICE),
             bhi = (int)((long long)nb * (x + 1) / NSLICE);
@@ -201,12 +207,9 @@ __device__ __forceinline__ void
     if constexpr (AR_TWOSHOT) {
       ar_twoshot_send<W, OFF>(g, t, c, pack_bf16x8(p0, p1));
     } else if constexpr (TO_T) {
-      // (FINDINGS 12.59.6) the 3-generation kv: every store lands in all three generations, so a late reader on
-      // another rank (a generation behind) never waits on a wiped one, and its re-arm only touches its own.
-      auto const v = pack_bf16x8(p0, p1);
-      for (int gs = 0; gs < 3; gs++) {
-        push16_mc(tmc, trv, dst + (size_t)gs * ((size_t)GPUS * T * W * 2), v);
-      }
+      // (FINDINGS 12.59.6) one generation only: the reader polls (STEP_GEN % 3) and re-arms the generation it read,
+      // so a stale generation is caught by the sentinel instead of being read as a fresh value.
+      push16_mc(tmc, trv, gen_off + dst, pack_bf16x8(p0, p1));
     } else {
       push16(g, dst, pack_bf16x8(p0, p1));
     }
@@ -245,12 +248,20 @@ __device__ __forceinline__ void run_allreduce_send(Maps const &,
                       SRC::v[0] == COMBINE_SLOTS && SRC::v[2] == W &&
                       GROUP == 1 && !FX,
                   "allreduce_send into a tensor: a GEMM's K parts in slots");
+    // (FINDINGS 12.59.6) the generation, read on the device: params {5: flag, 6: the int32 counter's buffer slot}.
+    // Unset (older builds, the one-set demos): generation 0, what the tensor's view points at.
+    size_t gen_off = 0;
+    if constexpr (param_or<PARAMS, 5, 0>() == 1) {
+      int const *gp = buf_at<int const>(g, slot_at<BUF_SLOTS, PARAMS::v[6]>());
+      gen_off = (size_t)((unsigned)(*gp) % 3u) * (size_t)(GPUS * T * W * 2);
+    }
     allreduce_send_slots_task<SELF::x, SRC::y, W, 0, true>(
         g,
         buf_at<float const>(g, SRC::buf),
         tk.x,
         buf_at<unsigned char>(g, slot_at<BUF_SLOTS, 1>()),
-        buf_at<unsigned char>(g, slot_at<BUF_SLOTS, 2>()));
+        buf_at<unsigned char>(g, slot_at<BUF_SLOTS, 2>()),
+        gen_off);
     return;
   } else
   if constexpr (FX) {

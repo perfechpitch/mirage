@@ -3807,3 +3807,65 @@ step n+1 的 rank 用 `fill_` 把还在 step n 轮询的 peer 的 fragment 抹�
 
 3 代环因此第一次在"无 host barrier + PDL"下真的转起来了；它容忍 2 步的 rank 漂移，这正是它的价值。**下一步**
 才是 12.59.6 的 kv 单代写 + 隔代 re-arm（现在仍是 3 份广播写，代际隔离度为 0）。
+
+### 12.59.8 Engram kv 的单代写 + 隔代 re-arm：代际隔离度从 0 变成真的 2 步（2026-11-29）
+
+12.59.7 之后 kv 仍然是"每份数据广播写进 3 代"（`allreduce_send.cuh` 的 TO_T 分支跑 `for gs in 0..2`
+三个 `push16_mc`），读侧却按 `STEP_GEN % 3` 读某一代。两者凑在一起的效果是**代际索引什么都没选**：
+
+- 写侧 3 份 → 任何一代都有最新数据；
+- 读侧晚一步的 rank 读的是**更新的值**（不是脏值，是下一代的真值），哨兵 0xFF 永远等不到 → 不 hang，
+  但也永远不报错，漂移被静默吞掉。
+
+这正是 12.59.7 之后剩下的正确性漏洞：3 代环的意义是"用哨兵把漂移抓成 hang"，广播写把它变成了静默错值。
+
+**改法**（写侧一代、读侧读自己那一代）：`allreduce_send_slots_task` 多一个 `gen_off`，一处
+`push16_mc(tmc, trv, gen_off + dst, ...)`；`run_allreduce_send` 在 TO_T 分支读 params `{5: flag, 6: int32
+计数器的 buf slot}`，`gen_off = (*p % 3) * GPUS*T*W*2`。读侧 `engram_gate.cuh` 本来就用 `ten_set` 做同一件
+事、并 `rearm16` 自己读过的那一代，不动。
+
+计数器的接线（每层都要一致，否则写读错代）：
+
+| 位置 | 改动 |
+|---|---|
+| `StaticMegakernel.allreduce_send_layer` | 新 `gen=` 参数 → params 追加 `[1, len(slots)]`，slots 追加该 slot |
+| `moe/demo.py::engram_kv_nodes` | `genarg = dict(gen=...)`，`if "step_gen" in w`：TO_T 写侧和返回的内核内 gate 都带上 |
+| `moe/demo.py::engram_nodes` | 同上给内核内的 `engram_gate_layer` |
+| `dsv41_static_layer.StaticAttn/StaticMoE` | 新 `step_gen=`，落到 `w["step_gen"]`（`a()` 走 `attach_input`） |
+| `e2e_decode.py` | 构造时传 `STEP_GEN`（只在 Engram 层） |
+| `gate_demo.py` | 早已有 `if "step_gen" in w`，不用改 |
+
+**证据一：编译产物真的带了它**（`/tmp/kv1/rank2/attn0_t1/build/layer.cu`）：
+
+```
+static_mk::smem_allreduce_send<StaticNode<25,1,1,-1,-1>, StaticParams<3200,1,0,2,1,1,3>, StaticBufSlots<-1,27,28,29>, ...>
+static_host_init: "buf.29", "tensor step_gen 1 -1 0"
+```
+
+params[5]=1（flag）、params[6]=3（slot 3 就是 `step_gen`），且 TO_T 分支只剩一处 `push16_mc`。
+
+**证据二：运行时数代际（决定性）**。新诊断 `DSV41_E2E_KVGEN=1` 在结束时按代统计 0xFF 字节数。配置
+`--layers 1 --reps 1 --warmup 0`、`GATE_LAUNCH=0`（没有读侧，所以没有任何 re-arm 干扰）：只跑了 2 步
+（`step_gen 2`），结果是
+
+```
+kvgen L0: all-0xFF generations [True, False, False] at 0xFF bytes 51200/51200 68/51200 68/51200
+```
+
+**恰好两代被弄脏、第三代整代 51200/51200 全是哨兵** —— 一代一步。如果是 3 份广播写，**第一步**就会把三代全弄脏。
+（注意：`EG_KV[i][0]` 是只有一代大小的 view，越界切片返回空、会假报 0；必须用 keep-alive 的整块
+`EG_KV[i][1][0]`，诊断里有 assert 3n 字节。）
+
+**证据三：两条读侧路径都跑通，逐位幂等**（8 卡，位置 31906）：
+
+| 配置 | 结果 |
+|---|---|
+| `GATE=1 GATE_LAUNCH=1 GATE_REARM=1`（独立 gate kernel） | `sig step 2/3/4: same`，1.68 ms（594 tok/s） |
+| `GATE=0`（gate 在 MoE 内核里） | `sig step 2/3/4: same`，1.40 ms（713 tok/s） |
+
+精度不变：单代写与广播写落在**同一个值**上（都是本步写的那份），只是不再顺手污染另两代。
+
+**遗留（未修，单独记）**：开了 gate 之后 census 的形状是 key 区（每代 40960 B）全哨兵、value 区（10240 B）
+仍是数据，说明 `engram_gate.cuh` 那条 `vcnt`/`cnt_wait(vcnt, HC)` 两阶段 value re-arm 在某些代上没有走完。
+它和本节的"写几代"是两件事（kv4 无 gate 的测量已经把写侧隔离度钉死），但会让"没读过的代何时回到哨兵"不可预测，
+下一步单独查。

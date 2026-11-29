@@ -196,11 +196,14 @@ def engram_kv_nodes(mpk: StaticMegakernel, a, w: dict):
     mpk.act_quant_layer(input=a("eg_emb"), output=eg_q, poll="eg_tw" in w)
     eg_part = nt((T, W), f32, "eg_part")
     mpk.gemm_fp8_tile_layer(input=eg_q, weight=a("eg_wkv"), weight_scales=a("eg_wkv_scales"), output=eg_part)
+    # (FINDINGS 12.59.6) the 3-generation kv: the store lands in generation step_gen % 3, the one its reader polls.
+    # Only with step_gen in w -- the reader must agree, so both take it from the same dict.
+    genarg = dict(gen=a("step_gen")) if "step_gen" in w else {}
     if "eg_kv" in w:
-        mpk.allreduce_send_layer(input=eg_part, output=a("eg_kv"), num_tasks=EG_SEND, dest_mc=a("eg_kv_mc"))
+        mpk.allreduce_send_layer(input=eg_part, output=a("eg_kv"), num_tasks=EG_SEND, dest_mc=a("eg_kv_mc"), **genarg)
         return None
     eg_sent = nt((T, W), bf16, "eg_sent")   # (its buffer: [GPUs][T][W] in the exchange region)
-    mpk.allreduce_send_layer(input=eg_part, output=eg_sent, num_tasks=EG_SEND)
+    mpk.allreduce_send_layer(input=eg_part, output=eg_sent, num_tasks=EG_SEND, **genarg)
     return eg_sent
 
 
@@ -216,7 +219,9 @@ def engram_nodes(mpk: StaticMegakernel, a, w: dict, gate: bool = True) -> None:
     if not gate:   # (12.59.3) the gate runs in the next Engram layer's attention kernel, on the hop's streams/x
         return
     nx = {"pre": a("h_pre"), "gamma": a("eg_gamma"), "x": a("x_out")} if "eg_gamma" in w else {}   # (DSV41_EG_X=1)
-    mpk.engram_gate_layer(kv=kv, streams=a("streams_out"), weight=a("eg_qk"), output=a("streams_eg"), **nx)
+    # (FINDINGS 12.59.6) the reader's generation, the same counter engram_kv_nodes' store takes
+    genarg = dict(gen=a("step_gen")) if "step_gen" in w else {}
+    mpk.engram_gate_layer(kv=kv, streams=a("streams_out"), weight=a("eg_qk"), output=a("streams_eg"), **nx, **genarg)
     mpk.max_bufs = len(mpk._bufs)
 
 

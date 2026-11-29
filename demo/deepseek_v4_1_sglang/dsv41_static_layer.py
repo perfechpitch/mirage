@@ -570,7 +570,7 @@ _install_l2_prefetch(float(os.environ.get("DSV41_STATIC_PREFETCH_MB", "0") or 0)
 class StaticAttn(MhcMixin):
     def __init__(self, layer: int, ckpt: str, rank: int, tp: int, dev, out_root: str, max_pos: int, sources: Sources, pdl: bool,
                  exchange_pool: ExchangePool = None, tables: StepTables = None, mhc: bool = False, stats: bool = False,
-                 engram_kv: tuple = None, weights_from=None):
+                 engram_kv: tuple = None, weights_from=None, step_gen: torch.Tensor = None):
         """engram_kv (11-20, DSV41_ENGRAM=2): (kv view, multicast address[, Engram layer, default the next[, rows]]) of
         engram_kv_buffer: this kernel also computes that layer's Engram kv into it (moe_demo.engram_kv_nodes), for the gate in
         the MoE kernel before that layer. rows (DSV41_EG_ROWS=1): {emb: engram_emb_buffer's view, emb_mc: its multicast
@@ -609,6 +609,8 @@ class StaticAttn(MhcMixin):
             w.update(mhc_tensors(reader(ckpt), layer, "attn", f"layers.{layer}.ffn_norm.weight" if mhc else None, dev, stats,
                                  sw))
             os.environ["HC_DRY"] = os.environ.get("HC_DRY_ATTN", "0")
+        if step_gen is not None:   # (FINDINGS 12.59.6) the Engram kv's generation: this kernel writes it (allreduce_send
+            w["step_gen"] = step_gen   # TO_T) into generation step_gen % 3, the one the gate's reader polls
         out = os.path.join(out_root, f"rank{rank}", f"attn{layer}" + (f"_t{T}" if T != 8 else ""))   # (each T its own: its .so)
         flags = [f"-DSTATIC_PDL_TRIGGER={int(pdl)}"] + os.environ.get("DSV41_STATIC_FLAGS", "").split()
         # DSV41_STATIC_SERVING=0: the host reset path (static_launch memsets every buffer before each launch, and the
@@ -827,7 +829,7 @@ class StaticMoE(MhcMixin):
     def __init__(self, layer: int, ckpt: str, rank: int, tp: int, dev, out_root: str, pdl: bool,
                  exchange_pool: ExchangePool = None, mhc: bool = False, norm_next: bool = False, stats: bool = False,
                  engram: bool = False, gamma_name: str = None, engram_kv: torch.Tensor = None, head: bool = False,
-                 weights_from=None):
+                 weights_from=None, step_gen: torch.Tensor = None):
         """engram (11-20, DSV41_ENGRAM=1, with mHC and no next input): the next layer's Engram in this kernel after the post
         (moe_demo.engram_nodes); SGLang then takes R'' (hc_state) and skips its own (dsv41_static_hook). weights_from (11-21,
         DSV41_STATIC_T): the same layer of another T (StaticMoE of T = 8): its weight tensors (the expert bank too), not read
@@ -862,6 +864,8 @@ class StaticMoE(MhcMixin):
             assert mhc and norm_next, "the head in the MoE kernel: mHC's post computes its input (norm.weight)"
             hw = head_demo.head_tensors(read, tp, rank, dev, sw)
             w.update({k: hw[k] for k in ("head_w", "logits", "head_ids") if k in hw})
+        if step_gen is not None:   # (FINDINGS 12.59.6) the Engram kv's generation for the gate in this kernel
+            w["step_gen"] = step_gen
         out = os.path.join(out_root, f"rank{rank}", f"moe{layer}" + (f"_t{T}" if T != 8 else ""))
         flags = [f"-DSTATIC_PDL_TRIGGER={int(pdl)}"] + os.environ.get("DSV41_STATIC_FLAGS", "").split()
         # DSV41_STATIC_SERVING=0: the host reset path (static_launch memsets every buffer before each launch, and the

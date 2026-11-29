@@ -480,8 +480,11 @@ for L in range(a.layers):
         _kvv, _kvkeep, _kvmc = Lm.engram_kv_buffer(WORLD, dev, GROUP)
         EG_KV[L] = (_kvv, _kvkeep, _kvmc)
         _egattn = (_kvv, _kvmc, L + 1)
+    # (FINDINGS 12.59.6) the Engram kv's generation: the attention kernel writes it, the gate reads it, both on the
+    # device (% 3). Only the Engram layers: a layer with no kv has nothing to index.
     sa = Lm.StaticAttn(L, a.checkpoint, RANK, WORLD, dev, a.out, pos + 8, sources, _pdl_l, pool, None,
-                       mhc=MHC, stats=False, engram_kv=_egattn, weights_from=None)
+                       mhc=MHC, stats=False, engram_kv=_egattn, weights_from=None,
+                       step_gen=(STEP_GEN if (_egattn is not None or L in EG_HOST) else None))
     if TABLES is not None:
         shared = {k: v for k, v in TABLES.items() if k in sa.w}
         if len(shared) == len(TABLES):
@@ -500,7 +503,8 @@ for L in range(a.layers):
     en = bool(EG_ON and L in EG_HOST) and not _noeng
     sm = Lm.StaticMoE(L, a.checkpoint, RANK, WORLD, dev, a.out, _pdl_l, pool, norm_next=not en,
                       mhc=MHC, stats=False, engram=en, gamma_name="norm.weight" if head else None,
-                      engram_kv=(EG_KV[L][0] if (_egattn is not None and not _noeng) else None), head=head)
+                      engram_kv=(EG_KV[L][0] if (_egattn is not None and not _noeng) else None), head=head,
+                      step_gen=(STEP_GEN if (L in EG_HOST and not _noeng) else None))
     moe.append(sm)
     os.environ["DSV41_STATIC_TPB"] = _tpb_prev
     log(f"L{L} {variants[L]}: attn+MoE built, {(time.perf_counter() - t0) / 60:.1f} min, "
@@ -1652,6 +1656,26 @@ if _prof is not None:
         st.print_stats(25)
 log(f"{a.layers} layers at position {pos}: median step {med:.1f} us = {med / 1000:.2f} ms "
     f"(p10 {evs[len(evs) // 10]:.1f}, p90 {evs[9 * len(evs) // 10]:.1f}); {1e6 / med:.0f} tok/s")
+if EG_ON and os.environ.get("DSV41_E2E_KVGEN", "0") != "0":
+    # (FINDINGS 12.59.6) diagnosis: the kv's generation isolation, counted rather than argued. A single-generation write
+    # dirties ONE generation per step, so the count of dirty generations equals the steps taken (up to 3) and a generation
+    # never written stays exactly all 0xFF. A three-generation write dirties all three on the FIRST step, which is why the
+    # index selected nothing and a reader a step behind read a NEWER value with no sentinel left to catch it.
+    # Measure with DSV41_E2E_GATE_LAUNCH=0 (no reader, so nothing re-arms) and --warmup 0. Prints per host layer, rank 0.
+    torch.cuda.synchronize(dev)
+    for _hl in sorted(EG_HOST):
+        if _hl >= a.layers or _hl not in EG_KV:
+            continue
+        _kv = EG_KV[_hl][0]                       # [TP*T, W] bf16: generation 0's view of a 3-generation allocation
+        _n = _kv.numel() * 2
+        _flat = EG_KV[_hl][1][0].view(torch.uint8).flatten()   # the allocation itself (3 generations; the view is 1)
+        assert _flat.numel() == 3 * _n, f"kv {_flat.numel()} bytes, expected 3 x {_n}"
+        _per = [int((_flat[_g * _n:(_g + 1) * _n] == 0xFF).sum()) for _g in range(3)]
+        if RANK == 0:
+            log(f"  kvgen L{_hl}: step_gen {int(STEP_GEN.item())} (= gen {int(STEP_GEN.item()) % 3} written last), "
+                f"all-0xFF generations {[c == _n for c in _per]} at 0xFF bytes "
+                + " ".join(f"{c}/{_n}" for c in _per)
+                + " -- single-generation writes: one generation dirtied per step, a never-written one stays 51200/51200")
 if RANK == 0:
     os.makedirs(a.out, exist_ok=True)
     json.dump({"row": row["id"], "pos": pos, "layers": a.layers, "tp": WORLD, "reps": a.reps,

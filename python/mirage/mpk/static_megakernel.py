@@ -1489,7 +1489,10 @@ class StaticMegakernel(PersistentKernel):
         block_dim: tuple = (256, 1, 1),
         dest_mc: DTensor = None,  # (11-20, DSV41_ENGRAM=2) with output a graph tensor [num_gpus T, W] bf16 (its local copy):
                                   # the rows go there instead of into the exchange region, through dest_mc (a graph tensor
-                                  # bound to its multicast address); one set, re-armed by its reader in another kernel
+                                  # bound to its multicast address); its reader re-arms it
+        gen: DTensor = None,      # (12.59.6) [1] int32, read on the device: the 3-generation kv's generation. The tensor
+                                  # is three generations long; with gen each store lands in exactly one, the one its
+                                  # reader polls. Without it every store goes to generation 0 (the demos' one set).
     ):
         """Task x: slice x of this GPU's partial sum (bf16) to every GPU, into this GPU's slot of the node's output (in the exchange
         region), once the input's producer is done (all its tasks, counted in its counter). params = [W, G, FX]. When the producer is
@@ -1532,9 +1535,15 @@ class StaticMegakernel(PersistentKernel):
         if dest_mc is not None:   # into a graph tensor (tasks/allreduce_send.cuh TO_T): params[4] = 1
             assert slots_src and not fx and output.dim(0) == GPUS * T, "allreduce_send into a tensor: a GEMM's K parts in slots"
             self._dtypes("allreduce_send_layer", dest_mc=(dest_mc, bfloat16))
+            _p = [W, 1, 0, 2 if fp8_slots else 0, 1]
+            _slots = [-1, self._tensor_slot(dest_mc), self._tensor_slot(output)]
+            if gen is not None:   # (12.59.6) params {5: flag, 6: the counter's slot}: one generation, not all three
+                self._dtypes("allreduce_send_layer", gen=(gen, int32))
+                assert gen.num_dims == 1 and gen.dim(0) == 1, "allreduce_send_layer: gen is the [1] int32 step counter"
+                _p += [1, len(_slots)]
+                _slots += [self._tensor_slot(gen)]
             self._add_node("allreduce_send", (num_tasks or p.grid[0] * p.grid[1] * p.grid[2], 1, 1), block_dim, [input, output],
-                           [(-1, -1, -1)] * 2, [W, 1, 0, 2 if fp8_slots else 0, 1],
-                           buf_slots=[-1, self._tensor_slot(dest_mc), self._tensor_slot(output)], cost_inputs=[0])
+                           [(-1, -1, -1)] * 2, _p, buf_slots=_slots, cost_inputs=[0])
             return
         self._add_node("allreduce_send", (num_tasks or p.grid[0] * p.grid[1] * p.grid[2], 1, 1), block_dim, [input, output],
                        [(-1, -1, -1)] * 2, [W, input.dim(0) // T, int(fx)] + ([2] if fp8_slots else []),
