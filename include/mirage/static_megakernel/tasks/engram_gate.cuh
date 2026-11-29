@@ -215,7 +215,10 @@ __device__ __forceinline__ void
         if (i == 0) {
 #pragma unroll 1
           for (int c8 = v; c8 < V; c8 += 256) {
-            rearm16(at(0, HC * H + 8 * c8));
+            // (FINDINGS 12.59.9) generation `set`, the one the value was READ from (line 110/134), NOT 0: re-arming 0
+            // left the generation this launch actually consumed dirty, so the census showed the key region fully
+            // re-armed (line 200 does use `set`) and the value region still holding data.
+            rearm16(at(set, HC * H + 8 * c8));
           }
         }
       }

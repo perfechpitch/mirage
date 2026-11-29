@@ -3869,3 +3869,44 @@ kvgen L0: all-0xFF generations [True, False, False] at 0xFF bytes 51200/51200 68
 仍是数据，说明 `engram_gate.cuh` 那条 `vcnt`/`cnt_wait(vcnt, HC)` 两阶段 value re-arm 在某些代上没有走完。
 它和本节的"写几代"是两件事（kv4 无 gate 的测量已经把写侧隔离度钉死），但会让"没读过的代何时回到哨兵"不可预测，
 下一步单独查。
+
+### 12.59.9 value 区的 re-arm 写错了代：`at(0, ...)` 应为 `at(set, ...)`（2026-11-29）
+
+12.59.8 的遗留，查清了，是一行字面量。
+
+**现象**：开了 gate 之后 `DSV41_E2E_KVGEN` 的形状很怪——key 区（每代 40960 B）**全哨兵**，value 区
+（每代 10240 B）**全是数据**，而且三代里只有第 0 代整代 51200/51200 干净。
+
+**根因**（`tasks/engram_gate.cuh`）：同一次读，两处 re-arm 用的代不同。
+
+```
+ 110|  val[j] = ld16_poll(at(set, HC * H + 8 * c8));        // 读：第 set 代
+ 200|  rearm16(at(set, i * H + 8 * c8));                    // key 的 re-arm：set（对）
+ 218|  rearm16(at(0,  HC * H + 8 * c8));                    // value 的 re-arm：0（错）
+```
+
+3 代 kv 落地时 `at()` 加了代际下标、key 那处跟着改了，value 这一处留下 `0` 的字面量（在这之前 `set` 恒为
+0，所以它一直是对的）。后果有两层：
+
+1. "没读过的代整代是哨兵"这个不变量不成立——本次真正消费的那一代，它的 value 区一直是脏的；
+2. 更糟的是下一步的读者会把那份**上上步的旧值**当成有效值（`valid16` 只查"不是全 0xFF"）——正是 12.59.8
+   在写侧消灭掉的静默漂移，在 value 区又冒了出来。
+
+**修复**：`at(0, ...)` → `at(set, ...)`，注释写明它必须和被读的那一代一致。
+
+**实测**（8 卡，位置 31906，1 层）：
+
+| 配置 | census | 步时 |
+|---|---|---|
+| 修复前（`GATE_LAUNCH=1 GATE_REARM=1`） | `[True, False, False]` 51200/51200, 40972, 40972 | 1.68 ms |
+| 修复后（同配置） | **`[True, True, True]` 51200/51200 三代** | **1.75 ms** |
+| 修复后（`GATE=0`，内核内 gate） | —（无 EG_KV） | 1.77 ms |
+
+三代全回到整代哨兵才是正确的稳态：每步写一代，gate 读完把那一代的 key 和 value 都补回 0xFF。`sig step
+2/3/4: same` 两边都保持。
+
+**一次测量污染（记下来防止再犯）**：上表 `GATE=0` 第一次测出 **21.71 ms**，看着像修复引入了 15× 回归。实际是
+机器上有别人的 `gpu_saturate.py`（8 卡 100%，`--seconds 120`）在跑，`nvidia-smi --query-compute-apps` 一看
+便知。等它结束原样重测就是 1.77 ms。而且 `GATE=0 + NO_MOE_POST=1` 下 `engram_nodes(gate=False)` 根本没建
+内核内 gate、`DSV41_E2E_GATE=0` 又没建独立 gate，**这个配置压根没人读 kv**，它不可能因为 value re-arm 变慢——
+这个自洽性检查当时就该拦住我。记录步时前先查 `--query-compute-apps`。
