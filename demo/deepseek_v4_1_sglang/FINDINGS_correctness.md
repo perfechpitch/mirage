@@ -4030,3 +4030,42 @@ all 2 attn + 2 moe x_out finite
 
 顺带记两个实现细节，重做时不用再踩：`buf_slots` 的下标要走 `slot_at<BUF_SLOTS, PARAMS::v[4]>()`（param 4 是
 槽位的**序号**，不是地址）；负零清洗是必需的，否则真值 −0.0 与"未落地"无法区分，会读出缺失的贡献。
+
+### 12.59.13 交换区从 2 套改成 3 代（CUDA graph 的前置）(2026-11-29)
+
+**为什么**：`DSV41_E2E_GRAPH`（整步图 replay）的实测是"单次 replay 逐位相同，第 2 次起分歧，首个分歧点
+`attn3.x_out`，且起点随 warmup 漂移"。`core.cuh` 自己的注释给出了机制：
+
+> 一个 peer 落后一个 launch 时，它的数据落在**另一套**，于是本 launch 读到的是它 launch n-2 的值——陈旧的，
+> 而且头几步从未写过
+
+关键在"**陈旧的，但不是哨兵**"：消费者会**静默接受**。2 套的安全边界是"rank 之间不超过一个 launch"，而这条
+边界**只由 `STATIC_TP_BARRIER` 保证**（注释原文：its own barrier at n+1 needed this rank at n+1: the drift
+stays at one launch）。**没有 TPB 的构建没有任何边界**——图 replay 恰恰把 host 的节流抽掉，正是这种构建。
+
+3 代之后，没人写过的那一代是 `0xFF`，消费者**等**而不是读旧值——**和 12.59.8（Engram kv 单代写）是同一个
+论证**，容差从"一个 launch 的漂移"变成"两个"。注意上限仍然是有限的：落后 3 个 launch 就会读回 n-3 那一代的
+真数据，所以它把"静默错值"的窗口从 1 推到 2，不是消除。
+
+**改动（刻意最小化）**：只有**跨 rank 的交换区**需要 3 代；`dbuf_par`（奇偶位）仍索引**本卡私有**的双缓冲
+（`par_bytes`、计数器、map slots 的 `ZQ`）——那些只有本 stream 能读写，peer 永远看不到，2 套（甚至 1 套）足够。
+所以新加一个 `egen` 专门给交换区，两者解耦：
+
+| 文件 | 改动 |
+|---|---|
+| `core.cuh` | `EXCHANGE_SETS = 3`；`__shared__ unsigned egen`；`rg_set()` 用 `egen * EXCHANGE_SET`；三处 launch 号读取点补 `egen = gen % EXCHANGE_SETS`；更新 3 处过期注释 |
+| `host.cuh` | 交换区的 `mc_alloc`/`dmalloc`/memset 从 `2 *` 改 `EXCHANGE_SETS *`；重置表循环 `< 2` 改 `< EXCHANGE_SETS` |
+| `engram_gate.cuh` | 删掉 `other = EXCHANGE_SET - set`（2 套专用的"另一套"技巧）；非 TEN 分支的 value re-arm 改成 `at(set, ...)`，与 12.59.6 的单代写一致 |
+| `static_megakernel.py` | 新增 `EXCHANGE_GENERATIONS = 3`；`exchange_region_bytes()` 用它（所有 demo 都走这一个入口，自动生效） |
+
+**验收**（8 卡，位置 31906，1 层，`GATE=1 GATE_LAUNCH=1 GATE_REARM=1 HOP=1 TPB=1 pdl 1`）：
+
+| 判据 | 结果 |
+|---|---|
+| 修改前 vs 修改后 logits | **逐位相同**，26023 个元素 0 处差异，argmax 都是 18 |
+| sig 步骤 2..22 | 全 `same` |
+| 步时（同参数 `--reps 20 --warmup 2`） | 2 套 **0.7435 ms** vs 3 代 **0.7269 ms**（−2.2%，p10 707.8 vs 699.6）→ 噪声内 |
+
+**一个差点报错的地方**：中间有一版测到 3 代 1.71 ms、2 套 1.05 ms，看着像"3 代快 30%"。实际是两次跑的
+`--reps`/`--warmup` 不同（5/1 vs 20/2），warmup 1 时第一步还没热（p90 3183 µs）。换成同参数后差 2%。**单层
+数字在这台机器上对 warmup 次数极其敏感，任何比较必须同参数。**

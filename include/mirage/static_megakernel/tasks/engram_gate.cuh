@@ -69,8 +69,7 @@ __device__ __forceinline__ void
                 "whole 8-column vectors, the value's quarters a thread each");
   __shared__ float red_eg[8][3]; // the warps' sums
   int const v = threadIdx.x, lane = v & 31, warp = v >> 5;
-  size_t const set = TEN ? ten_set : rg_set(),
-               other = TEN ? ten_set : (size_t)EXCHANGE_SET - set;
+  size_t const set = TEN ? ten_set : rg_set();
   unsigned char const *base = TEN ? kvt : g.rv + SOFF;
   auto at = [&](size_t s, int c) { // kv column c (a multiple of 8) of token t
     int const r = c / W;
@@ -299,9 +298,8 @@ __device__ __forceinline__ void
           }
         }
       }
-    } else if (REARM && real && v < VQ) { // quarter i of the value, the other
-                                          // set
-      rearm16(at(other, HC * H + 8 * (VQ * i + v)));
+    } else if (REARM && real && v < VQ) { // quarter i of the value; (12.59.13) the generation it was READ from
+      rearm16(at(set, HC * H + 8 * (VQ * i + v)));
     }
     __syncthreads();
   }

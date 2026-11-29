@@ -382,7 +382,8 @@ static void build_bufs(GpuState &s,
         }
 #endif
         if (reset >= 0) {
-          for (int set = 0; set < 2; set++) {
+          // (FINDINGS 12.59.13) every generation of the exchange region (core.cuh EXCHANGE_SETS), not two
+          for (int set = 0; set < EXCHANGE_SETS; set++) {
             s.resets.push_back(BufReset{(unsigned char *)p + set * EXCHANGE_SET,
                                         bytes,
                                         reset,
@@ -735,10 +736,10 @@ static void static_host_init(StaticContext &ctx,
   }
   unsigned char *mcVA = nullptr, *recv[GPUS] = {};
   if (GPUS > 1) {
-    mc_alloc(2 * EXCHANGE_SET,
+    mc_alloc(EXCHANGE_SETS * EXCHANGE_SET,
              mcVA,
-             recv); // the exchange region's two sets (core.cuh EXCHANGE_SET),
-                    // zero-filled
+             recv); // the exchange region's generations (core.cuh EXCHANGE_SET,
+                    // EXCHANGE_SETS), zero-filled
   }
   g_gpus.assign(GPUS, GpuState());
   for (int r = 0; r < GPUS; r++) {
@@ -752,8 +753,8 @@ static void static_host_init(StaticContext &ctx,
       g.mc = mcVA;
       g.rv = recv[r];
     } else {
-      g.rv = dmalloc<unsigned char>(s, 2 * EXCHANGE_SET);
-      MKS_CK(cudaMemset(g.rv, 0, 2 * EXCHANGE_SET));
+      g.rv = dmalloc<unsigned char>(s, EXCHANGE_SETS * EXCHANGE_SET);
+      MKS_CK(cudaMemset(g.rv, 0, EXCHANGE_SETS * EXCHANGE_SET));
       g.mc = nullptr;
     }
 #ifdef STATIC_AR_TWOSHOT
@@ -775,8 +776,8 @@ static void static_host_init(StaticContext &ctx,
 
 // one GPU of a layer built for GPUS, in a process of its own (a serving
 // framework's TP rank, e.g. SGLang's): this GPU's state only (local index 0,
-// g.rank = rank). The exchange region (both sets: 2 EXCHANGE_SET bytes,
-// zero-filled) is the caller's: mc its multicast address (a multimem store
+// g.rank = rank). The exchange region (every generation: EXCHANGE_SETS *
+// EXCHANGE_SET bytes, zero-filled) is the caller's: mc its multicast address (a multimem store
 // lands in every rank's copy), rv this GPU's copy, e.g. torch symmetric memory
 // over the TP group (SGLang's custom all-reduce allocates its push buffers that
 // way). No peer access: the kernel stores through mc and reads its own copy.

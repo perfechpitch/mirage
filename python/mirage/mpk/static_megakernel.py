@@ -25,6 +25,12 @@ from .persistent_kernel import PersistentKernel
 
 # the kernel's limits (config.cuh MAX_BUFS, MAX_MAPS, NODE_COUNTER_LINES, SMAX = the ring's stages; core.cuh Combine)
 MAX_BUFS, MAX_MAPS, NODE_COUNTER_LINES, RING_STAGES = 24, 32, 16, 5   # RING_STAGES: T <= 16's (ring_stages)
+# (FINDINGS 12.59.13) the exchange region's generations: it is the CROSS-RANK state, so a rank one launch behind must
+# land in a generation nobody is reading. Two sets made that "the other set" -- which is the one a launch n reader
+# polls, so a lagging peer's write was invisible and the reader accepted an n - 2 value that is not a sentinel; three
+# make an unwritten generation read as 0xFF, so a lagging consumer waits (the Engram kv's argument, 12.59.8).
+# core.cuh's EXCHANGE_SETS must equal this.
+EXCHANGE_GENERATIONS = 3
 
 
 def ring_stages(tokens: int) -> int:
@@ -2392,5 +2398,6 @@ class StaticMegakernel(PersistentKernel):
                               device=device, rank=rank, exchange=exchange)
 
     def exchange_region_bytes(self) -> int:
-        """The exchange region a rank-alone build needs from its caller (compile_static rank / exchange): both sets."""
-        return 2 * self.exchange_layout()[0]
+        """The exchange region a rank-alone build needs from its caller (compile_static rank / exchange): every
+        generation (EXCHANGE_GENERATIONS; core.cuh EXCHANGE_SETS)."""
+        return EXCHANGE_GENERATIONS * self.exchange_layout()[0]

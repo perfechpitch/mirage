@@ -3,7 +3,8 @@
 // first the kernel-wide sizes (config.cuh: STATIC_TOKENS, STATIC_GPUS,
 // STATIC_SMS) and
 //   STATIC_EXCHANGE_SET       bytes of one set of the cross-GPU exchange region
-//   (two sets: launch n uses set n % 2) STATIC_EXCHANGE_HELLO     the start
+//   (EXCHANGE_SETS generations: launch n uses n % EXCHANGE_SETS)
+//   STATIC_EXCHANGE_HELLO     the start
 //   barrier's slots in a set (one 16-B slot per GPU) STATIC_EXCHANGE_OFFSETS
 //   per buffer slot: its offset in a set (an exchange buffer; else 0)
 //   STATIC_EXCHANGE_BYTES     per buffer slot: its bytes in a set (an exchange
@@ -33,6 +34,15 @@ namespace static_mk {
 // ---- the exchange region's layout (from the layers) ----
 constexpr size_t EXCHANGE_SET = STATIC_EXCHANGE_SET,
                  EXCHANGE_HELLO = STATIC_EXCHANGE_HELLO;
+// (FINDINGS 12.59.13) the exchange region's generations. It is the CROSS-RANK state, so what bounds it is rank drift,
+// not this GPU's own stream order: with two sets a peer one launch behind publishes into the "other" set, so this
+// launch reads that peer's launch n - 2 value -- stale, and NOT a sentinel, so it is accepted silently (core.cuh's
+// TP barrier comment measures exactly that aliasing). Three generations make a generation nobody wrote this round
+// hold 0xFF, so a lagging consumer WAITS instead of reading a stale value -- the same single-generation-write
+// argument as the Engram kv (12.59.8) -- and the tolerance goes from one launch of drift to two.
+// STATIC_TP_BARRIER bounds the drift to one launch by construction and so needs only two sets; a build without it (a
+// CUDA graph replay, which removes the host pacing that kept the ranks together) needs the third.
+constexpr int EXCHANGE_SETS = 3;
 constexpr size_t exchange_offset[MAX_BUFS] = STATIC_EXCHANGE_OFFSETS;
 constexpr size_t exchange_bytes[MAX_BUFS] = STATIC_EXCHANGE_BYTES;
 
@@ -191,9 +201,10 @@ struct G {
 #define STATIC_G1_ARG(x)
 #endif
 
-// the exchange region's set of this launch: its launch number's parity, set at
-// the kernel's start
-__shared__ unsigned dbuf_par;
+// the exchange region's set of this launch: its launch number mod EXCHANGE_SETS, set at the kernel's start.
+// dbuf_par stays the parity of that number: it indexes this GPU's OWN double-buffered state (par_bytes, the counters,
+// the maps' ZQ slots), which only has to survive consecutive launches of this stream -- a peer cannot read it.
+__shared__ unsigned dbuf_par, egen;
 #ifdef STATIC_X_FLAG
 // H1, in shared memory (no register live across the task loop): this launch's
 // number (the value the post stores), and the CTA's state: bit 0
@@ -204,7 +215,7 @@ __shared__ unsigned dbuf_par;
 __shared__ unsigned x_gen_s, x_state_s;
 #endif
 __device__ __forceinline__ size_t rg_set() {
-  return (size_t)dbuf_par * EXCHANGE_SET;
+  return (size_t)egen * EXCHANGE_SET;
 }
 // buffer `slot` (G::buf) as a P pointer
 template <class P>
@@ -563,6 +574,7 @@ __device__ __forceinline__ void kernel_begin(G const &g, KernelLocals &L) {
     *gw = gen;
     gen_s = gen;
     dbuf_par = gen & 1u;
+    egen = gen % (unsigned)EXCHANGE_SETS;
 #ifdef STATIC_X_FLAG
     x_gen_s = gen;
 #endif
@@ -587,9 +599,9 @@ __device__ __forceinline__ void kernel_begin(G const &g, KernelLocals &L) {
   // spread over all SMs, each SM its own stamp row. Every SM waits until every
   // SM of this GPU has done its resets (release / acquire on the arrival count,
   // gpu scope: no other GPU writes into these buffers). No barrier over the
-  // GPUs: the exchange region has two sets (EXCHANGE_SET), and another GPU's
-  // launch n writes only into set n % 2, which this GPU last read in launch n -
-  // 2
+  // GPUs: the exchange region has EXCHANGE_SETS generations (EXCHANGE_SET), and
+  // another GPU's launch n writes only into generation n % EXCHANGE_SETS, which
+  // this GPU last read in launch n - EXCHANGE_SETS
   // PDL (programmatic dependent launch): the next kernel may launch now (it
   // waits for this grid's end before reading y), and everything up to the TMEM
   // allocation below runs before the wait for the previous kernel: it touches
@@ -616,16 +628,20 @@ __device__ __forceinline__ void kernel_begin(G const &g, KernelLocals &L) {
   // Every rank in this launch before any task runs. The cross-rank state is the exchange region alone: g.cnt and the
   // resets are this GPU's own (host.cuh: "buffers only this GPU writes"), so wherever this barrier sits the resets
   // are safe -- what is not safe is a task starting before the peers of THIS launch are here.
-  // A consumer reads in launch n what its peers publish in launch n, into set n % 2 (rg_set()); the mHC sum_store's
-  // streams are such a buffer (the layer's 81920-byte exchange slot). A peer one launch behind publishes into the
-  // other set, so this launch reads that peer's launch n - 2 value -- stale, and on the first steps of a run never
-  // written at all; two behind overwrites the set a peer is reading. That is the aliasing the two sets bound, and
-  // FINDINGS_correctness.md 4.3-4.5 has the measurements. It does NOT establish why the bad value is a NaN rather
-  // than a number: that pathway is still open there, so do not restate it as a mechanism here.
+  // A consumer reads in launch n what its peers publish in launch n, into generation n % EXCHANGE_SETS (rg_set()); the
+  // mHC sum_store's streams are such a buffer (the layer's 81920-byte exchange slot). With EXCHANGE_SETS = 2 a peer one
+  // launch behind published into the OTHER set, so this launch read that peer's launch n - 2 value -- stale, and on
+  // the first steps of a run never written at all; two behind overwrote the set a peer was reading. That is the
+  // aliasing two sets bound, and FINDINGS_correctness.md 4.3-4.5 has the measurements. It does NOT establish why the
+  // bad value was a NaN rather than a number: that pathway is still open there, so do not restate it as a mechanism.
+  // With EXCHANGE_SETS = 3 (12.59.13) a peer one or two launches behind lands in a generation this launch does not
+  // read, and an unwritten generation holds 0xFF, so the reader WAITS instead of accepting a stale value.
   // `>= gen`, not `== gen`: a peer one launch ahead has already finished this one (it cannot be at n + 1 without
-  // having completed n), so its set n % 2 is written and its wait is satisfiable -- and requiring equality would
-  // deadlock the moment two ranks drift. A peer cannot pass this line at n + 2 while this one is at n, because its
-  // own barrier at n + 1 needed this rank at n + 1: the drift stays at one launch, which is what the two sets need.
+  // having completed n), so its generation n % EXCHANGE_SETS is written and its wait is satisfiable -- and requiring
+  // equality would deadlock the moment two ranks drift. A peer cannot pass this line at n + 2 while this one is at n,
+  // because its own barrier at n + 1 needed this rank at n + 1: with this barrier the drift stays at one launch, which
+  // two generations would already cover -- the third is what a build WITHOUT this barrier needs (12.59.13: a CUDA
+  // graph replay, which removes the host pacing that used to keep the ranks together).
   // The slot is NOT the exchange set's (push16 adds rg_set(); this store does not): launches n and n + 1 write the
   // same slot with a larger number, so a stale value from the other set can never satisfy the wait.
   // The slot is NOT the exchange set's (push16 adds rg_set(); this store does not): launches n and n + 1 write the
@@ -670,6 +686,7 @@ __device__ __forceinline__ void kernel_begin(G const &g, KernelLocals &L) {
   if (threadIdx.x == 0) {
     dbuf_par = gen & 1u; // the other threads read it after tmem_alloc_512's
                          // __syncthreads
+    egen = gen % (unsigned)EXCHANGE_SETS;
     g.stamps[sm_id * NSTAMP + STAMP_START] = t_start;
     cnt_add(g.arrive, 1u); // release: this SM's resets (all its threads': the
                            // barrier above) before its arrival
@@ -719,6 +736,7 @@ __device__ __forceinline__ void kernel_begin(G const &g, KernelLocals &L) {
     dbuf_par =
         gen &
         1u; // the other threads read it after tmem_alloc_512's __syncthreads
+    egen = gen % (unsigned)EXCHANGE_SETS;
     if (sm_id == 0) {
       push16(g,
              EXCHANGE_HELLO + (size_t)g.rank * 16,
