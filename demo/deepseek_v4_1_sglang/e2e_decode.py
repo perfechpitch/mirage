@@ -232,6 +232,30 @@ log(f"tokenized {len(ids)} ids (the row's own count {row['prompt_tokens']})")
 dev = torch.device("cuda", LOCAL)
 _GAMMA_ONES = torch.ones(HID, dtype=torch.bfloat16, device=dev)   # (12.59.5) see _hop_moe
 STEP_GEN = torch.zeros(1, dtype=torch.int32, device=dev)   # (12.59.6) the kv generations' step id
+_STEP_NO = [0]   # (12.59.10) the step's number, for the drift injection below
+STEP_GEN_OFF = None   # (12.59.10) the gate's own counter when DSV41_E2E_GATE_GEN_OFF != 0
+
+
+def _drift_pair(var: str):
+    v = os.environ.get(var, "")
+    if not v:
+        return None
+    r, x = v.split(":")
+    return int(r), float(x)
+
+
+# (FINDINGS 12.59.10) drift injection, DIAGNOSIS ONLY, both default off.
+#  DSV41_E2E_DRIFT_US=<rank>:<us>   that one rank's step stream starts ~us later every step, so the other seven run
+#                                   ahead of it. The ring must absorb that: they block on its contribution instead.
+#  DSV41_E2E_GATE_GEN_OFF=<k>       the standalone gate READS generation (step_gen + k) % 3 while everything else still
+#                                   writes step_gen % 3, so it polls a generation nobody wrote this step. Only the read
+#                                   side moves: the clean negative control for "the sentinel catches a wrong index".
+# (An earlier version skipped the writer's advance on one rank instead. It hung, but the stuck kernel could not be
+#  attributed -- the gate and the hop launches are not wrapped in _wait -- so it was replaced by the read-side offset.)
+# Only the kv is affected (the mailbox advances itself); it is the 3-generation kv index under test.
+DRIFT_US = _drift_pair("DSV41_E2E_DRIFT_US")
+GATE_GEN_OFF = int(os.environ.get("DSV41_E2E_GATE_GEN_OFF", "0"))   # 0: off (the gate reads step_gen itself)
+_DRIFT_CLK = 1.98e9   # SM clock, cycles for torch.cuda._sleep: the microsecond figure is approximate, the drift is not
 sources = Lm.Sources(cfg)
 positions = torch.full((T,), pos, dtype=torch.int32, device=dev)
 
@@ -510,6 +534,8 @@ for L in range(a.layers):
     log(f"L{L} {variants[L]}: attn+MoE built, {(time.perf_counter() - t0) / 60:.1f} min, "
         f"{torch.cuda.mem_get_info()[0] / 2**30:.1f} GB free")
 log(f"built {a.layers} layers in {(time.perf_counter() - t0) / 60:.1f} min on rank {RANK}")
+if GATE_GEN_OFF:
+    STEP_GEN_OFF = torch.zeros(1, dtype=torch.int32, device=dev) + GATE_GEN_OFF
 if GATE_ON and EG_ON and NO_MOE_POST and os.environ.get("DSV41_E2E_EG_HOST_NOENGRAM", "0") == "0":
     os.environ.setdefault("STATIC_TOKENS", str(T))
     import gate_demo as _gd
@@ -519,6 +545,8 @@ if GATE_ON and EG_ON and NO_MOE_POST and os.environ.get("DSV41_E2E_EG_HOST_NOENG
         _gw = {"streams": torch.zeros(T, HC * HID, dtype=torch.bfloat16, device=dev),
                "eg_kv": EG_KV[_L][0], "eg_qk": moe[_L].w["eg_qk"], "streams_eg": moe[_L].w["streams_eg"],
                "step_gen": STEP_GEN}
+        if GATE_GEN_OFF:   # (12.59.10) the gate reads its own counter, offset by GATE_GEN_OFF: a read-side-only drift
+            _gw["step_gen"] = STEP_GEN_OFF if STEP_GEN_OFF is not None else torch.zeros(1, dtype=torch.int32, device=dev)
         _flags = ["-DSTATIC_RESET_IN_KERNEL", "-DSTATIC_PDL_TRIGGER=%d" % int(bool(a.pdl))]
         if os.environ.get("DSV41_GATE_REARM", "0") != "0":
             _flags.append("-DSTATIC_REARM")
@@ -1104,7 +1132,10 @@ HOPIN = {}       # per layer, the hop's x (the TP partial it publishes)
 
 
 def step():
+    _STEP_NO[0] += 1
     STEP_GEN.add_(1)   # (12.59.6) every rank the same value: the 3-generation kv reads gen % 3
+    if STEP_GEN_OFF is not None:   # (12.59.10) the gate's index, deliberately off: the sentinel's negative control
+        STEP_GEN_OFF.copy_(STEP_GEN).add_(GATE_GEN_OFF)
     """One decode step: the layers' launches in order (the last MoE's kernel also runs the head), as 3 graph replays
     joined by the 2 host-side Engram derivations."""
     global _SX, _SR
@@ -1120,6 +1151,8 @@ def step():
     if TABLES is not None:                   # once for the step: every attention layer reads these (see attn's build)
         Lm.attn_demo.window_tables(TABLES)
     Lm.set_launch_stream()                   # (all 80 launches are on this step's stream: cached, see _launch)
+    if DRIFT_US is not None and RANK == DRIFT_US[0]:   # (12.59.10) this rank starts its step late: the drift injection
+        torch.cuda._sleep(int(DRIFT_US[1] * 1e-6 * _DRIFT_CLK))
     if HOP_ON and HOP is not None and HOP_RESET:
         # (12.59.7) DIAGNOSIS ONLY, and it deadlocks: the ring advances itself -- the publisher reads stage_state[0]
         # (NEXT_STAGE), writes generation `stage`, then sets stage_state[1] = stage; the consumer polls
@@ -1621,6 +1654,28 @@ if PROFILE:
     import cProfile
     _prof = cProfile.Profile()
     _prof.enable()
+def _kv_census(tag: str) -> None:
+    """(FINDINGS 12.59.6/12.59.9) diagnosis: the kv's generation isolation, counted rather than argued. A single-generation
+    write dirties ONE generation per step, so the dirty generations are the steps taken (up to 3) and a generation nobody
+    wrote stays exactly all 0xFF. A three-generation write dirties all three on the FIRST step. Watch it per step
+    (DSV41_E2E_KVGEN=2) with DSV41_E2E_GATE_LAUNCH=0 and --warmup 0: nothing re-arms then, so each step adds one."""
+    if not EG_ON:
+        return
+    torch.cuda.synchronize(dev)
+    for _hl in sorted(EG_HOST):
+        if _hl >= a.layers or _hl not in EG_KV:
+            continue
+        _kv = EG_KV[_hl][0]                       # [TP*T, W] bf16: generation 0's view of a 3-generation allocation
+        _n = _kv.numel() * 2
+        _flat = EG_KV[_hl][1][0].view(torch.uint8).flatten()   # the allocation itself (3 generations; the view is 1)
+        assert _flat.numel() == 3 * _n, f"kv {_flat.numel()} bytes, expected 3 x {_n}"
+        _per = [int((_flat[_g * _n:(_g + 1) * _n] == 0xFF).sum()) for _g in range(3)]
+        if RANK == 0:
+            log(f"  kvgen[{tag}] L{_hl}: step_gen {int(STEP_GEN.item())} (= gen {int(STEP_GEN.item()) % 3} written "
+                f"last), all-0xFF generations {[c == _n for c in _per]} at 0xFF bytes "
+                + " ".join(f"{c}/{_n}" for c in _per))
+
+
 for _ in range(a.reps):
     torch.empty(512 << 20, dtype=torch.uint8, device=dev).zero_()   # empty L2, as the layer demos do
     torch.cuda.synchronize()
@@ -1630,6 +1685,8 @@ for _ in range(a.reps):
     end.record()
     torch.cuda.synchronize()
     _sig()
+    if os.environ.get("DSV41_E2E_KVGEN", "0") == "2":   # per step: exactly one generation per step, under the same sync
+        _kv_census(f"step {_ + 1}")
     evs.append(start.elapsed_time(end) * 1e3)
     if HOSTT and RANK == 0:
         at, mo = _HW.get("attn", 0.0) * 1e6, _HW.get("moe", 0.0) * 1e6
@@ -1656,26 +1713,8 @@ if _prof is not None:
         st.print_stats(25)
 log(f"{a.layers} layers at position {pos}: median step {med:.1f} us = {med / 1000:.2f} ms "
     f"(p10 {evs[len(evs) // 10]:.1f}, p90 {evs[9 * len(evs) // 10]:.1f}); {1e6 / med:.0f} tok/s")
-if EG_ON and os.environ.get("DSV41_E2E_KVGEN", "0") != "0":
-    # (FINDINGS 12.59.6) diagnosis: the kv's generation isolation, counted rather than argued. A single-generation write
-    # dirties ONE generation per step, so the count of dirty generations equals the steps taken (up to 3) and a generation
-    # never written stays exactly all 0xFF. A three-generation write dirties all three on the FIRST step, which is why the
-    # index selected nothing and a reader a step behind read a NEWER value with no sentinel left to catch it.
-    # Measure with DSV41_E2E_GATE_LAUNCH=0 (no reader, so nothing re-arms) and --warmup 0. Prints per host layer, rank 0.
-    torch.cuda.synchronize(dev)
-    for _hl in sorted(EG_HOST):
-        if _hl >= a.layers or _hl not in EG_KV:
-            continue
-        _kv = EG_KV[_hl][0]                       # [TP*T, W] bf16: generation 0's view of a 3-generation allocation
-        _n = _kv.numel() * 2
-        _flat = EG_KV[_hl][1][0].view(torch.uint8).flatten()   # the allocation itself (3 generations; the view is 1)
-        assert _flat.numel() == 3 * _n, f"kv {_flat.numel()} bytes, expected 3 x {_n}"
-        _per = [int((_flat[_g * _n:(_g + 1) * _n] == 0xFF).sum()) for _g in range(3)]
-        if RANK == 0:
-            log(f"  kvgen L{_hl}: step_gen {int(STEP_GEN.item())} (= gen {int(STEP_GEN.item()) % 3} written last), "
-                f"all-0xFF generations {[c == _n for c in _per]} at 0xFF bytes "
-                + " ".join(f"{c}/{_n}" for c in _per)
-                + " -- single-generation writes: one generation dirtied per step, a never-written one stays 51200/51200")
+if os.environ.get("DSV41_E2E_KVGEN", "0") != "0":
+    _kv_census("end")
 if RANK == 0:
     os.makedirs(a.out, exist_ok=True)
     json.dump({"row": row["id"], "pos": pos, "layers": a.layers, "tp": WORLD, "reps": a.reps,

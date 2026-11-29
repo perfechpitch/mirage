@@ -3910,3 +3910,51 @@ kvgen L0: all-0xFF generations [True, False, False] at 0xFF bytes 51200/51200 68
 便知。等它结束原样重测就是 1.77 ms。而且 `GATE=0 + NO_MOE_POST=1` 下 `engram_nodes(gate=False)` 根本没建
 内核内 gate、`DSV41_E2E_GATE=0` 又没建独立 gate，**这个配置压根没人读 kv**，它不可能因为 value re-arm 变慢——
 这个自洽性检查当时就该拦住我。记录步时前先查 `--query-compute-apps`。
+
+### 12.59.10 漂移注入：环"等"不"错"，错误索引一定 hang（2026-11-29）
+
+12.59.6/12.59.8/12.59.9 让写侧一代、读侧读自己那一代、value 区也 re-arm 自己那一代。这一节回答最后一个问题：
+**代际索引如果错了，是 hang 还是静默错值？** 两个注入，都在 `e2e_decode.py`，默认关。
+
+**注入 1（正对照）：延迟。** `DSV41_E2E_DRIFT_US=<rank>:<us>` 让那个 rank 每步在自己的 stream 上先跑
+`torch.cuda._sleep`，于是它永远落后、其余 7 个永远跑在前面。环的预期响应是**阻塞等它**，而不是读旧值。
+
+| 配置 | 步时 | 结果 |
+|---|---|---|
+| 1 层，无漂移 | 1.75 ms | `sig 2/3/4 same` |
+| 1 层，rank 0 晚 8 ms/步 | 9.35 ms（= 8 + 1.4） | `sig 2/3/4 same`，census 三代全哨兵 |
+| 1 层，logits vs 无漂移 | — | **逐位相同**，0 处差异，argmax 都是 18 |
+| 2 层，无漂移 | 3.28 ms | baseline |
+| 2 层，rank 0 晚 8 ms/步 | 10.90 ms | **logits 逐位相同**，argmax 18 |
+
+2 层这一步是必要的：**1 层时 gate 的 R'' 到不了 head**（L0 的 R'' 只被 L1 消费，而 1 层没有 L1），所以
+1 层的"logits 相同"这个判据偏弱。2 层下 L1 真的吃了 R''，逐位相同才算数。
+
+**注入 2（负对照）：读错代。** `DSV41_E2E_GATE_GEN_OFF=k` 只改独立 gate 的计数器（读 `(step_gen+k) % 3`），
+写侧和其它一切不动 —— 唯一变量就是"gate 轮询一个本步没人写的代"。
+
+| 配置 | 结果 |
+|---|---|
+| `GATE_GEN_OFF=1` + 启动 gate | **卡死**：步时本应 1.8 ms，20 s 零进展、8 卡 100% 在轮询，需 pkill |
+| `GATE_GEN_OFF=1` + 关 gate | 跑完，2.35 ms（census `[False, False, False]`：没人 re-arm） |
+
+所以**哨兵把错误代际索引抓成了 hang**，不是静默错值 —— 这正是 12.59.8（写侧广播）和 12.59.9（value re-arm
+写了第 0 代）两个漏洞的表现形式，现在被堵上了。
+
+**一个作废的注入版本（记下来，因为它差点给出错误结论）**：先做的是"让 rank 0 跳过第 n 步的代际自增"，它的
+确卡住了。但**卡住的内核无法归因**——`_wait` 看门狗只包住 `mi.run`，独立 gate 的 `_gsk.launch_stream` 和
+hop 的 launch 都不在里面，日志停在同一行，分不清是 ring 在等、还是 kv 在等。注入必须只动一个变量，且那个
+变量所在的 launch 要能被观测。重写成只动读侧的版本后才有上面的干净对照。
+
+**顺带查清：re-arm 有一步的滞后，但不影响正确性。** 步级 census（`DSV41_E2E_KVGEN=2`，每步同步后统计）：
+
+```
+step 2: gen 0 写完 -> [True, False, True]  gen 1 = 44810/51200   (旧值残留)
+step 3: gen 1 写完 -> [True, True, False]  gen 2 = 9528/51200
+step 4: gen 2 写完 -> [True, True, True]   三代全 51200/51200
+```
+
+之前看到的"结束时三代全哨兵"是 `warmup 1 + reps 3` 刚好停在收敛点上的巧合，不是每步都成立。这个滞后来自
+reader 的 re-arm 在它自己那次 launch 里、而 census 在同一 stream 的末尾就采样了；关键是**读的永远是自己那一
+代、哨兵一直在位**，所以滞后只影响"何时"回到全哨兵，不影响正确性。结论：不能用"每步三代全哨兵"当判据，
+要用"每步恰好一代被写"。
