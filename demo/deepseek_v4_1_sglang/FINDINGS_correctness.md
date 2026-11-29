@@ -3958,3 +3958,46 @@ step 4: gen 2 写完 -> [True, True, True]   三代全 51200/51200
 reader 的 re-arm 在它自己那次 launch 里、而 census 在同一 stream 的末尾就采样了；关键是**读的永远是自己那一
 代、哨兵一直在位**，所以滞后只影响"何时"回到全哨兵，不影响正确性。结论：不能用"每步三代全哨兵"当判据，
 要用"每步恰好一代被写"。
+
+### 12.59.11 publish 能不能并进静态内核：先量，再决定（2026-11-29）
+
+目标是把 `AllReduceMHC.__call__` 的 publish kernel 干掉（静态内核的 `sum_store` 已经算出了那份 partial，它自己
+`multimem.st` 进 mailbox 就行），每层 6 次 launch → 4 次。**先量它值多少，因为合并有真实的 PDL 顺序风险。**
+
+**孤立测（`bench_hop_kernels.py`，8 卡，T=1）**：用事件对包住实例自己的 `_publish`/`_collect`，这样环照常推进
+（单独跑 collect 会去轮询上一个 collect 刚 re-arm 的代，直接 hang —— 哨兵在正常工作，我第一版就踩了这个）。
+
+```
+_publish   median   11.26 us  p10 11.10  p90 26.72  n 200
+_collect   median  199.68 us  p10 172.38 p90 220.26 n 200
+hop total 210.94 us  (publish 占 5%)
+```
+
+**放进真实步里（`DSV41_E2E_HOP_PROF=1`，2 层，`ASYNC=1`，步 3.00 ms，92 个 hop 内核）**：
+
+```
+_publish  median  71.26 us  n 92  total 8.92 ms  (446.1 us a step, 25% of the hop)
+_collect  median 290.88 us  n 92  total 27.44 ms  (1372.0 us a step, 75% of the hop)
+```
+
+两个数字差 6 倍，因为**流水线里的事件跨度不是纯工作量**：publish 的 span 包含了等静态内核把 partial 交出来
+的时间。所以 25% 是"这段墙钟时间在 publish 名下"，不是"publish 干了 25% 的活"。**只有 before/after 的步时能定
+这个案**，不能拿 span 当结论。
+
+但这次测量暴露了一个更大的目标：**`_collect` 占整步 46%（1372 µs / 3001 µs）**。3 代 mailbox 的 collect 在
+T=1 时要按 rank wave 轮询 8 张卡，这才是 hop 的主要成本，比 publish 大一个量级。
+
+**合并的 PDL 顺序问题（必须在动手前解决）**：`_collect` 开头 `griddepcontrol.wait()`，它等的不是"上一个内核
+跑完"，而是"上一个内核对每个 CTA 都调过 `launch_dependents`"。我们的静态内核在 **kernel 开头**就调
+（`core.cuh` 的 `PDL_TRIGGER == 1`），所以 wait 会立刻返回 —— 如果 publish 挪进静态内核，collect 会在静态内核
+还没写 `ACTIVE_STAGE` 时就读它，读到旧代 → 轮询一个已被 re-arm 的代 → hang（fail-safe，但仍是 hang）。
+
+三条可能的路，按风险排：
+
+1. 静态内核在 **结尾**调 `launch_dependents`（新 `PDL_TRIGGER=2`，只有 publish 构建用）：wait 等的是"全部 CTA
+   跑完"，`ACTIVE_STAGE` 必然已写，且仍保留 PDL（依赖内核可以在前驱结束时立刻起）。这是首选。
+2. collect 这一 launch 关掉 PDL：顺序由 stream 保证，最简单，但失去这次重叠。
+3. 保留独立 publish：什么都不改，也就没有收益。
+
+**结论：先别动手。** 先按 1 做，但要用 before/after 步时验证；如果收益小于噪声，就不该付这个复杂度。而且从
+上面的占比看，先攻 `_collect` 的收益预期更大。

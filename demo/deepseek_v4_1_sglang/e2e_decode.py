@@ -198,6 +198,26 @@ HOP_SYNC = os.environ.get("DSV41_E2E_HOP_SYNC", "0") != "0"   # diagnosis: synch
 HOP_RESET = os.environ.get("DSV41_E2E_HOP_RESET", "0") != "0"
 HOP_ATTN = os.environ.get("DSV41_E2E_HOP_ATTN", "1") != "0"   # 0: keep the attention's static post (only the MoE hops)
 HOP_PTR = os.environ.get("DSV41_E2E_HOP_PTR", "0") != "0"     # diagnosis: print hop input/output pointers + ring state
+# (FINDINGS 12.59.11) DSV41_E2E_HOP_PROF=1: per-kernel time of AllReduceMHC's two launches, by CUDA event pairs around
+# the instance's own _publish/_collect (so the ring advances exactly as in a real hop). The go/no-go for merging the
+# publish into the static kernel: it can only be worth the PDL risk if the publish is a real share of the hop.
+HOP_PROF = os.environ.get("DSV41_E2E_HOP_PROF", "0") != "0"
+_HOP_SPANS = []
+
+
+def _hop_prof(h) -> None:
+    """Wrap the instance's two kernels with event pairs, recorded into _HOP_SPANS."""
+    def timed(name, fn):          # (a compiled function has no __name__: pass it in)
+        def inner(*args, **kwargs):
+            s, e = torch.cuda.Event(True), torch.cuda.Event(True)
+            s.record()
+            r = fn(*args, **kwargs)
+            e.record()
+            _HOP_SPANS.append((name, s, e))
+            return r
+        return inner
+    h._publish = timed("_publish", h._publish)
+    h._collect = timed("_collect", h._collect)
 # DSV41_E2E_GATE (FINDINGS 12.59.5): the Engram host's gate leaves the MoE kernel. The attention of the host layer
 # gathers kv into a symmetric buffer (DSV41_ENGRAM=2's engram_kv_buffer), the hop produces R', and a standalone
 # gate kernel runs between them: R'' = gate(R', kv) -> streams_eg. No static post, no barrier on those layers.
@@ -1272,6 +1292,8 @@ if HOP_ON:
                        top_k=int(_cfg["num_experts_per_tok"]), device=dev, group=GROUP)
     HOP_EPS = float(_cfg["rms_norm_eps"])
     log(f"[hop] AllReduceMHC built: hidden {HID} hc {HC} top_k {int(_cfg['num_experts_per_tok'])} eps {HOP_EPS:g}")
+    if HOP_PROF:
+        _hop_prof(HOP)
 _prepare_sublayers()      # (the per-layer tensors _sublayer binds: constant from here on, see its docstring)
 if HOP_ON and HOP is not None:
     # (12.59.7) the ring's arming has to be ordered across the ranks, ONCE: the constructor filled every slot with the
@@ -1697,6 +1719,17 @@ for _ in range(a.reps):
             tot = sum(Lm.HT.values()) * 1e6
             log("  fused host by section: " + ", ".join(f"{k} {v * 1e6:.0f}" for k, v in Lm.HT.items()) +
                 f" (sum {tot:.0f} us a step = {tot / a.layers:.1f} us a launch)")
+if HOP_PROF and _HOP_SPANS:
+    _per = {}
+    for _n, _s, _e in _HOP_SPANS:
+        _per.setdefault(_n, []).append(_s.elapsed_time(_e) * 1e3)
+    _steps = max(1, a.reps)
+    if RANK == 0:
+        for _n, _v in _per.items():
+            _v.sort()
+            _tot = sum(_v)
+            log(f"  hopprof {_n}: median {_v[len(_v) // 2]:.2f} us  n {len(_v)}  total {_tot / 1e3:.2f} ms "
+                f"({_tot / _steps:.1f} us a step, {100 * _tot / (sum(sum(x) for x in _per.values())):.0f}% of the hop)")
 evs.sort()
 med = evs[len(evs) // 2]
 if _prof is not None:
