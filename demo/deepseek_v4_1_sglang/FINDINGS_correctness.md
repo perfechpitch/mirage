@@ -4379,9 +4379,18 @@ median 536.9 us (p10 530.4)   ← 同 4 层的三段图是 795.1 us，链是 ~62
 
 ```
 captured 1 graphs over segments [(0, 39)] (40 layers, 40 sublayer pairs)
-40 layers: median 3967.9 us = 3.97 ms (p10 3958.8, p90 3990.6); 252 tok/s
+40 layers: median 3967.9 us = 3.97 ms (p10 3958.8, p90 3990.6); 252 tok/s   (SIG 开，仅作正确性)
 dump vs /tmp/fuse40_dump: x_out/streams_out/streams_eg 162/162 逐位相同；logits.bin 逐位相同
 ```
+
+**instrumentation 全关的干净数**（同一命令去掉 `DSV41_E2E_SIG`，`--dump` 保留）：
+
+```
+40 layers: median 3941.9 us = 3.94 ms (p10 3934.1); 254 tok/s
+```
+
+**跨进程确定性**：这次（无 SIG）与上面那次（有 SIG）是**两个独立进程**，162/162 张量 + logits 逐位相同；两者
+也都与 `/tmp/fuse40_dump` 逐位相同。所以单段图的输出是输入的纯函数，SIG 的 host 读不改变数值。
 
 **这同时解决了 12.59.16 的"是否收敛"问题和一个看似矛盾的现象**：那次 `vs prev` 一直在 drift（152 → 126，逐层
 推进），但**结束时 dump 与参考逐位相同**。两者都成立：收敛是按 bf16 的台阶走的，某个时刻就**落到**参考那组
@@ -4404,9 +4413,9 @@ dump vs /tmp/fuse40_dump: x_out/streams_out/streams_eg 162/162 逐位相同；lo
 |---|---|---|
 | 两 kernel launch 链（起点） | 4952.0 µs | 202 tok/s |
 | 融合 + device Engram（12.57） | 4231.1 µs | 236 tok/s |
-| **单段整步 CUDA graph（本节）** | **3967.9 µs** | **252 tok/s** |
+| **单段整步 CUDA graph（本节，instrumentation 全关）** | **3941.9 µs**（SIG 开 3967.9） | **254 tok/s** |
 
-累计 **−19.9%（4.95 → 3.97 ms），+25% 吞吐**。图这一跳拿到的 −263 µs 全部是 host 提交（40 次 launch 的
+累计 **−20.4%（4.95 → 3.94 ms），+26% 吞吐**。图这一跳拿到的 −263 µs 全部是 host 提交（40 次 launch 的
 `cudaLaunchKernelEx`），与 12.56/12.58 的归因一致：那 17 µs/次是驱动地板，唯一的出路就是不再每次提交。
 
 **要注意的前提**（写给后来的人）：这条路径的正确性依赖两个条件同时成立——(a) 3 代交换区（12.59.13），
