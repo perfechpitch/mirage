@@ -66,6 +66,11 @@ A.add_argument("--skew", action="store_true",
                     "kernel's entry stamp (before the TP start barrier) vs g.start_barrier (after it and the resets) vs "
                     "its last SM end. Separates 'the barrier costs a fixed N us' from 'the ranks finish skewed, so the "
                     "barrier waits for the laggard' -- different fixes")
+A.add_argument("--task-times", default=None,
+               help="after the timed loop, run one more step and write every fused layer's PER-TASK device times (an SM's "
+                    "list entry: its start and the next entry's start, globaltimer ns) to this JSON file, with the node "
+                    "name of each entry. That is the span's own composition: which SM is the critical path and what the "
+                    "tasks on it are -- the input the list rebalancing needs. Needs DSV41_STATIC_TIMING=1 (a profile build)")
 A.add_argument("--dump", default=None,
                help="after the first step, write every layer's x_out and streams_out (bf16) and the logits to this "
                     "directory: two runs' dumps must be bit-identical (sync vs async mode proves the fast path, two "
@@ -180,6 +185,25 @@ GRAPH = os.environ.get("DSV41_E2E_GRAPH", "0") != "0"
 # changes. ON by default: it is the faster verified path (4.95 -> 4.23 ms, FINDINGS 12.57); DSV41_E2E_FUSE=0 is the
 # two-kernel chain the correctness oracles were built from.
 FUSE = os.environ.get("DSV41_E2E_FUSE", "1") != "0" or a.fuse_sublayers
+# DSV41_E2E_HOP: replace the two-kernel chain's attention post with sgl-nvidia-mega's AllReduceMHC (3-generation
+# mailbox + PDL). The attention kernel's sum_store writes the local TP-partial into the exchange; the hop reads the
+# current set's local slot, all-reduces it and runs the mHC post + RMSNorm; the MoE kernel reads its x_out/streams_out.
+HOP_ON = os.environ.get("DSV41_E2E_HOP", "0") != "0"
+NO_MOE_POST = os.environ.get("DSV41_NO_MOE_POST", "0") != "0"
+HOP = None
+HOP_EPS = 0.0
+_GAMMA_ONES = None   # (12.59.5) a ones norm weight for the hop on an Engram host (its x_out is not used)
+HOP_SYNC = os.environ.get("DSV41_E2E_HOP_SYNC", "0") != "0"   # diagnosis: synchronize after the ring re-arm
+# DSV41_E2E_HOP_RESET: the OLD per-step protocol reset (see step()). Off by default: it deadlocks, 12.59.7.
+HOP_RESET = os.environ.get("DSV41_E2E_HOP_RESET", "0") != "0"
+HOP_ATTN = os.environ.get("DSV41_E2E_HOP_ATTN", "1") != "0"   # 0: keep the attention's static post (only the MoE hops)
+HOP_PTR = os.environ.get("DSV41_E2E_HOP_PTR", "0") != "0"     # diagnosis: print hop input/output pointers + ring state
+# DSV41_E2E_GATE (FINDINGS 12.59.5): the Engram host's gate leaves the MoE kernel. The attention of the host layer
+# gathers kv into a symmetric buffer (DSV41_ENGRAM=2's engram_kv_buffer), the hop produces R', and a standalone
+# gate kernel runs between them: R'' = gate(R', kv) -> streams_eg. No static post, no barrier on those layers.
+GATE_ON = os.environ.get("DSV41_E2E_GATE", "0") != "0"
+EG_KV = {}       # per Engram host layer: (kv view, keep-alive, multicast address)
+GATE_K = {}      # per Engram host layer: (the standalone gate kernel, its tensors)
 # DSV41_E2E_SIG: print a bitwise fingerprint of the logits after every step (rank 0). Every step repeats the same
 # token at the same position, so any change between steps is a replay that is not idempotent -- the reset protocol
 # question (core.cuh kernel_begin). Diagnosis only.
@@ -206,6 +230,8 @@ idx = json.load(open(os.path.join(a.checkpoint, "model.safetensors.index.json"))
 log(f"tokenized {len(ids)} ids (the row's own count {row['prompt_tokens']})")
 
 dev = torch.device("cuda", LOCAL)
+_GAMMA_ONES = torch.ones(HID, dtype=torch.bfloat16, device=dev)   # (12.59.5) see _hop_moe
+STEP_GEN = torch.zeros(1, dtype=torch.int32, device=dev)   # (12.59.6) the kv generations' step id
 sources = Lm.Sources(cfg)
 positions = torch.full((T,), pos, dtype=torch.int32, device=dev)
 
@@ -435,8 +461,27 @@ if SHARE_TABLES:
               "window_rows": torch.zeros(T, Lm.attn_demo.W, dtype=torch.int32, device=dev)}
 t0 = time.perf_counter()
 for L in range(a.layers):
-    sa = Lm.StaticAttn(L, a.checkpoint, RANK, WORLD, dev, a.out, pos + 8, sources, bool(a.pdl), pool, None,
-                       mhc=MHC, stats=False, engram_kv=None, weights_from=None)
+    # FINDINGS 12.59: the barrier is abolished for the layers whose cross-rank reduction is the 3-generation mailbox
+    # (LOCAL_ONLY partial + HOP). Two kinds of layer still keep the static post -- the Engram hosts (they also write
+    # streams_eg) and the head layer -- and with it their peer exchange, which only the in-kernel TP barrier orders.
+    # So with --pdl: barrier+no-PDL for those two, TPB=0+PDL for the rest (measured: TPB=0 everywhere deadlocks on
+    # the Engram host at the first replay, with or without PDL).
+    _head = L == a.layers - 1 and a.layers == 40
+    # (12.59.5) with the external gate the Engram hosts need no barrier either: their cross-rank piece is the kv
+    # buffer (0xFF-polled) and the hop's mailbox, both data-driven
+    _bar = _head or (bool(EG_ON and L in EG_HOST) and not GATE_ON)
+    _tpb_prev = os.environ.get("DSV41_STATIC_TPB", "1")
+    _mixed = bool(a.pdl) or os.environ.get("DSV41_E2E_MIXED", "0") != "0"
+    if _mixed:
+        os.environ["DSV41_STATIC_TPB"] = "1" if _bar else "0"
+    _pdl_l = bool(a.pdl) and not _bar
+    _egattn = None
+    if GATE_ON and EG_ON and L in EG_HOST:   # (12.59.5) this host attention gathers the next Engram layer's kv
+        _kvv, _kvkeep, _kvmc = Lm.engram_kv_buffer(WORLD, dev, GROUP)
+        EG_KV[L] = (_kvv, _kvkeep, _kvmc)
+        _egattn = (_kvv, _kvmc, L + 1)
+    sa = Lm.StaticAttn(L, a.checkpoint, RANK, WORLD, dev, a.out, pos + 8, sources, _pdl_l, pool, None,
+                       mhc=MHC, stats=False, engram_kv=_egattn, weights_from=None)
     if TABLES is not None:
         shared = {k: v for k, v in TABLES.items() if k in sa.w}
         if len(shared) == len(TABLES):
@@ -448,17 +493,61 @@ for L in range(a.layers):
             log(f"  L{L}: window tables not shared (missing {sorted(set(TABLES) - set(shared))})")
     attn.append(sa)
     # the last layer's MoE also computes the head (norm.weight): its post makes the head's input
-    head = L == a.layers - 1 and a.layers == 40
+    head = _head
     # An Engram host computes the gate AFTER its post, so its own x_out is stale: norm_next is off and the next
     # attention's x is re-derived on the host from streams_eg (eg_next_x). StaticMoE asserts exactly that pair.
-    en = bool(EG_ON and L in EG_HOST)
-    sm = Lm.StaticMoE(L, a.checkpoint, RANK, WORLD, dev, a.out, bool(a.pdl), pool, norm_next=not en,
+    _noeng = os.environ.get("DSV41_E2E_EG_HOST_NOENGRAM", "0") != "0"   # isolation: the host MoE as a plain hop layer
+    en = bool(EG_ON and L in EG_HOST) and not _noeng
+    sm = Lm.StaticMoE(L, a.checkpoint, RANK, WORLD, dev, a.out, _pdl_l, pool, norm_next=not en,
                       mhc=MHC, stats=False, engram=en, gamma_name="norm.weight" if head else None,
-                      engram_kv=None, head=head)
+                      engram_kv=(EG_KV[L][0] if (_egattn is not None and not _noeng) else None), head=head)
     moe.append(sm)
+    os.environ["DSV41_STATIC_TPB"] = _tpb_prev
     log(f"L{L} {variants[L]}: attn+MoE built, {(time.perf_counter() - t0) / 60:.1f} min, "
         f"{torch.cuda.mem_get_info()[0] / 2**30:.1f} GB free")
 log(f"built {a.layers} layers in {(time.perf_counter() - t0) / 60:.1f} min on rank {RANK}")
+if GATE_ON and EG_ON and NO_MOE_POST and os.environ.get("DSV41_E2E_EG_HOST_NOENGRAM", "0") == "0":
+    os.environ.setdefault("STATIC_TOKENS", str(T))
+    import gate_demo as _gd
+    for _L in sorted(EG_HOST):
+        if _L >= a.layers:   # a partial-layer run builds only the Engram hosts inside it
+            continue
+        _gw = {"streams": torch.zeros(T, HC * HID, dtype=torch.bfloat16, device=dev),
+               "eg_kv": EG_KV[_L][0], "eg_qk": moe[_L].w["eg_qk"], "streams_eg": moe[_L].w["streams_eg"],
+               "step_gen": STEP_GEN}
+        _flags = ["-DSTATIC_RESET_IN_KERNEL", "-DSTATIC_PDL_TRIGGER=%d" % int(bool(a.pdl))]
+        if os.environ.get("DSV41_GATE_REARM", "0") != "0":
+            _flags.append("-DSTATIC_REARM")
+        _gsk, _gbufs, _ginfo = _gd.build([_gw], os.path.join(a.out, f"gate{_L}_rank{RANK}"), extra_flags=_flags,
+                                         device=dev.index, num_gpus=WORLD, rank=RANK, exchange_pool=pool)
+        GATE_K[_L] = (_gsk, _gw)
+        log(f"[gate] L{_L}: standalone gate built (kv {tuple(_gw['eg_kv'].shape)}, pdl {int(bool(a.pdl))})")
+if os.environ.get("DSV41_E2E_KEYS", "0") != "0" and RANK == 0:
+    for _i in range(min(2, a.layers)):
+        log(f"  keys attn{_i}: " + " ".join(sorted(k for k in attn[_i].w if any(t in k for t in ("eg_", "h_pre", "streams", "x")))))
+        log(f"  keys moe{_i}: " + " ".join(sorted(k for k in moe[_i].w if any(t in k for t in ("eg_", "h_pre", "streams", "x")))))
+        if attn[_i].bufs:
+            log(f"  bufs attn{_i}: " + " ".join(sorted(attn[_i].bufs[0])))
+        if moe[_i].bufs:
+            log(f"  bufs moe{_i}: " + " ".join(sorted(moe[_i].bufs[0])))
+
+# 12.59.2: with the hop's post the head layer's head_nodes leave the MoE kernel. This run's T is 1, and the static
+# head kernel is built for T=8 only, so the head is computed here: this rank's vocab rows of head_w (the static head's
+# own shard), fp32, gathered in rank order and trimmed to the vocab -- the same three steps head_nodes does.
+HEAD_K = True
+
+
+def _head_logits(i, x):
+    hw = moe[i].w["head_w"]
+    part = torch.matmul(x.float(), hw.float().t()).contiguous()
+    if WORLD > 1:
+        buf = torch.empty(WORLD * part.shape[0], part.shape[1], dtype=part.dtype, device=part.device)
+        dist.all_gather_into_tensor(buf, part)
+        full = buf.view(WORLD, part.shape[0], part.shape[1]).reshape(-1)
+    else:
+        full = part.reshape(-1)
+    V = moe[i].w["logits"].shape[1]
+    return full[:V].view(1, V)
 
 # ---- one kernel a layer (--fuse-sublayers) -------------------------------------------------------------------
 # Built AFTER the two-kernel layers: each fused kernel is the two layers' own graphs on one mpk, planned by their own
@@ -671,6 +760,46 @@ def _prepare_sublayers() -> None:
         FSUB.append((fused[i], fused[i].out_streams().view(T, HC, HID), moe[i].w.get("x_out")))
 
 
+def _hop_attn(i: int, R: torch.Tensor):
+    """sgl-nvidia-mega's hop A for the attention post (DSV41_E2E_HOP): the sum_store's local TP-partial from the
+    exchange's current launch set, then AllReduceMHC (3-generation mailbox + PDL) does the all-reduce, the mHC post
+    and the RMSNorm. Returns (streams_out [T, HC*HID], x_out [T, HID])."""
+    lay = attn[i]
+    # DSV41_NO_ATTN_POST: sum_store wrote the LOCAL K-sum to the fixed `partial` buffer (no exchange, no set parity),
+    # so the graph replays read the same address.
+    x = lay.w["partial"].view(T, HID).contiguous()
+    coef = lay.bufs[0]["hc_coef"].view(torch.float32)
+    pre = coef[0:HC].view(T, HC).contiguous()
+    post = coef[HC:2 * HC].view(T, HC).contiguous()
+    comb = coef[2 * HC:2 * HC + HC * HC].view(T, HC, HC).contiguous()
+    # (12.59.5) an Engram host has no next input (its Engram layer derives x from R on the host), so it has no
+    # gamma_next: the hop still runs the post and writes R; the norm it computes with a ones weight is discarded.
+    _gam = lay.w.get("gamma_next")
+    if _gam is None:
+        _gam = _GAMMA_ONES
+    so, xo = HOP(x, R.view(T, HC, HID).contiguous(), post, comb, pre,
+                 _gam.contiguous(), HOP_EPS)
+    HOPIN[i] = x
+    HOPOUT[i] = (so, xo)      # the SIG hashes these tensors: the hop's outputs are not in the static w anymore
+    return so.view(T, HC, HID), xo.view(T, HID)
+
+
+def _hop_moe(i: int, R: torch.Tensor):
+    """hop B: the MoE's local partial (sum_store LOCAL_ONLY) + AllReduceMHC for the TP all-reduce, the mHC post and
+    the next norm. Returns (streams_out [T, HC, HID], x_out [T, HID])."""
+    lay = moe[i]
+    x = lay.w["partial"].view(T, HID).contiguous()
+    coef = lay.bufs[0]["hc_coef"].view(torch.float32)
+    pre = coef[0:HC].view(T, HC).contiguous()
+    post = coef[HC:2 * HC].view(T, HC).contiguous()
+    comb = coef[2 * HC:2 * HC + HC * HC].view(T, HC, HC).contiguous()
+    so, xo = HOP(x, R.view(T, HC, HID).contiguous(), post, comb, pre,
+                 (lay.w["gamma_next"] if "gamma_next" in lay.w else _GAMMA_ONES).contiguous(), HOP_EPS)
+    HOPIN[i] = x
+    HOPOUT[i] = (so, xo)      # the SIG hashes these tensors: the hop's outputs are not in the static w anymore
+    return so.view(T, HC, HID), xo.view(T, HID)
+
+
 def _sublayer(i: int) -> None:
     """Layer i's two launches (attention, then MoE) and the state the next sublayer reads.
 
@@ -730,7 +859,7 @@ def _sublayer(i: int) -> None:
                     t.view(torch.uint8).fill_(0xAB)
                     log(f"attn L{i}: {tn} tagged 0xAB")
     _t0 = time.perf_counter() if (HOSTT and not _CAP) else 0.0
-    ai.run(xx, p, R)
+    ai.run(xx, p, R, emb=(EG_EMB.get(i) if (GATE_ON and EG_ON and i in EG_HOST) else None))
     if not _CAP:
         _wait(ai, f"attn L{i}")
         _sync()                              # the ranks in lockstep before the next kernel (see _sync)
@@ -739,19 +868,32 @@ def _sublayer(i: int) -> None:
         if TRACE and i in TRACE:
             torch.cuda.synchronize(dev)
             log(f"attn L{i} AFTER" + "\n" + _trace(attn[i], f"L{i} after"))
-    R = aR
-    xx = aX                               # the post's next input = this MoE's x
+    if HOP_ON and HOP_ATTN:
+        R, xx = _hop_attn(i, R)
+    else:
+        R = aR
+        xx = aX                           # the post's next input = this MoE's x
     _t0 = time.perf_counter() if (HOSTT and not _CAP) else 0.0
-    mi.run(xx, R, emb=EG_EMB.get(i))
+    mi.run(xx, R, emb=(None if (GATE_ON and EG_ON and i in EG_HOST) else EG_EMB.get(i)))
     if not _CAP:
         _wait(mi, f"moe L{i}")
         _sync()
         if HOSTT:
             _HW["moe"] = _HW.get("moe", 0.0) + time.perf_counter() - _t0
-    R = mR
-    # (norm_next) the next attention's x; the last layer's: the head's input. An Engram host writes no x_out --
-    # EG_LAYERS follows every host with its own layer, which overwrites xx from R'' first.
-    xx = mX if not (EG_ON and i in EG_HOST) else xx
+    if HOP_ON and NO_MOE_POST and (GATE_ON or not (EG_ON and i in EG_HOST)):
+        R, xx = _hop_moe(i, R)
+        if HEAD_K and "head_w" in moe[i].w:   # 12.59.2: the head runs here, after the hop, not in the MoE
+            moe[i].w["logits"].copy_(_head_logits(i, xx.view(T, HID)))
+        if i in GATE_K and os.environ.get("DSV41_E2E_GATE_LAUNCH", "1") != "0":   # 12.59.5 (the flag: isolation runs)
+            _gsk, _gw = GATE_K[i]
+            if _gw["streams"].data_ptr() != R.data_ptr():
+                _gsk.rebind("streams", R.data_ptr())
+            _gsk.launch_stream(torch.cuda.current_stream().cuda_stream, False)
+    else:
+        R = mR
+        # (norm_next) the next attention's x; the last layer's: the head's input. An Engram host writes no x_out --
+        # EG_LAYERS follows every host with its own layer, which overwrites xx from R'' first.
+        xx = mX if not (EG_ON and i in EG_HOST) else xx
     if not _CAP and a.sync_every and (i + 1) % a.sync_every == 0 and i + 1 < a.layers:
         _sync()
     _SX, _SR = xx, R
@@ -792,12 +934,16 @@ def _seg_entry(lo: int):
     return X_EG, moe[lo - 1].w["streams_eg"].view(T, HC, HID)
 
 
-GRAPH_RESET = os.environ.get("DSV41_E2E_GRAPH_RESET", "0") != "0"
+GRAPH_RESET = os.environ.get("DSV41_E2E_GRAPH_RESET", "0") != "0"   # DEPRECATED (FINDINGS 12.59): barrier bookkeeping
 
 
 def _reset_gen(stream=None) -> None:
     """Zero this GPU's launch number, arrival count and hello slot on the capture stream (one call per rank: every
     rank owns its own three words). Inside a whole-step graph this would make replay k start where replay 1 did.
+
+    DEPRECATED (FINDINGS_correctness.md 12.59, 2026-11-29): this resets a barrier's bookkeeping, and the barrier is
+    abolished on the hop chain -- the 3-generation mailbox is data-driven, so there is nothing per-replay to reset.
+    Do not reach for GRAPH_RESET to explain a hop drift.
 
     MEASURED, and why it is OFF by default: it deadlocks. Zeroing this rank's copy of the EXCHANGE_HELLO slots also
     wipes what a peer may already have written for the step it is still in (the ranks are not host-synchronized per
@@ -863,8 +1009,17 @@ def _sig():
     if lay is not None:
         fp = lay.detach().view(torch.int32).reshape(-1).cpu()
         _SIG_LOG.append((_SIG_IDX[0], int(fp[0]), int(fp.argmax())))
+    tb = {}
+    for i, (so, xo) in HOPOUT.items():      # the hop's real outputs (the static w holds placeholders on those layers)
+        cur[f"hop{i}.so"] = int(so.view(torch.int32).to(torch.int64).sum())
+        cur[f"hop{i}.xo"] = int(xo.view(torch.int32).to(torch.int64).sum())
+        tb[f"hop{i}.so"] = so.detach()
+        tb[f"hop{i}.xo"] = xo.detach()
+    for _nm, _t in (("x_in", x), ("zeros_R", zeros_R)):
+        cur[_nm] = int(_t.view(torch.int32).to(torch.int64).sum())
     if _SIG_FIRST[0] is None:
-        cur = {}
+        # do NOT restart `cur`: the baseline must include every layer's outputs (else layers past the detailed
+        # range read as "new" and the SIG reports a drift that is only its own scope)
         # every tensor of the first few layers (not just the outputs): attn1 is a Reuse layer, so it reads its source
         # layer's compress_cache / compress_idx, and a drift in one of THOSE with an unchanged x_out names the kernel
         # whose side buffer is not being re-armed. X_EG is the host-written Engram input, hashed to separate "the host
@@ -882,19 +1037,70 @@ def _sig():
                             if v.dtype != torch.uint8 else int(v.to(torch.int64).sum())
         cur["X_EG"] = int(X_EG.view(torch.int32).to(torch.int64).sum())
         _SIG_FIRST[0] = cur
-        log(f"  sig step {_SIG_IDX[0]:>2}: baseline ({len(cur)} tensors of layers 0-2)")
+        _SIG_PREV[0] = cur
+        if SIG_DIFF:
+            _SIG_KEEP[0] = {k: v.clone() for k, v in tb.items()}
+        log(f"  sig step {_SIG_IDX[0]:>2}: baseline ({len(cur)} tensors, all {a.layers} layers + layers 0-2 detail)")
         return
     bad = [k for k in cur if _SIG_FIRST[0].get(k) != cur[k]]
     tag = "" if not bad else f"  <- {len(bad)} differ: {bad[:4]}"
     log(f"  sig step {_SIG_IDX[0]:>2}: {'same' if not bad else 'drift'}{tag}")
+    if _SIG_PREV[0] is not None:
+        chg = [k for k in cur if _SIG_PREV[0].get(k) != cur[k]]
+        log(f"    vs prev: {'same' if not chg else f'{len(chg)} differ {chg[:4]}'}")
+    _SIG_PREV[0] = cur
+    if SIG_SAVE:
+        os.makedirs(SIG_SAVE, exist_ok=True)
+        with open(os.path.join(SIG_SAVE, f"sig_{_SIG_IDX[0]:02d}.json"), "w") as _fh:
+            json.dump(cur, _fh)
+    if HOP_PTR and HOP is not None:
+        st = HOP._stage_state.tolist()
+        sent = int((HOP._mailbox.view(torch.int16) == -32768).sum())
+        if len(HOPOUT) <= 8:
+            desc = []
+            for i, (so, xo) in HOPOUT.items():
+                xi = HOPIN.get(i)
+                desc.append(f"hop{i} x={xi.data_ptr():#x} so={so.data_ptr():#x} xo={xo.data_ptr():#x}")
+            log(f"    ptr stage {st} sentinels {sent}/{HOP._mailbox.numel()} " + " | ".join(desc))
+        if _SIG_IDX[0] == 2:
+            def _groups(d, f):
+                g = {}
+                for i, t in d.items():
+                    g.setdefault(f(t), []).append(i)
+                return {p: ls for p, ls in g.items() if len(ls) > 1}
+            xg = _groups(HOPIN, lambda t: t.data_ptr())
+            sog = _groups({i: v[0] for i, v in HOPOUT.items()}, lambda t: t.data_ptr())
+            xog = _groups({i: v[1] for i, v in HOPOUT.items()}, lambda t: t.data_ptr())
+            log(f"    alias stage {st} sent {sent} x {xg} so {sog} xo {xog}")
+    if SIG_DIFF and bad and _SIG_IDX[0] <= 4:
+        for k in bad:
+            ref = (_SIG_KEEP[0] or {}).get(k)
+            now = tb.get(k)
+            if ref is None or now is None:
+                continue
+            d = (now.float() - ref.float()).abs().flatten()
+            nz = int((d != 0).sum())
+            if not nz:
+                continue
+            idx = torch.nonzero(d).flatten()[:8].tolist()
+            rel = d / (ref.float().abs().flatten() + 1e-6)
+            log(f"    diff {k}: nz {nz}/{d.numel()} max {float(d.max()):.3e} "
+                f"relmax {float(rel.max()):.3e} first {idx}")
 
 
 _SIG_LOG = []
 _SIG_FIRST = [None]
+SIG_DIFF = os.environ.get("DSV41_E2E_SIG_DIFF", "0") != "0"
+SIG_SAVE = os.environ.get("DSV41_E2E_SIG_SAVE", "")   # a dir: every step's fingerprint as JSON (eager vs graph)
+_SIG_KEEP = [None]
+_SIG_PREV = [None]
 _SIG_IDX = [0]
+HOPOUT = {}      # per layer, the hop's (streams_out, x_out) tensors (the SIG's real per-layer state)
+HOPIN = {}       # per layer, the hop's x (the TP partial it publishes)
 
 
 def step():
+    STEP_GEN.add_(1)   # (12.59.6) every rank the same value: the 3-generation kv reads gen % 3
     """One decode step: the layers' launches in order (the last MoE's kernel also runs the head), as 3 graph replays
     joined by the 2 host-side Engram derivations."""
     global _SX, _SR
@@ -910,6 +1116,20 @@ def step():
     if TABLES is not None:                   # once for the step: every attention layer reads these (see attn's build)
         Lm.attn_demo.window_tables(TABLES)
     Lm.set_launch_stream()                   # (all 80 launches are on this step's stream: cached, see _launch)
+    if HOP_ON and HOP is not None and HOP_RESET:
+        # (12.59.7) DIAGNOSIS ONLY, and it deadlocks: the ring advances itself -- the publisher reads stage_state[0]
+        # (NEXT_STAGE), writes generation `stage`, then sets stage_state[1] = stage; the consumer polls
+        # stage_state[1] and re-arms the generation it read. Forcing both words back to 0 and wiping all three
+        # generations every step is not a re-arm, it is a protocol reset in the middle of one: a rank that is still
+        # polling generation g in step n has its fragments overwritten with sentinels by a rank that already entered
+        # step n + 1, so it never sees them, never finishes, never publishes its own contribution, and every rank
+        # ends up spinning. Measured (8 ranks, 1 layer, TPB=0 + --pdl 1, GATE_LAUNCH=0): step 1 clean, step 2 hangs
+        # in the hop with all SMs idle, 7 ranks exit on the watchdog, 1 spins at 100%. The ring needs no per-step
+        # host op: 3 generations tolerate a drift of 2 steps, which is the whole point of it.
+        HOP._stage_state.zero_()
+        HOP._mailbox.view(torch.int16).fill_(-32768)
+        if HOP_SYNC:                         # diagnosis: is the re-arm ordered before the replay?
+            torch.cuda.synchronize(dev)
     if _G:
         for k, (lo, hi) in enumerate(_SEGS):
             if lo:
@@ -931,7 +1151,12 @@ def step():
 
 def _sync():
     """The ranks back in lockstep. A static layer's sum_store collects every rank's part through the exchange regions,
-    so all ranks must run the same kernel: their streams are independent, so without this they drift apart."""
+    so all ranks must run the same kernel: their streams are independent, so without this they drift apart.
+
+    DEPRECATED (FINDINGS_correctness.md 12.59, 2026-11-29): the barrier route is abolished on the hop chain. The
+    cross-rank reduction is the 3-generation Lamport mailbox (AllReduceMHC): sum_store writes a LOCAL_ONLY partial and
+    the hop publishes/polls it. Nothing below should be enabled for a hop run; it stays as the diagnostic/fallback
+    path of the pre-hop builds."""
     # torch.cuda.synchronize() waits for THIS process's GPU only: it leaves the ranks free to be at different
     # launches, and sum_store then writes exchange set (n+1)%2 while a peer polls set n%2 (hc_post_combine's 4
     # CTAs never end). The barrier is what launch_func does host-side for a one-process run.
@@ -1000,10 +1225,208 @@ if PTRS:                                      # diagnosis: two names on one addr
                 log(f"  L{li} attn {nm:20s} 0x{p:x} {t.numel() * t.element_size():7d}B"
                     + (f"  ALIASES {alias}" if alias else ""))
 
+if HOP_ON:
+    assert not FUSE, "DSV41_E2E_HOP needs DSV41_E2E_FUSE=0 (the two-kernel chain)"
+    import sys as _sys
+    _sys.path.insert(0, "/opt/dlami/nvme/saboxu/sgl-nvidia-mega")
+    from sgl_nvidia_mega.deepseek_v41.sm103.all_reduce_mhc import AllReduceMHC
+    _cfg = json.load(open(os.path.join(a.checkpoint, "config.json")))["text_config"]
+    HOP = AllReduceMHC(hidden_size=HID, hc_mult=HC, max_num_tokens=T,
+                       top_k=int(_cfg["num_experts_per_tok"]), device=dev, group=GROUP)
+    HOP_EPS = float(_cfg["rms_norm_eps"])
+    log(f"[hop] AllReduceMHC built: hidden {HID} hc {HC} top_k {int(_cfg['num_experts_per_tok'])} eps {HOP_EPS:g}")
 _prepare_sublayers()      # (the per-layer tensors _sublayer binds: constant from here on, see its docstring)
+if HOP_ON and HOP is not None:
+    # (12.59.7) the ring's arming has to be ordered across the ranks, ONCE: the constructor filled every slot with the
+    # BF16 negative-zero sentinel on this rank's stream, and the first publish of any rank must not land before every
+    # rank's fill (otherwise the same wipe-from-ahead that the per-step reset caused). The symmetric-memory rendezvous
+    # orders the allocation, not this fill. Nothing per step: after this the ring advances itself.
+    torch.cuda.synchronize(dev)
+    dist.barrier()
 step()
 torch.cuda.synchronize()
-log("one step done" + (f"; logits {tuple(moe[-1].w['logits'].shape)}" if moe[-1].head else ""))# Which sublayer first went bad. Every layer keeps its own x_out, so one pass locates the break: this is the line
+log("one step done" + (f"; logits {tuple(moe[-1].w['logits'].shape)}" if moe[-1].head else ""))
+if os.environ.get("DSV41_E2E_HOP_PROBE"):
+    # (hop prototype, sgl-nvidia-mega 3-gen mailbox) The L3 sublayer's partials and mHC triplet, as the plugin's
+    # AllReduceMHC takes them: print every tensor of the static layer and the 32 fp32 coefficients.
+    def _pt(tag, d):
+        for k, v in (d or {}).items():
+            if torch.is_tensor(v):
+                print(f"[probe] {tag}.{k}: shape={tuple(v.shape)} dtype={v.dtype} "
+                      f"bytes={v.numel() * v.element_size()}", flush=True)
+    _i = a.layers - 1
+    _ab = (attn[_i].bufs[0] if attn[_i].bufs else None) or {}
+    _mb = (moe[_i].bufs[0] if moe[_i].bufs else None) or {}
+    _pt(f"attn{_i}.w", attn[_i].w)
+    _pt(f"attn{_i}.bufs[0]", _ab)
+    _pt(f"moe{_i}.w", moe[_i].w)
+    _pt(f"moe{_i}.bufs[0]", _mb)
+    _c = _ab.get("hc_coef")
+    if _c is not None:
+        print(f"[probe] attn{_i}.hc_coef shape={tuple(_c.shape)} dtype={_c.dtype} "
+              f"vals={_c.flatten()[:32].float().tolist()}", flush=True)
+    for _n in ("wo_b_part", "oa_q", "o_q", "streams", "streams_out", "x_out", "y_sent",
+               "hc_mix", "wo_a_part"):
+        for _tag, _d in ((f"attn{_i}.w", attn[_i].w), (f"attn{_i}.bufs[0]", _ab),
+                         (f"moe{_i}.w", moe[_i].w), (f"moe{_i}.bufs[0]", _mb)):
+            _v = _d.get(_n)
+            if torch.is_tensor(_v):
+                print(f"[probe] HOP {_tag}.{_n}: shape={tuple(_v.shape)} dtype={_v.dtype} "
+                      f"bytes={_v.numel() * _v.element_size()}", flush=True)
+if os.environ.get("DSV41_E2E_HOP_SHAPE"):
+    # Where the sum_store exchange actually lives: attn.shared, the node buffers, or the fused layer's fresh buffers.
+    _i = a.layers - 1
+    for _tag, _d in (("attn.shared", getattr(attn[_i], "shared", None)),
+                     ("attn.bufs", attn[_i].bufs[0] if attn[_i].bufs else None),
+                     ("fused.w", fused[_i].w if FUSE else None),
+                     ("fused.bufs", fused[_i].bufs[0] if (FUSE and fused[_i].bufs) else None)):
+        if not isinstance(_d, dict):
+            print(f"[shape] {_tag}: not a dict ({type(_d).__name__})", flush=True)
+            continue
+        for _k, _v in _d.items():
+            if torch.is_tensor(_v) and ("sent" in _k or _k.split(".")[-1] in ("y", "y_sent", "sent")):
+                print(f"[shape] {_tag}.{_k}: {tuple(_v.shape)} {_v.dtype} "
+                      f"bytes={_v.numel() * _v.element_size()} "
+                      f"finite={bool(torch.isfinite(_v.float()).all())}", flush=True)
+if os.environ.get("DSV41_E2E_HOP_RUN"):
+    # (hop prototype) Run sgl-nvidia-mega's AllReduceMHC on the static L3 partial and compare it with the static
+    # post. x = the local K-sum of wo_b_part (sum_store's pre-cross-rank step); residual = streams; the mHC triplet
+    # is the 32 fp32 in hc_coef (pre[HC], post[HC], comb[HC][HC], zeros).
+    import sys as _sys
+    import json as _json
+    _sys.path.insert(0, "/opt/dlami/nvme/saboxu/sgl-nvidia-mega")
+    from sgl_nvidia_mega.deepseek_v41.sm103.all_reduce_mhc import AllReduceMHC
+    _i = a.layers - 1
+    _cfg = _json.load(open(os.path.join(a.checkpoint, "config.json")))["text_config"]
+    _hc = int(_cfg["hc_mult"])
+    _hid = int(_cfg["hidden_size"])
+    _topk = int(_cfg["num_experts_per_tok"])
+    _bufs = (fused[_i].bufs[0] if (FUSE and fused[_i].bufs) else None) or {}
+    if FUSE:
+        # The fused kernel keeps the sum_store exchange in its own fresh buffers: a.y_sent [tp, T, H] holds each
+        # rank's TP-partial (a.wo_b_part is a dead scratch, read back NaN). a.hc_coef/a.y/a.x_out/a.streams_out
+        # are the post's I/O; the residual is the previous MoE's streams_out (the actual R the chain passes).
+        _src = fused[_i].w
+        _parts_t, _coef_t = _bufs["a.y_sent"], _src["a.hc_coef"]
+        _gamma_t, _y_t = _src["a.gamma_next"], _src["a.y"]
+        _xout_t, _sout_t = _src["a.x_out"], _src["a.streams_out"]
+        _prev = moe[_i - 1].w
+        _res_t = _prev["streams_eg"] if "streams_eg" in _prev else _prev["streams_out"]
+    else:
+        _ab = (attn[_i].bufs[0] if attn[_i].bufs else None) or {}
+        _parts_t, _coef_t = _ab["wo_b_part"], _ab["hc_coef"]
+        _gamma_t, _y_t = attn[_i].w["gamma_next"], attn[_i].w["y"]
+        _xout_t, _sout_t = attn[_i].w["x_out"], attn[_i].w["streams_out"]
+        _res_t = attn[_i].w["streams"]
+    _sent = None
+    for _d in (_bufs, (fused[_i].w if FUSE else {}), attn[_i].w):
+        for _k, _v in (_d or {}).items():
+            if "sent" in _k and torch.is_tensor(_v):
+                if RANK == 0:
+                    print(f"[hop] SENT candidate {_k}: shape={tuple(_v.shape)} dtype={_v.dtype}", flush=True)
+                if _sent is None or _k.startswith("a."):
+                    _sent = _v
+    _parts = _parts_t.view(torch.bfloat16).view(-1, _hid)             # [K-parts, HID]
+    _x = _parts.float().sum(0).to(torch.bfloat16).view(T, _hid).contiguous()
+    if _sent is not None:
+        # The sum_store's exchange holds each rank's TP-partial: sent [tp x T, N] (the docstring) or [T, tp, N].
+        _sv = _sent.view(torch.bfloat16) if _sent.dtype == torch.uint8 else _sent
+        _f = _sv.reshape(-1)
+        if _f.numel() == WORLD * T * _hid:
+            _x = _f.view(WORLD, T, _hid)[RANK].view(T, _hid).contiguous()
+        elif _f.numel() == T * WORLD * _hid:
+            _x = _f.view(T, WORLD, _hid)[:, RANK].view(T, _hid).contiguous()
+        if RANK == 0:
+            print(f"[hop] SENT used {tuple(_sv.shape)} -> x {tuple(_x.shape)} "
+                  f"finite={bool(torch.isfinite(_x.float()).all())}", flush=True)
+    _res = _res_t.view(T, _hc, _hid).contiguous()
+    _coef = _coef_t.view(torch.float32)                               # [32]
+    _pre = _coef[0:_hc].view(T, _hc).contiguous()
+    _post = _coef[_hc:2 * _hc].view(T, _hc).contiguous()
+    _comb = _coef[2 * _hc:2 * _hc + _hc * _hc].view(T, _hc, _hc).contiguous()
+    _gamma = _gamma_t.contiguous()
+    _eps = float(_cfg["rms_norm_eps"])
+    log(f"[hop] partials {tuple(_parts.shape)} -> x {tuple(_x.shape)}; residual {tuple(_res.shape)}; "
+        f"pre {tuple(_pre.shape)} post {tuple(_post.shape)} comb {tuple(_comb.shape)} eps {_eps:g}")
+    _hop = AllReduceMHC(hidden_size=_hid, hc_mult=_hc, max_num_tokens=T, top_k=_topk, device=dev, group=GROUP)
+    _so, _xo = _hop(_x, _res, _post, _comb, _pre, _gamma, _eps)
+    torch.cuda.synchronize()
+
+    def _cmp(tag, got, ref):
+        g = got.detach().float().double().reshape(-1)
+        r = ref.detach().float().double().reshape(-1)
+        rr = (((g - r) ** 2).sum() / (r ** 2).sum()).sqrt().item()
+        beq = (got.detach().view(torch.int16).reshape(-1) == ref.detach().view(torch.int16).reshape(-1)).float().mean().item()
+        print(f"[hop] {tag}: got={tuple(got.shape)} ref={tuple(ref.shape)} bit_eq={beq:.4f} relRMS={rr:.3e}", flush=True)
+
+    def _st(tag, t):
+        tt = t.detach().float().reshape(-1)
+        print(f"[hop] IN {tag}: shape={tuple(t.shape)} finite={bool(torch.isfinite(tt).all())} "
+              f"min={tt.min().item():.4g} max={tt.max().item():.4g} mean={tt.mean().item():.4g}", flush=True)
+
+    # A second call on the already-all-reduced y isolates the post/triplet from the partial's all-reduce. It is a
+    # parity probe only (the hop all-reduces y again, so its value is not the reference); a finite answer means the
+    # mailbox + post run, a NaN means the inputs/triplet are wrong.
+    _y = _y_t.view(T, _hid).contiguous()
+    _so2, _xo2 = _hop(_y, _res, _post, _comb, _pre, _gamma, _eps)
+    torch.cuda.synchronize()
+    if RANK == 0:
+        for _tag, _t in (("wo_b_part", _parts), ("x_local", _x), ("residual", _res),
+                         ("pre", _pre), ("post", _post), ("comb", _comb), ("gamma", _gamma),
+                         ("static_x_out", _xout_t),
+                         ("static_streams_out", _sout_t),
+                         ("hop_x_out", _xo), ("hop_streams_out", _so),
+                         ("hop2_y_x_out", _xo2), ("hop2_y_streams_out", _so2)):
+            _st(_tag, _t)
+        _cmp("x_out", _xo, _xout_t)
+        _cmp("streams_out", _so.view(T, _hc * _hid), _sout_t)
+    dist.barrier()
+if os.environ.get("DSV41_E2E_HOP_POOL"):
+    # The real sum_store exchange: the pool's local view (a.y_sent at offset 0, both launch sets). The layer.cu's
+    # "exchange" tensors are placeholders; a.wo_b_part is a dead scratch (both read NaN).
+    import sys as _sys2
+    import json as _json2
+    _sys2.path.insert(0, "/opt/dlami/nvme/saboxu/sgl-nvidia-mega")
+    from sgl_nvidia_mega.deepseek_v41.sm103.all_reduce_mhc import AllReduceMHC
+    _i = a.layers - 1
+    _cfg = _json2.load(open(os.path.join(a.checkpoint, "config.json")))["text_config"]
+    _hc, _hid, _topk = int(_cfg["hc_mult"]), int(_cfg["hidden_size"]), int(_cfg["num_experts_per_tok"])
+    _eps = float(_cfg["rms_norm_eps"])
+    _src = fused[_i].w
+    _prev = moe[_i - 1].w
+    _res = (_prev["streams_eg"] if "streams_eg" in _prev else _prev["streams_out"]).view(T, _hc, _hid).contiguous()
+    _coef = _src["a.hc_coef"].view(torch.float32)
+    _pre = _coef[0:_hc].view(T, _hc).contiguous()
+    _post = _coef[_hc:2 * _hc].view(T, _hc).contiguous()
+    _comb = _coef[2 * _hc:2 * _hc + _hc * _hc].view(T, _hc, _hc).contiguous()
+    _gamma = _src["a.gamma_next"].contiguous()
+    _xout_t, _sout_t = _src["a.x_out"], _src["a.streams_out"]
+    _exv = getattr(fused[_i], "exchange_view", None)
+    _hop = AllReduceMHC(hidden_size=_hid, hc_mult=_hc, max_num_tokens=T, top_k=_topk, device=dev, group=GROUP)
+    _sets = []
+    if _exv is not None:
+        _setb = _exv.numel() // 2
+        for _s in (0, 1):
+            _raw = _exv[_s * _setb:_s * _setb + 81920].view(torch.bfloat16)
+            _sets.append((_s, _raw.view(WORLD, T, _hid)[RANK].view(T, _hid).contiguous()))
+    else:
+        _sets.append((None, _src["a.y"].view(T, _hid).contiguous()))
+    for _s, _x in _sets:
+        _so, _xo = _hop(_x, _res, _post, _comb, _pre, _gamma, _eps)
+        torch.cuda.synchronize()
+        if RANK == 0:
+            print(f"[pool] set={_s} x finite={bool(torch.isfinite(_x.float()).all())} "
+                  f"x_out finite={bool(torch.isfinite(_xo.float()).all())}", flush=True)
+            for _tag, _g, _r in (("x_out", _xo, _xout_t),
+                                 ("streams_out", _so.view(T, _hc * _hid), _sout_t)):
+                _gg = _g.detach().float().double().reshape(-1)
+                _rr = _r.detach().float().double().reshape(-1)
+                _eq = (_g.detach().view(torch.int16).reshape(-1) ==
+                       _r.detach().view(torch.int16).reshape(-1)).float().mean().item()
+                _rms = (((_gg - _rr) ** 2).sum() / (_rr ** 2).sum()).sqrt().item()
+                print(f"[pool] set={_s} {_tag}: bit_eq={_eq:.4f} relRMS={_rms:.3e}", flush=True)
+    dist.barrier()
+# Which sublayer first went bad. Every layer keeps its own x_out, so one pass locates the break: this is the line
 # that turns "the output is NaN" into "L3 or L4, by timing" (FINDINGS_correctness.md §4). Ran on the default path
 # too, not only under DEBUG: a run whose numbers are NaN must not read as a clean step.
 def _fin(t):
@@ -1254,6 +1677,74 @@ if RANK == 0:
                         t.detach().contiguous().cpu().view(torch.uint16).numpy().tofile(
                             os.path.join(CHAINDUMP, f"{pre}{li}_{key}.bin"))
         log(f"wrote the chain dump to {CHAINDUMP}")
+if a.task_times:
+    # The span's own composition: per SM, the tasks it ran and how long each took (an entry's start to the next entry's
+    # start; the last one's end is its own last warp). Needs the timing build (DSV41_STATIC_TIMING=1).
+    import numpy as _np
+    from mirage.mpk.static_harness import Harness
+    step()
+    torch.cuda.synchronize()
+    dist.barrier()
+    def _plan_of(outdir):
+        """A single-sublayer build's own lists: per SM, its (graph_idx, pos) entries in order, and graph_idx -> name."""
+        d = json.load(open(os.path.join(outdir, "schedules", "schedule_gpu0.json")))
+        nm = {int(k): v["name"] for k, v in d["nodes"].items()}
+        per = [[(int(d["all_tasks"][t]["node"]), tuple(d["all_tasks"][t]["pos"])) for t in q]
+               for q in d["worker_task_queues"]]
+        return per, nm
+    out = {}
+    for i in range(a.layers):
+        if not FUSE:      # the two-kernel chain: the same per-task table, two layers (attn then its moe)
+            for tag, lay in (("attn", attn[i]), ("moe", moe[i])):
+                tt = Harness(lay.sk).task_times()[0]
+                per_sm, node_names = _plan_of(lay.out)
+                rows = []
+                for sm, entries in enumerate(tt):
+                    lst = per_sm[sm]
+                    proc = []
+                    for k, (st, en, s0, s1) in enumerate(entries):
+                        if not st or k >= len(lst):
+                            break
+                        proc.append({"node": node_names[lst[k][0]], "pos": list(lst[k][1]),
+                                     "start": int(st), "end": int(en), "stage0": int(s0), "stage1": int(s1)})
+                    for k in range(len(proc) - 1):
+                        proc[k]["busy"] = proc[k + 1]["start"] - proc[k]["start"]
+                    if proc:
+                        proc[-1]["busy"] = max(0, proc[-1]["end"] - proc[-1]["start"])
+                    rows.append({"sm": sm, "tasks": proc})
+                out[f"{tag}{i}"] = {"t0": min(r["tasks"][0]["start"] for r in rows if r["tasks"]), "rows": rows}
+            continue
+        sk = fused[i].sk
+        tt = Harness(sk).task_times()[0]           # this rank's GPU: [sm][entry] = (start, last warp end, st0, st1)
+        rows = []
+        for sm, entries in enumerate(tt):
+            lst = fused[i].per_sm[sm]
+            proc = []
+            for k, (st, en, s0, s1) in enumerate(entries):
+                if not st or k >= len(lst):
+                    break
+                proc.append({"node": fused[i].node_names[lst[k][0]], "pos": list(lst[k][1]),
+                             "start": int(st), "end": int(en), "stage0": int(s0), "stage1": int(s1)})
+            for k in range(len(proc) - 1):         # how long the SM spent on the entry: to the next entry's start
+                proc[k]["busy"] = proc[k + 1]["start"] - proc[k]["start"]
+            if proc:
+                proc[-1]["busy"] = max(0, proc[-1]["end"] - proc[-1]["start"])
+            rows.append({"sm": sm, "tasks": proc})
+        out[f"fused{i}"] = {"t0": min(r["tasks"][0]["start"] for r in rows if r["tasks"]),
+                            "rows": rows}
+        if RANK == 0:
+            busy = {f"sm{r['sm']}": sum(t["busy"] for t in r["tasks"]) / 1e3 for r in rows}
+            tot = sum(busy.values())
+            worst = sorted(busy.items(), key=lambda kv: -kv[1])[:3]
+            many = sorted(rows, key=lambda r: -sum(t["busy"] for t in r["tasks"]))[0]
+            print(f"[tasks] fused{i}: {len(rows)} SMs, task-busy total {tot:.1f} us, mean {tot / len(busy):.1f}, "
+                  f"worst " + " ".join(f"{k} {v:.0f}" for k, v in worst), flush=True)
+            print("[tasks]    its heaviest SM runs: " + "  ".join(
+                f"{t['node']} {t['busy'] / 1e3:.1f}" for t in many["tasks"]), flush=True)
+    if RANK == 0:
+        json.dump(out, open(a.task_times, "w"))
+
+
 if a.spans:
     # Per-launch attribution. The spans must be read AFTER the launches finish: span_us() is a host read of the
     # kernel's own stamps, so calling it inside the loop would synchronize and destroy the very gaps being measured.

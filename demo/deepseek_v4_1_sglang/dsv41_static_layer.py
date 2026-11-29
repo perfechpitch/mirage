@@ -227,6 +227,9 @@ class ExchangePool:
         assert nbytes <= self.slot and self.taken < self.slots, "ExchangePool: more or larger regions than its slots"
         off = self.taken * self.slot
         self.taken += 1
+        # the local copy's view of this layer's region (the hop prototype reads the sum_store exchange through it;
+        # the layer.cu's "exchange" tensors are placeholders, not this allocation)
+        self.last_view = self.buf[off:off + nbytes]
         return self.mc + off, self.buf.data_ptr() + off
 
 
@@ -488,6 +491,12 @@ class StepTables:
 def _launch(layer) -> None:
     """One sublayer's launch, for every class (StaticAttn, StaticMoE, StaticHead).
 
+    DEPRECATED PATH (FINDINGS_correctness.md 12.59, 2026-11-29): the TP start barrier described here is abolished for
+    the hop chain -- the cross-rank reduction is the 3-generation Lamport mailbox (AllReduceMHC), which is
+    data-driven, replay-safe and PDL-compatible. The barrier assumed the host's launch spacing, which a graph replay
+    does not provide (measured: third replay onward drifts; 40 layers 3.09x band). The text below is kept because it
+    still describes the diagnostic/fallback builds.
+
     A serving build (-DSTATIC_RESET_IN_KERNEL) queues the launch on the caller's stream; the kernels keep the ranks
     together through core.cuh's TP start barrier. A host-reset build (DSV41_STATIC_SERVING=0) has no launch_stream at
     all: it memsets its buffers from the host before each launch and then waits, which is the "TPB=0 + a host barrier
@@ -520,6 +529,11 @@ def set_launch_stream() -> None:
 
 def tpb_flag(flags: list, tp: int, pdl: bool, what: str) -> None:
     """-DSTATIC_TP_BARRIER into a serving build's flags, or a failure if the build cannot honour it.
+
+    DEPRECATED (FINDINGS_correctness.md 12.59, 2026-11-29): the cross-rank start barrier is abolished on the hop
+    chain. Cross-rank reduction is the 3-generation Lamport mailbox (AllReduceMHC), which is data-driven and therefore
+    replay-safe and PDL-compatible. Keep this only as a diagnostic/fallback, never on by default, and do not explain
+    hop behaviour with it.
 
     One copy for StaticAttn, StaticMoE and StaticHead: three copies of this reasoning already drifted apart, and a
     build flag that carries a wrong reason is worse than none (FINDINGS_correctness.md 4.5).
@@ -645,6 +659,7 @@ class StaticAttn(MhcMixin):
             else:
                 os.environ["SA_DRY"] = sa_dry
         self.w = w
+        self.exchange_view = getattr(exchange_pool, "last_view", None)   # (DSV41_E2E_HOP: the sum_store exchange)
         self.out, self.flags, self.csrc = out, flags, csrc   # (StaticFusedLayer builds its graph from these)
         if SHARE:
             self._init_binds(w, self.shared)
@@ -734,9 +749,13 @@ def engram_kv_buffer(tp: int, dev, group):
     r's W = 25600 / tp columns at rows [r T, r T + T)), 0xFF-filled (the gate polls it and re-arms it): (its local view, its
     rendezvous handle and buffer (keep them referenced), its multicast address). Collective: every rank in the same order."""
     W = (HC + 1) * HID // tp
-    buf, handle, mc = _exchange_region(tp * T * W * 2, dev, group)
+    n = tp * T * W * 2
+    # (FINDINGS 12.59.6) three generations, like the mailbox: a reader re-arms only the generation it read, so a late
+    # reader on another rank cannot wipe a fresh write. The returned view is generation 0; the kernels index
+    # STEP_GEN % 3 * GPUS*T*W*2 bytes past this base (the allocation, not the view, is three sets long).
+    buf, handle, mc = _exchange_region(3 * n, dev, group)
     buf.fill_(0xFF)
-    return buf.view(torch.bfloat16).view(tp * T, W), (buf, handle), mc
+    return buf.view(torch.bfloat16)[: tp * T * W].view(tp * T, W), (buf, handle), mc
 
 
 def engram_emb_buffer(tp: int, dev, group):
@@ -997,6 +1016,226 @@ class _Scoped:
 HT_ON = os.environ.get("DSV41_FUSE_HT", "0") != "0"
 HT = {k: 0.0 for k in ("x", "pos", "R", "emb", "launch")}
 
+# DSV41_FUSE_BALANCE: rebalance the fused layer's per-SM lists (see StaticFusedLayer's plan). Costs are this file's
+# measured means unless DSV41_FUSE_COSTS points at a --task-times JSON (then that run's own per-node means).
+BALANCE = os.environ.get("DSV41_FUSE_BALANCE", "0") != "0"
+# DSV41_FUSE_HOIST: within an SM's own list, pull these nodes to the earliest index their dependencies allow (a
+# comma-separated node list). The fused schedule concatenates the attention's and the MoE's lists, so the MoE's first
+# task -- and the 4 hc_post_combine CTAs that unblock it -- can sit behind unrelated attention work even though none of
+# their producers is on that SM. Measured headroom (FINDINGS 12.53.2): swiglu_moe_experts has 4-5 positions of slack on
+# 141-146 of the 148 SMs, hc_post_combine 5-6. Same tasks, same SM, same edges: only when a polled task starts changes.
+HOIST = tuple(x for x in os.environ.get("DSV41_FUSE_HOIST", "").split(",") if x)
+_COSTS = None
+# The profile run's per-node mean task spans (us, TP8, this model at 32K). A GEMM tile's cost also depends on the
+# node's K/N (its grid), which the name does not carry, so these are a starting point, not a model: the ranking of the
+# SMs by load is what the pass needs, and it is dominated by the big tiles and the experts.
+NODE_COST = {"gemm_fp8_tile": 26.0, "swiglu_moe_experts": 37.7, "gemm_tile": 19.0, "indexer_score": 7.6,
+             "sparse_attn": 70.7, "sum_store": 2.5, "hc_post_combine": 20.5, "indexer_topk": 58.9, "hc_coef": 10.3,
+             "act_quant": 4.2, "topk_route": 11.7, "q_norm": 7.0, "indexer_q": 5.3, "kv_post": 4.5}
+
+
+def _load_costs() -> dict:
+    """Per-task cost estimates (us), keyed (layer, node, pos), from a --task-times dump: the measured entry time of that
+    very task (its start to the next entry's start, i.e. what the SM spends on it). A GEMM tile's cost depends on its
+    K/N, which only the task's own measurement carries; the layer is part of the key because a node/pos pair repeats
+    across layers and a 40-layer dump otherwise collapses to the last one's values."""
+    global _COSTS
+    if _COSTS is not None:
+        return _COSTS
+    _COSTS = {}
+    p = os.environ.get("DSV41_FUSE_COSTS")
+    if p:
+        for layer, lay in json.load(open(p)).items():
+            for row in lay["rows"]:
+                for t in row["tasks"]:
+                    _COSTS[(layer, t["node"], tuple(t["pos"]))] = t.get("busy", t["end"] - t["start"]) / 1e3
+    return _COSTS
+
+
+def _cost(costs: dict, layer: str, name: str, pos) -> float:
+    return costs.get((layer, name, tuple(pos)), NODE_COST.get(name, 5.0))
+
+
+def _balance(per_sm: list, tasks: list, nodes: list, groups: list, num_sms: int, layer_key: str) -> list:
+    """Even out the per-SM load of a fused layer by moving tasks between SMs.
+
+    Everything is keyed by (graph_idx, pos) -- the plan's own naming. Load is the sum of the tasks' measured entry
+    times (a --task-times dump's per-task busy, else a per-node mean). A move is an insertion at an index of the
+    target's list: a cheap transitive-closure pass proposes the insertion range that keeps a task after all its
+    producers and before all its consumers, and static_schedule.check_deadlock_free -- the compiler's own arbiter, run
+    on all eight GPUs -- confirms every candidate. Pinned tasks (one_task_per_sm) and the schedule entries that are not
+    this GPU's tasks never move. The search tries the heaviest SMs' heaviest movable tasks against the lightest targets
+    and accepts a move only if it lowers the global maximum load, the quantity a layer's span tracks (FINDINGS 12.53.1:
+    the fused layer's excess over the two kernels' sum is per-SM co-scheduling, not arithmetic).
+    """
+    from mirage.mpk import compiler, static_schedule as _ss
+    costs = _load_costs()
+    name = {n.graph_idx: n.name for n in nodes}
+    pinned = {n.graph_idx for n in nodes if n.info["one_task_per_sm"]}
+    # EVERY GPU's task graph: the plan's lists are shared by the ranks, but a rows_split_over_gpus node's deps are not
+    # (GPU 0 waits for its own part, GPU 5 for another), so a move legal on GPU 0's graph can be a circle on GPU 5's --
+    # measured on L3: accepted by GPU 0's check, 424 of 579 tasks in a circle by the compiler's per-GPU one.
+    graphs = []
+    for g in range(len(tasks)):
+        ft = tasks[g]
+        tid = {(t.node, tuple(t.pos)): t.id for t in ft}
+        graphs.append((tid, [{"deps": [tid[(ft[d].node, tuple(ft[d].pos))] for d in t.deps]} for t in ft],
+                       compiler.concurrent_groups(ft, nodes)))
+    tid = graphs[0][0]
+    lists = [[(e[0], tuple(e[1])) for e in q] for q in per_sm]
+    unknown = {k for q in lists for k in q if k not in tid}   # not this GPU's tasks: kept in place, no cost model
+    if unknown and os.environ.get("DSV41_FUSE_LOG"):
+        print(f"[fuse] balance: {len(unknown)} schedule entries are not this GPU's tasks (kept in place)", flush=True)
+
+    def ok(ls):
+        # compile_plan's own path, per GPU: lists_of_gpu maps the shared plan to that GPU's task ids (and raises on a
+        # task that GPU does not have), then check_deadlock_free is the check write_schedule runs on the result. The
+        # filtered variant this replaces (only the entries in this GPU's graph) accepted moves compile_plan then
+        # rejected with a cross-GPU circle -- measured on the A' hoist: 92 accepted here, 0 built.
+        for g in range(len(tasks)):
+            try:
+                q_g = compiler.lists_of_gpu(tasks[g], nodes, [list(q) for q in ls], num_sms, g)
+            except (ValueError, KeyError):
+                return False
+            try:
+                _ss.check_deadlock_free(graphs[g][1], q_g, graphs[g][2])
+            except ValueError:
+                return False
+        return True
+
+    base_ok = ok(lists)
+    if not base_ok and os.environ.get("DSV41_FUSE_LOG"):
+        ks = list(unknown)[:4]
+        where = [sum(1 for k in ks if k in tid_g) for tid_g, _, _ in graphs]
+        print(f"[fuse] balance: the per-GPU check rejects the plain plan; unknown sample {ks} present per GPU {where}; "
+              f"within-SM moves use the dependency bounds only", flush=True)
+
+    # The cheap prefilter: transitive producers / consumers on the first GPU's graph (ids; the real checker still runs
+    # on every GPU). The closure only proposes an insertion range, it never decides: the plan lists are shared by the
+    # ranks, and a rows_split_over_gpus node's deps differ per rank.
+    first = graphs[0][1]
+    preds = []
+    for t in first:
+        seen, stack = set(), list(t["deps"])
+        while stack:
+            j = stack.pop()
+            if j in seen:
+                continue
+            seen.add(j)
+            stack.extend(first[j]["deps"])
+        preds.append(seen)
+    succs = [set() for _ in preds]
+    for i, ps in enumerate(preds):
+        for j in ps:
+            succs[j].add(i)
+
+    def legal_range(k, target):
+        """Insertion indices of k in target that keep k after every producer and before every consumer. Entries that
+        are not in this GPU's graph carry no edge and constrain nothing."""
+        pk, sk = preds[tid[k]], succs[tid[k]]
+        lo, hi = 0, len(target)
+        for i, x in enumerate(target):
+            j = tid.get(x)
+            if j in pk:
+                lo = max(lo, i + 1)
+            if j in sk:
+                hi = min(hi, i)
+        return lo, hi
+
+    c_of = {k: _cost(costs, layer_key, name[k[0]], k[1]) for k in tid}
+    load = [sum(c_of.get(k, 0.0) for k in q) for q in lists]
+    before = max(load)
+    moved = rejected = 0
+    for _ in range(400):
+        mx = max(load)
+        order_hi = sorted(range(num_sms), key=lambda i: -load[i])
+        order_lo = sorted(range(num_sms), key=lambda i: load[i])
+        best = None
+        for hi in order_hi[:3]:
+            if load[hi] < mx - 0.5:
+                break
+            movable = sorted((k for k in lists[hi]
+                              if k not in unknown and k[0] not in pinned and c_of.get(k, 0.0) > 0),
+                             key=lambda k: -c_of.get(k, 0.0))
+            for k in movable[:6]:
+                w = c_of.get(k, 0.0)
+                if load[hi] - w >= mx - 0.5:          # the source would still be the maximum
+                    continue
+                for lo in order_lo[:5]:
+                    if lo == hi:
+                        continue
+                    a, b = legal_range(k, lists[lo])
+                    if a > b:
+                        continue
+                    for at in sorted({a, b, (a + b) // 2}):
+                        if at < a or at > b:
+                            continue
+                        trial = list(lists)
+                        trial[lo] = lists[lo][:at] + [k] + lists[lo][at:]
+                        trial[hi] = [x for x in lists[hi] if x != k]
+                        if not ok(trial):
+                            rejected += 1
+                            continue
+                        newmax = max(load[hi] - w, load[lo] + w,
+                                     max(load[j] for j in range(num_sms) if j not in (hi, lo)))
+                        if best is None or newmax < best[0]:
+                            best = (newmax, hi, lo, w, trial)
+                        break
+                    if best is not None and best[1] == hi:
+                        break
+                if best is not None and best[1] == hi:
+                    break
+            if best is not None:
+                break
+        if best is None or best[0] >= mx - 0.5:
+            break
+        newmax, hi, lo, w, lists = best
+        load[hi] -= w
+        load[lo] += w
+        moved += 1
+    if HOIST:
+        # (DSV41_FUSE_HOIST) within an SM's own list, pull the named nodes to the earliest index their dependencies
+        # allow. No task changes SM and no edge changes: the same tasks run in a different order, so the arithmetic is
+        # untouched; what changes is when a task that polls a cross-SM producer starts polling. The measured headroom
+        # (FINDINGS 12.53.2): swiglu_moe_experts 4-5 positions on 141-146 of 148 SMs, hc_post_combine 5-6.
+        hoisted = 0
+        for sm in range(num_sms):
+            for want in HOIST:
+                changed = True
+                while changed:
+                    changed = False
+                    q = lists[sm]
+                    for idx, k in enumerate(q):
+                        if k in unknown or name[k[0]] != want:
+                            continue
+                        rest = [x for x in q if x != k]
+                        pk, sk = preds[tid[k]], succs[tid[k]]
+                        lo, hi = 0, len(rest)
+                        for i, x in enumerate(rest):
+                            j = tid.get(x)
+                            if j in pk:
+                                lo = max(lo, i + 1)
+                            if j in sk:
+                                hi = min(hi, i)
+                        if lo > hi or lo >= idx:
+                            continue
+                        cand = rest[:lo] + [k] + rest[lo:]
+                        if base_ok:                       # the compiler's per-GPU checker, when it accepts the base
+                            trial = list(lists)
+                            trial[sm] = cand
+                            if not ok(trial):
+                                continue
+                        lists[sm] = cand
+                        hoisted += 1
+                        changed = True
+                        break
+        if os.environ.get("DSV41_FUSE_LOG"):
+            print(f"[fuse] hoist: {hoisted} within-SM moves ({','.join(HOIST)})", flush=True)
+    if os.environ.get("DSV41_FUSE_LOG"):
+        print(f"[fuse] balance: {moved} moves ({rejected} placements rejected by the checker), load {max(load):.1f} max / "
+              f"{sum(load) / num_sms:.1f} mean (was {before:.1f} max); base_ok={base_ok}", flush=True)
+    return [[(k[0], list(k[1])) for k in q] for q in lists]
+
 
 class StaticFusedLayer:
     """One layer's attention and its MoE in ONE static megakernel (FINDINGS 12.50): 40 launches a step instead of 80.
@@ -1078,10 +1317,44 @@ class StaticFusedLayer:
             for sm_, q in enumerate(d["worker_task_queues"]):
                 per_sm[sm_] += [(nid[d["all_tasks"][t]["node"]], tuple(d["all_tasks"][t]["pos"])) for t in q]
         plan = {"grids": merged, "lists": [copy.deepcopy(per_sm) for _ in range(tp)]}
+        plain_lists = copy.deepcopy(plan["lists"])   # (the fallback: what the two sublayers' own schedules say)
+        if BALANCE:
+            # (DSV41_FUSE_BALANCE) the two sublayers' schedules concatenated per SM are balanced WITHIN a sublayer but
+            # not against each other: the SM with the most attention work may also get the most MoE work. Move movable
+            # (not one-task-per-SM) tasks off the heaviest SMs onto the lightest, at the earliest index that respects
+            # their deps (see _balance). Costs: measured per task, from DSV41_FUSE_COSTS (a --task-times dump), else a
+            # per-node default. compile_plan validates the result (every task once, pinned tasks on their SM,
+            # concurrent groups apart, no cycle) and a rejection falls back to the two sublayers' own lists.
+            try:
+                compiler.apply_grids(mpk, {int(k): v for k, v in merged.items()}, validate=False)
+                _ft = []
+                for _g in range(tp):
+                    _t = compiler.gpu_tasks(mpk, nodes, _g, tp)
+                    compiler.add_dependencies(_t)
+                    _ft.append(_t)
+                per_sm = _balance(per_sm, _ft, nodes, compiler.concurrent_groups(_ft[0], nodes), sms,
+                                  f"fused{self.layer}")
+            except Exception as e:                       # noqa: BLE001 (a bad plan must not kill the demon)
+                import traceback
+                print(f"[fuse] L{self.layer}: balance rejected ({e!r}); the two sublayers' own lists", flush=True)
+                if os.environ.get("DSV41_FUSE_LOG"):
+                    traceback.print_exc()
+            else:
+                plan["lists"] = [copy.deepcopy(per_sm) for _ in range(tp)]
         # each rank its own directory: 8 nvcc runs in one directory clobber each other
         self.out = os.path.join(out_root or os.path.dirname(os.path.dirname(sa.out)), f"rank{rank}", f"fused{self.layer}")
         os.makedirs(self.out, exist_ok=True)
-        paths, self.info = compiler.compile_plan(mpk, plan, os.path.join(self.out, "schedules"), validate_grids=False)
+        try:
+            paths, self.info = compiler.compile_plan(mpk, plan, os.path.join(self.out, "schedules"),
+                                                     validate_grids=False)
+        except ValueError as e:                        # (DSV41_FUSE_BALANCE) a plan the compiler refuses: its own lists
+            if plan["lists"] == plain_lists:
+                raise
+            print(f"[fuse] L{self.layer}: the compiler refused the balanced plan ({e}); the two sublayers' own lists",
+                  flush=True)
+            plan["lists"] = plain_lists
+            paths, self.info = compiler.compile_plan(mpk, plan, os.path.join(self.out, "schedules"),
+                                                     validate_grids=False)
         # ---- the buffers, from the kernel's OWN declaration --------------------------------------------------------
         # The generated layer.cu names every buffer of every GPU ("buf.N", "<kind> <name> <bytes> <reset> <by_reader>").
         # A fused graph gets two buffer slots under one tensor name more readily than one sublayer does (a GEMM's
@@ -1140,9 +1413,13 @@ class StaticFusedLayer:
         # head's build uses (its TMA reads of the post's generic stores)
         flags += ["-DHC_RES_LATE", "-DGEMM_ACT_PROXY_FENCE"]
         self.flags = flags
+        self.per_sm = per_sm                  # (task attribution: per SM, the (graph_idx, pos) its list runs)
+        self.node_names = {n.graph_idx: n.name for n in nodes}
+        _ex = exchange_pool.take(mpk.exchange_region_bytes())
+        self.exchange_view = exchange_pool.last_view
         self.sk = mpk.compile_static(paths, gpu_tensors=[{**self.w, **fresh}], out_dir=os.path.join(self.out, "build"),
                                      extra_flags=flags, device=dev.index, rank=rank,
-                                     exchange=exchange_pool.take(mpk.exchange_region_bytes()))
+                                     exchange=_ex, profile=TIMING)
         compiler.PRODUCER_ALIAS.pop(x_out.guid, None)   # (compiled: the alias was for the compiler's dependency pass)
         torch.cuda.synchronize(dev)
         try:

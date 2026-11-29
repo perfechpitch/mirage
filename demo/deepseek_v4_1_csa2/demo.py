@@ -222,9 +222,27 @@ def build_graph(mpk: StaticMegakernel, w: dict, variant: str, ratio: int, csrc: 
     mpk.gemm_fp8_tile_layer(input=oa_q, weight=a("wo_b_weight"), weight_scales=a("wo_b_scales"), output=wo_b_part,
                             tap=a("oa_q") if fused else None)
     if "streams" in w and "h_comb" not in w:     # the sublayer's end in the kernel: the sums land in mHC's post (StaticMegakernel.dsv41_mhc_nodes)
-        sent = nt((mpk.num_gpus * T, HID), bfloat16, "y_sent")
-        mpk.sum_store_layer(input=wo_b_part, output=None, sent=sent)
-        mpk.dsv41_mhc_nodes(a, w, sent)
+        if os.environ.get("DSV41_NO_ATTN_POST", "0") == "0":
+            sent = nt((mpk.num_gpus * T, HID), bfloat16, "y_sent")
+            mpk.sum_store_layer(input=wo_b_part, output=None, sent=sent)
+            mpk.dsv41_mhc_nodes(a, w, sent)
+        else:
+            # the graph tensor (`nt`, what sum_store_layer's _dtypes/plan need) and the torch tensor the host binds
+            # a `tensor` buf_slot to, under the same name (like `y` / its `w` entry).
+            partial_dt = nt((T, HID), bfloat16, "partial")
+            w["partial"] = torch.zeros(T, HID, dtype=torch.bfloat16, device=w["x"].device)
+            mpk.sum_store_layer(input=wo_b_part, output=None, partial=partial_dt)
+            # DSV41_E2E_HOP: the mHC post runs outside the kernel (sgl-nvidia-mega's AllReduceMHC reads the exchange
+            # partial and hc_coef). Keep only the coefficients; the in-kernel post (and its x_out/streams_out) is
+            # skipped. (Not dsv41_mhc_stats_nodes: it needs h_post/h_comb in w, which would then enable the later
+            # "only coefficients" branch and add the stats twice.)
+            mb = getattr(mpk, "max_bufs", 24)
+            mpk.max_bufs = 64
+            mix = mpk.new_tensor(dims=(T, 128), dtype=float32, name="hc_mix")
+            mpk.gemm_tile_layer(input=a("streams"), weight=a("hc_fn_w"), output=mix)
+            coef = mpk.new_tensor(dims=(T, 32), dtype=float32, name="hc_coef")
+            mpk.hc_coef_layer(mix=mix, residual=a("streams"), hc_small=a("hc_small"), h_pre=a("h_pre"), output=coef)
+            mpk.max_bufs = max(mb, len(mpk._bufs))
     elif mpk.num_gpus > 1:   # y = the GPUs' parts added (sum_store's tasks send theirs to every GPU, then add)
         sent = nt((mpk.num_gpus * T, HID), bfloat16, "y_sent")
         mpk.sum_store_layer(input=wo_b_part, output=a("y"), sent=sent)                             # y on every GPU
@@ -284,10 +302,13 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
     so that a task's 1024 K of weights fit its ring before o_q is there; x's act_quant in 2 column slices per token). The same
     lists on every GPU (sum_store_layer with num_gpus > 1 needs that)."""
     nodes = compiler.graph_nodes(mpk)
-    bad = [(n.name, len(n.inputs), len(n.outputs), [compiler.tname(mpk, t) for t in n.inputs]) for n in nodes if not n.outputs]
+    _no_post = os.environ.get("DSV41_NO_ATTN_POST", "0") != "0"
+    bad = [(n.name, len(n.inputs), len(n.outputs), [compiler.tname(mpk, t) for t in n.inputs]) for n in nodes
+           if not n.outputs and not (_no_post and n.name == "sum_store")]
     if bad:
         raise ValueError(f"hand_plan: nodes with no outputs: {bad}")
-    names = {n.graph_idx: compiler.tname(mpk, n.outputs[0]) for n in nodes}
+    # DSV41_NO_ATTN_POST: the local-only sum_store has no graph output; it reuses y_sent's grid (same shape).
+    names = {n.graph_idx: (compiler.tname(mpk, n.outputs[0]) if n.outputs else "y_sent") for n in nodes}
     grid = hand_grids(heads, cap, cmp_rows)
     grid["o_q"] = next(n.grid for n in nodes if n.name == "sparse_attn")   # (T, heads / 16, 1 or a task per pair: the layer's)
     grid["scores"] = next((n.grid for n in nodes if n.name == "indexer_score"), None)   # (T, score_chunks: the layer's)

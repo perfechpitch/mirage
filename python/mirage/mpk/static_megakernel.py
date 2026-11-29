@@ -929,6 +929,8 @@ class StaticMegakernel(PersistentKernel):
         sent: DTensor = None,     # num_gpus > 1: [num_gpus x T, N] bf16, the exchange buffer the GPUs' sums go through
         block_dim: tuple = (256, 1, 1),
         routed: DTensor = None,   # DeepSeek-V4.1's MoE: an expert node's routed rows [T x RK, N] fp32, added first
+        partial: DTensor = None,  # (DSV41_E2E_HOP) [T, N] bf16: ONLY the local K-sum, no exchange and no cross-rank;
+                                  # the hop all-reduces it with sgl-nvidia-mega's mailbox. output/sent must be None.
     ):
         """Task x: columns [128 x, 128 x + 128) (default; the compiler may give a task 1..8 such blocks): DeepSeek-V4.1's
         attention output (model.py L790, x = wo_b(o)): wo_b's K parts added in part order (polled) -> bf16 -> y, written by
@@ -951,6 +953,25 @@ class StaticMegakernel(PersistentKernel):
         T, N, GPUS = self._tokens(input.dim(0)), input.dim(1), self.num_gpus
         self._dtypes("sum_store_layer", input=(input, float32))
         assert input.num_dims == 2 and N % 128 == 0
+        _rk = 0
+        if routed is not None:
+            _q = producer_of(routed, graph_nodes(self))
+            if _q is None or _q.name not in ("moe_experts", "swiglu_moe_experts"):
+                raise ValueError("sum_store_layer: routed must be an expert node's output (moe_experts, swiglu_moe_experts)")
+            self._dtypes("sum_store_layer", routed=(routed, float32))
+            assert routed.num_dims == 2 and routed.dim(1) == N and routed.dim(0) % T == 0
+            _rk = routed.dim(0) // T
+        if partial is not None:
+            assert output is None and sent is None, \
+                "sum_store_layer: partial is the local-only output (no output/sent)"
+            self._dtypes("sum_store_layer", partial=(partial, bfloat16))
+            assert partial.num_dims == 2 and (partial.dim(0), partial.dim(1)) == (T, N)
+            _t = [input] + ([routed] if _rk else []) + [partial]
+            self._add_node("sum_store", (N // 128, 1, 1), block_dim, _t,
+                           [(1, -1, -1)] * len(_t), [N, _rk, 1],
+                           changeable_grid_dims={0: (128, 1, 8)}, counters=1,
+                           buf_slots=[self._tensor_slot(partial)], cost_inputs=[0], dry=True)
+            return
         if output is not None:
             self._dtypes("sum_store_layer", output=(output, bfloat16))
             assert output.num_dims == 2 and (output.dim(0), output.dim(1)) == (T, N)
@@ -1451,7 +1472,9 @@ class StaticMegakernel(PersistentKernel):
         self._add_node("swiglu_moe_experts", (self._num_sms(), 1, 1), block_dim, tensors, [(-1, -1, -1)] * len(tensors),
                        [I, float_bits(swiglu_limit)], one_task_per_sm=True,
                        out_buffer=(lambda n: (T * K * L * 4, 0xFF, True)) if self.moe_rows_poll else   # (C12: polled, re-armed)
-                       (lambda n: (T * K * L * 4, -1, False)), counters=32 * 2 + NSLOT, buf_slots=[hq, hsf],
+                       # (DSV41_HOP_GRAPH) reset even when not polled: the graph replay read a stale routed_rows at
+                       # its third replay (only the MoE's sum_store reads these rows; the attention hop was stable).
+                       (lambda n: (T * K * L * 4, 0, False)), counters=32 * 2 + NSLOT, buf_slots=[hq, hsf],
                        map_slots=maps)
 
     # ---- after moe_experts (tasks/allreduce_send.cuh, sum_rmsnorm.cuh, sum_gpus.cuh, sum_send.cuh, residual_add.cuh). The
@@ -2163,6 +2186,7 @@ class StaticMegakernel(PersistentKernel):
         gamma: DTensor = None,  # computes it (pre [T, HC] fp32: the next sublayer's coefficients, gamma [H] bf16, x [T, H]
         x: DTensor = None,      # bf16; tasks/engram_gate.cuh NX)
         norm_eps: float = 1e-20,
+        gen: DTensor = None,   # [1] int32: the step's generation, read on the device (3-generation kv)
     ):
         """DeepSeek-V4.1's Engram gate (tasks/engram_gate.cuh), task (x, y) = copy x of token y: its stream in R' and the
         token's gathered row of kv (one key of H per copy, then the value) -> R'' = h + gate value. After all the producer's
@@ -2171,22 +2195,32 @@ class StaticMegakernel(PersistentKernel):
         nodes = graph_nodes(self)
         s, p = producer_of(kv, nodes), producer_of(streams, nodes)
         ten = s is None   # (11-20, DSV41_ENGRAM=2) kv a graph tensor [GPUs T, W] another kernel gathered (one set)
-        if (s is not None and s.name != "allreduce_send") or p is None or p.info["counter"] < 0:
+        # (FINDINGS 12.59.5) external streams: R' from a graph input (the hop's so written by another kernel) has no
+        # in-kernel producer counter; the gate kernel runs after the hop on the same stream, so the data is complete
+        # and the wait is skipped (engram_gate.cuh: POST::counter < 0).
+        if (s is not None and s.name != "allreduce_send") or (p is not None and p.info["counter"] < 0):
             raise ValueError("engram_gate_layer: kv from an allreduce_send node or a graph tensor, R' from a node that counts "
-                             "its tasks")
+                             "its tasks (or from a graph input, the external-streams mode)")
         GPUS, W = self.num_gpus, kv.dim(1)
         T, HC, H = self._tokens(kv.dim(0) // (GPUS if ten else 1)), weight.dim(0), weight.dim(1)
         assert x is None or (ten and pre is not None and gamma is not None), "the next input: kv a tensor, pre and gamma"
         assert streams.dim(1) == HC * H and output.dim(1) == HC * H and (HC + 1) * H == GPUS * W and H % 8 == 0
         self._dtypes("engram_gate_layer", kv=(kv, bfloat16), streams=(streams, bfloat16), weight=(weight, float32),
                      output=(output, bfloat16))
+        params = [H, HC, float_bits(eps), float_bits(clamp)] + ([1, W] if ten else []) + \
+            ([1, float_bits(norm_eps)] if x is not None else [])
+        slots = [self._tensor_slot(streams), self._tensor_slot(weight), self._tensor_slot(output)] + \
+            ([self._tensor_slot(kv)] if ten else []) + \
+            ([self._tensor_slot(pre), self._tensor_slot(gamma), self._tensor_slot(x)] if x is not None else [])
+        if gen is not None:   # (FINDINGS 12.59.6) the 3-generation kv: the reader's generation, read on the device
+            assert ten and x is None, "engram_gate_layer: gen is the tensor-kv path without NX (params 6/7)"
+            self._dtypes("engram_gate_layer", gen=(gen, int32))
+            # params 6/7 are NX's (flag, norm_eps): the gen flag/slot go to 8/9, with 6/7 zeroed
+            params += [0, 0, 1, len(slots)]
+            slots += [self._tensor_slot(gen)]
         self._add_node("engram_gate", (HC, T, 1), block_dim, [kv, streams, weight, output],
                        [(-1, -1, -1), (-1, -1, -1), (-1, -1, -1), (1, 0, -1)],
-                       [H, HC, float_bits(eps), float_bits(clamp)] + ([1, W] if ten else []) +
-                       ([1, float_bits(norm_eps)] if x is not None else []),
-                       buf_slots=[self._tensor_slot(streams), self._tensor_slot(weight), self._tensor_slot(output)] +
-                       ([self._tensor_slot(kv)] if ten else []) +
-                       ([self._tensor_slot(pre), self._tensor_slot(gamma), self._tensor_slot(x)] if x is not None else []),
+                       params, buf_slots=slots,
                        counters=T if ten else 0, concurrent_along_axis=0 if ten else None,   # (ten: a token's HC tasks at once)
                        dry=True)   # its first task on an SM runs once dry (its code warm by the real pass)
 

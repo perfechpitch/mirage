@@ -404,6 +404,10 @@ def idx_src(L):
     return max(k for k in cfg["index_source_layers"] if k <= L)
 
 
+# DSV41_PROF_L: which layers to build as timing builds (the probe needs the per-task stamps). 0 is the light swa
+# layer, 2 the full_r2 one where sparse_attn is the long pole; the probe index in hs follows the same layers.
+_PROF_L = {int(v) for v in os.environ.get("DSV41_PROF_L", "0").split(",") if v.strip()}
+
 t0 = time.perf_counter()
 for L in range(L40):
     variant, ratio = attn_weights.variant_of(cfg, L), cfg["compress_ratios"][L]
@@ -460,7 +464,7 @@ for L in range(L40):
             if cc is not None:
                 wg["compress_pages"] = TAB[r]["pages_for"](cc.shape[1])
     sk, bufs, inf = attn_demo.build(ws, variant, ratio, csrc, heads, os.path.join(a.out, f"a{L}"),
-                                    extra_flags=FLAGS, profile=bool(a.profile_build and L == 0))
+                                    extra_flags=FLAGS, profile=bool(a.profile_build and L in _PROF_L))
     INFO[f"attn{L}"] = inf
     K.append((f"attn{L}", sk, ws, bufs))
     WSD[L] = ws
@@ -490,7 +494,7 @@ for L in range(L40):
             # computes R'' too (streams_eg) and its x_out from R'' (eg_gamma), so the chain can follow SGLang past it.
             engram_into(wg, d, r, L, EG_SRC[L])
     sk, bufs, inf = moe_demo.build(wsm, os.path.join(a.out, f"m{L}"), extra_flags=FLAGS,
-                                   profile=bool(a.profile_build and L == 0))
+                                   profile=bool(a.profile_build and L in _PROF_L))
     INFO[f"moe{L}"] = inf
     K.append((f"moe{L}", sk, wsm, bufs))
     x = [wg["x_out"] for wg in wsm]
@@ -863,7 +867,12 @@ if a.probe:
     # it does not say is which of the three phases inside that window costs the time: lining the 148 SMs up, the
     # cross-rank barrier's own wait, or the tasks. The stamps answer that per SM and per task without a profiler.
     import numpy as np
-    n0, h0 = hs[0][0], hs[0][1]
+    # DSV41_PROBE_IDX: which of the chain's kernels to probe (0 = the first, i.e. attn L0's). The light layers hide the
+    # attention's share: a full_r2 layer is where sparse_attn is the long pole, and its index in hs is 4 (a2), not 0.
+    _pi = int(os.environ.get("DSV41_PROBE_IDX", "0"))
+    if not 0 <= _pi < len(hs):
+        raise SystemExit(f"DSV41_PROBE_IDX={_pi}: the chain has {len(hs)} kernels ({[n for n, *_ in hs]})")
+    n0, h0 = hs[_pi][0], hs[_pi][1]
     h0.launch()
     torch.cuda.synchronize()
     lay = h0.layout

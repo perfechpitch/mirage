@@ -60,7 +60,7 @@ __device__ __forceinline__ void
                      float const *__restrict__ pre = nullptr,
                      __nv_bfloat16 const *__restrict__ gam = nullptr,
                      __nv_bfloat16 *__restrict__ xo = nullptr,
-                     float norm_eps = 0.f STAGE_STAMP_PARAM) {
+                     float norm_eps = 0.f, size_t ten_set = 0 STAGE_STAMP_PARAM) {
   constexpr int V = H / 8, NJ = (V + 255) / 256, VQ = V / HC;
   constexpr size_t S_RANK = (size_t)T * W * 2; // one GPU's part of kv
   static_assert(H % 8 == 0 && W % 8 == 0 && (HC + 1) * H == GPUS * W &&
@@ -69,8 +69,8 @@ __device__ __forceinline__ void
                 "whole 8-column vectors, the value's quarters a thread each");
   __shared__ float red_eg[8][3]; // the warps' sums
   int const v = threadIdx.x, lane = v & 31, warp = v >> 5;
-  size_t const set = TEN ? 0 : rg_set(),
-               other = TEN ? 0 : (size_t)EXCHANGE_SET - set;
+  size_t const set = TEN ? ten_set : rg_set(),
+               other = TEN ? ten_set : (size_t)EXCHANGE_SET - set;
   unsigned char const *base = TEN ? kvt : g.rv + SOFF;
   auto at = [&](size_t s, int c) { // kv column c (a multiple of 8) of token t
     int const r = c / W;
@@ -330,13 +330,29 @@ __device__ __forceinline__ void run_engram_gate(Maps const &,
                 "region");
   static_assert(!TEN || SELF::counter >= 0,
                 "engram_gate (kv a tensor): its counters, one a token");
-  static_assert(POST::counter >= 0, "engram_gate: R' from a node that counts "
-                                    "its tasks");
+  // (FINDINGS 12.59.5) POST::counter < 0: R' is a graph input (the hop's so, written by another kernel); the
+  // launch that follows the hop on the same stream already sees it complete, so there is no counter to wait on.
+  static_assert(POST::counter >= 0 || SELF::counter >= 0,
+                "engram_gate: an external R' needs the tensor-kv mode (SELF::counter)");
   static_assert(SELF::x == HC && SELF::y == T,
                 "engram_gate: grid (HC copies, T tokens)");
   // The TEN / NX buffers exist only in those builds (BUF_SLOTS is the plain
   // {R', w, R''} for them): picking one with ?: still instantiates slot_at for
   // the arm not taken, so a plain build would need slots it never declares.
+  uint32_t *post_cnt = cnt_now(g);
+  uint32_t post_need = 0u;   // (12.59.5) an external R' is complete by stream order: nothing to wait on
+  if constexpr (POST::counter >= 0) {
+    post_cnt = cnt_now(g) + POST::counter;
+    post_need = (uint32_t)(POST::x * POST::y * POST::z);
+  }
+  // (FINDINGS 12.59.6) the 3-generation kv: this launch reads generation STEP_GEN % 3 (params 6/7 = flag, slot)
+  size_t ten_set = 0;
+  if constexpr (TEN) {
+    if constexpr (param_or<PARAMS, 8, 0>() == 1) {
+      int const *sp = buf_at<int const>(g, slot_at<BUF_SLOTS, PARAMS::v[9]>());
+      ten_set = (size_t)((unsigned)(*sp) % 3u) * (size_t)(GPUS * T * W * 2);
+    }
+  }
   unsigned char const *kvt = nullptr;
   uint32_t *vcnt = nullptr;
   float const *pre = nullptr;
@@ -356,8 +372,8 @@ __device__ __forceinline__ void run_engram_gate(Maps const &,
       buf_at<__nv_bfloat16 const>(g, slot_at<BUF_SLOTS, 0>()),
       buf_at<float const>(g, slot_at<BUF_SLOTS, 1>()),
       buf_at<__nv_bfloat16>(g, slot_at<BUF_SLOTS, 2>()),
-      cnt_now(g) + POST::counter,
-      (uint32_t)(POST::x * POST::y * POST::z),
+      post_cnt,
+      post_need,
       tk.x,
       tk.y,
       __int_as_float(PARAMS::v[2]),
@@ -368,7 +384,7 @@ __device__ __forceinline__ void run_engram_gate(Maps const &,
       pre,
       gam,
       xo,
-      NX ? __int_as_float(param_or<PARAMS, 7, 0>()) : 0.f STAGE_STAMP_ARG(L.stage_stamps));
+      NX ? __int_as_float(param_or<PARAMS, 7, 0>()) : 0.f, ten_set STAGE_STAMP_ARG(L.stage_stamps));
 }
 
 template <class SELF,

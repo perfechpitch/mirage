@@ -201,7 +201,12 @@ __device__ __forceinline__ void
     if constexpr (AR_TWOSHOT) {
       ar_twoshot_send<W, OFF>(g, t, c, pack_bf16x8(p0, p1));
     } else if constexpr (TO_T) {
-      push16_mc(tmc, trv, dst, pack_bf16x8(p0, p1));
+      // (FINDINGS 12.59.6) the 3-generation kv: every store lands in all three generations, so a late reader on
+      // another rank (a generation behind) never waits on a wiped one, and its re-arm only touches its own.
+      auto const v = pack_bf16x8(p0, p1);
+      for (int gs = 0; gs < 3; gs++) {
+        push16_mc(tmc, trv, dst + (size_t)gs * ((size_t)GPUS * T * W * 2), v);
+      }
     } else {
       push16(g, dst, pack_bf16x8(p0, p1));
     }

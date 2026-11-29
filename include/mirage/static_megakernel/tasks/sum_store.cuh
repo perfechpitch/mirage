@@ -37,7 +37,7 @@
 
 namespace static_mk {
 
-template <int N, int NC, int P, size_t XOFF, int RK = 0, bool SEND_ONLY = false>
+template <int N, int NC, int P, size_t XOFF, int RK = 0, bool SEND_ONLY = false, bool LOCAL_ONLY = false>
 __device__ __forceinline__ void sum_store_task(G const &g,
                                                float const *part,
                                                float const *rows,
@@ -166,7 +166,7 @@ __device__ __forceinline__ void sum_store_task(G const &g,
       if (real) {
         uint32_t const w0 = *reinterpret_cast<uint32_t const *>(&h0),
                        w1 = *reinterpret_cast<uint32_t const *>(&h1);
-        if constexpr (GPUS == 1) {
+        if constexpr (GPUS == 1 || LOCAL_ONLY) {
           *reinterpret_cast<uint2 *>(y + (size_t)t * N + c) =
               make_uint2(w0, w1);
         } else { // the even lane of a pair: its 4 columns and the next 4
@@ -196,7 +196,7 @@ __device__ __forceinline__ void sum_store_task(G const &g,
     }
     }
   }
-  if constexpr (GPUS > 1 && !SEND_ONLY) { // every GPU's sums of these columns,
+  if constexpr (GPUS > 1 && !SEND_ONLY && !LOCAL_ONLY) { // every GPU's sums of these columns,
                                           // in GPU order
     for (int t = threadIdx.x >> 5; t < T; t += 8) {
     for (int c = x * NC + 4 * l; c < (x + 1) * NC; c += 128) {
@@ -293,7 +293,8 @@ __device__ __forceinline__ void run_sum_store(Maps const &,
   static_assert(SELF::y == 1 && SELF::z == 1 && N % SELF::x == 0,
                 "sum_store: grid (column blocks)");
   static_assert(SELF::counter >= 0, "sum_store: a counter of its tasks");
-  static_assert(GPUS == 1 ? SELF::buf < 0
+  constexpr int LOCAL_ONLY = param_or0<PARAMS, 2>();   // the partial path: no exchange, no cross-rank
+  static_assert((GPUS == 1 || LOCAL_ONLY) ? SELF::buf < 0
                           : SELF::buf >= 0 &&
                                 exchange_bytes[SELF::buf < 0 ? 0 : SELF::buf] ==
                                     (size_t)GPUS * T * N * 2,
@@ -327,7 +328,8 @@ __device__ __forceinline__ void run_sum_store(Maps const &,
                  (GPUS > 1 ? exchange_offset[SELF::buf < 0 ? 0 : SELF::buf]
                            : 0),
                  RK,
-                 SEND_ONLY>(
+                 SEND_ONLY,
+                 bool(LOCAL_ONLY)>(
       g,
       buf_at<float const>(g, OB::buf),
       rows,

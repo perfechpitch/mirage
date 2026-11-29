@@ -107,9 +107,27 @@ def build_graph(mpk: StaticMegakernel, w: dict, valid_rows: int = None, bind=Non
     mpk.swiglu_moe_experts_layer(x_q=x_q, pairs=pairs, w13=a("w13"), w13_scales=a("w13_scales"), w2=a("w2"),
                                  w2_scales=a("w2_scales"), output=routed, swiglu_limit=SWIGLU_LIMIT)      # the routed experts
     if mhc and "streams" in w and "h_comb" not in w:     # the sublayer's end in the kernel: the sums land in mHC's post (StaticMegakernel.dsv41_mhc_nodes)
-        sent = nt((mpk.num_gpus * T, HID), bfloat16, "y_sent")
-        mpk.sum_store_layer(input=sd_part, routed=routed, output=None, sent=sent)
-        mpk.dsv41_mhc_nodes(a, w, sent)
+        # (FINDINGS 12.59.2) the head layer too: with NO_MOE_POST its post is the HOP's and its head_nodes move to a
+        # standalone StaticHead kernel after the hop (the guard kept head_w on the static post and, with it, the barrier).
+        # (FINDINGS 12.59.3) the Engram hosts too: with NO_MOE_POST their post is the HOP's; the gate leaves this
+        # kernel (the next Engram layer's attention runs it on the hop's streams/x) and only the kv stays here.
+        if os.environ.get("DSV41_NO_MOE_POST", "0") == "0":
+            sent = nt((mpk.num_gpus * T, HID), bfloat16, "y_sent")
+            mpk.sum_store_layer(input=sd_part, routed=routed, output=None, sent=sent)
+            mpk.dsv41_mhc_nodes(a, w, sent)
+        else:
+            # DSV41_E2E_HOP: the MoE post runs outside the kernel (AllReduceMHC): a fixed local partial +
+            # hc_coef; the Engram hosts (eg_wkv/eg_kv) keep the static post, which also writes streams_eg.
+            partial_dt = nt((T, HID), bfloat16, "partial")
+            w["partial"] = torch.zeros(T, HID, dtype=torch.bfloat16, device=w["x"].device)
+            mpk.sum_store_layer(input=sd_part, routed=routed, output=None, partial=partial_dt)
+            mb = getattr(mpk, "max_bufs", 24)
+            mpk.max_bufs = 64
+            mix = mpk.new_tensor(dims=(T, 128), dtype=float32, name="hc_mix")
+            mpk.gemm_tile_layer(input=a("streams"), weight=a("hc_fn_w"), output=mix)
+            coef = mpk.new_tensor(dims=(T, 32), dtype=float32, name="hc_coef")
+            mpk.hc_coef_layer(mix=mix, residual=a("streams"), hc_small=a("hc_small"), h_pre=a("h_pre"), output=coef)
+            mpk.max_bufs = max(mb, len(mpk._bufs))
     elif mpk.num_gpus > 1:   # y = the GPUs' parts added (each sum_store task sends its bf16 sums to every GPU, then adds them)
         sent = nt((mpk.num_gpus * T, HID), bfloat16, "y_sent")
         mpk.sum_store_layer(input=sd_part, routed=routed, output=a("y"), sent=sent)                 # y on every GPU
@@ -122,8 +140,9 @@ def build_graph(mpk: StaticMegakernel, w: dict, valid_rows: int = None, bind=Non
     if "h_comb" in w:      # only mHC's coefficients beside the sublayer (the framework runs the all-reduce and the post)
         mpk.dsv41_mhc_stats_nodes(a, w)
     if "eg_wkv" in w or "eg_kv" in w:   # (11-20) the next layer's Engram on this post's streams (engram_nodes)
-        engram_nodes(mpk, a, w)
-    if "head_w" in w:      # (11-20, DSV41_HEAD=2) the last layer: the LM head on its post's next input (head_nodes)
+        # 12.59.3: with NO_MOE_POST only the kv is built here; the gate moves to the next Engram layer's attention
+        engram_nodes(mpk, a, w, gate=os.environ.get("DSV41_NO_MOE_POST", "0") == "0")
+    if "head_w" in w and os.environ.get("DSV41_NO_MOE_POST", "0") == "0":   # (12.59.2: else StaticHead after the hop)
         mb = mpk.max_bufs
         mpk.max_bufs = 64
         head_nodes(mpk, a, w, "x_out")
@@ -185,7 +204,7 @@ def engram_kv_nodes(mpk: StaticMegakernel, a, w: dict):
     return eg_sent
 
 
-def engram_nodes(mpk: StaticMegakernel, a, w: dict) -> None:
+def engram_nodes(mpk: StaticMegakernel, a, w: dict, gate: bool = True) -> None:
     """(11-20) DeepSeek-V4.1's Engram of the next layer (inference/model.py Engram.forward), in this MoE kernel after its mHC
     post: eg_emb (the layer's n-gram rows, bf16 [T, 6144], SGLang's gather) -> act_quant -> the wkv GEMM on this GPU's W
     columns of the 25600 (TP: W = 25600 / GPUs, the whole K: each column as the official computes it, in EG_KP K parts) ->
@@ -194,6 +213,8 @@ def engram_nodes(mpk: StaticMegakernel, a, w: dict) -> None:
     mpk.max_bufs = 64   # (until the slots are known, below)
     # DSV41_ENGRAM=2: kv gathered by the attention kernel before this one (eg_kv, a graph tensor), only the gate here
     kv = engram_kv_nodes(mpk, a, w) if "eg_wkv" in w else a("eg_kv")
+    if not gate:   # (12.59.3) the gate runs in the next Engram layer's attention kernel, on the hop's streams/x
+        return
     nx = {"pre": a("h_pre"), "gamma": a("eg_gamma"), "x": a("x_out")} if "eg_gamma" in w else {}   # (DSV41_EG_X=1)
     mpk.engram_gate_layer(kv=kv, streams=a("streams_out"), weight=a("eg_qk"), output=a("streams_eg"), **nx)
     mpk.max_bufs = len(mpk._bufs)
@@ -206,8 +227,9 @@ def hand_plan(mpk: StaticMegakernel, sms: int) -> dict:
     act_quant, the router, gate_up, shared down. The routed experts on every SM (task x on SM x), then sum_store's tasks (one
     per 128 columns), one on each of SMs 0, 1, ..."""
     nodes = compiler.graph_nodes(mpk)
-    names = {n.graph_idx: compiler.tname(mpk, n.outputs[0]) for n in nodes}
-    blocks = next(n.inputs[1].dim(0) for n in nodes if compiler.tname(mpk, n.outputs[0]) == "sgu_part") // 128
+    names = {n.graph_idx: (compiler.tname(mpk, n.outputs[0]) if n.outputs else "y_sent") for n in nodes}
+    blocks = next(n.inputs[1].dim(0) for n in nodes
+                  if n.outputs and compiler.tname(mpk, n.outputs[0]) == "sgu_part") // 128
     # sgu_part's y: whole K stages of 256, so a divisor of the K tiles; 36 columns a stage's share, at most (TP8's 5 row
     # blocks: 36 // 5 = 7 is not one, 5 is)
     kdiv = HID // 256
@@ -219,13 +241,13 @@ def hand_plan(mpk: StaticMegakernel, sms: int) -> dict:
     grid["hc_mix"] = (1, 32, 1)   # the mixes as a gemm_tile: K 20480 in 32 parts of 5 K tiles
     eg = "eg_part" in names.values()   # (11-20) Engram's nodes (engram_nodes)
     if eg:
-        egw = next(n.inputs[1].dim(0) for n in nodes if compiler.tname(mpk, n.outputs[0]) == "eg_part")
+        egw = next(n.inputs[1].dim(0) for n in nodes if n.outputs and compiler.tname(mpk, n.outputs[0]) == "eg_part")
         grid.update({"eg_q": (T, 1, 1), "eg_part": (egw // 128, EG_KP, 1), "eg_sent": (EG_SEND, 1, 1)})
     if "streams_eg" in names.values():
         grid["streams_eg"] = (4, T, 1)
     hd = "head_part" in names.values()   # (11-20, DSV41_HEAD=2) the LM head's nodes (head_nodes)
     if hd:
-        vp = next(n.inputs[1].dim(0) for n in nodes if compiler.tname(mpk, n.outputs[0]) == "head_part")
+        vp = next(n.inputs[1].dim(0) for n in nodes if n.outputs and compiler.tname(mpk, n.outputs[0]) == "head_part")
         grid.update({"head_part": (vp // 128, HEAD_KP, 1), "head_sent": (HEAD_SEND, 1, 1), "logits": (HEAD_GQ, T, 1),
                      "logits_am": (HEAD_GQ, T, 1)})   # (logits_am: the gather with the argmax)
     grids = {idx: grid[name] for idx, name in names.items()}
@@ -303,7 +325,7 @@ def x_flag_modes(mpk: StaticMegakernel, prefill: bool = False) -> dict:
     first ("wait": the streams' readers, sum_store, the post). prefill (DSV41_X_FLAG=2, a separate switch, the user 11-19):
     only x's readers poll, the other front nodes start as their CTA enters (their weights load during the attention's end)."""
     nodes = compiler.graph_nodes(mpk)
-    names = {n.graph_idx: compiler.tname(mpk, n.outputs[0]) for n in nodes}
+    names = {n.graph_idx: (compiler.tname(mpk, n.outputs[0]) if n.outputs else "y_sent") for n in nodes}
     readers = {n.graph_idx for n in nodes if any(compiler.tname(mpk, t) == "x" for t in n.inputs)}
     if sorted(names[i] for i in readers) != ["logit_part", "x_q"]:
         raise ValueError(f"x_flag_modes: x's readers are {sorted(names[i] for i in readers)}, not the router and x_q")

@@ -3697,3 +3697,113 @@ HOSTT 的 811 µs/步）。
 **这条也把 12.56 的结论改写了**：空隙 852 µs 不能靠"少拷参数"拿掉，只能靠"更少的 launch"或"更低的驱动提交
 成本"。前者是融合的下一步（40 → 20），后者的证据就是 17 µs 是驱动地板：本机上 40 次 launch 的 host 时间
 ≈ 680 µs，和 GPU 的 span 3424 µs 并行不了多少。
+
+## 12.59 决定：**barrier 相关机制全部废除，跨卡同步走 3 代 mailbox（+PDL）**（2026-11-29）
+
+本节是一个**方向性决定**，不是又一组实验数字。从今以后 hop 链（attention/MoE 的 post、TP all-reduce、mHC、
+RMSNorm）的跨卡同步**只**由 sgl-nvidia-mega 的 3 代 Lamport mailbox 承担；下面这些 barrier 机制在主线上一律
+**废除**，代码保留仅作诊断/回退，默认永不开启：
+
+| 废除的东西 | 位置 | 为什么废除 |
+|---|---|---|
+| `-DSTATIC_TP_BARRIER`（kernel_begin 的跨卡 start barrier + EXCHANGE_HELLO 轮询） | `include/mirage/static_megakernel/core.cuh`、`dsv41_static_layer.tpb_flag` | 它假设"进入 launch n 的 rank 一定跑完了 n−1"，依赖 host 的 launch 间距；graph replay 下这个间距没有了（12.45.4、12.55），于是第三次 replay 起漂移（2 层实测 `hop1` 80% 元素偏、max 0.2；40 层 3.09x band） |
+| host 侧每 sublayer 的 `dist.barrier()`（`_sync()` 的 FORCE_BAR / TPB=0 分支） | `e2e_decode._sync` | 同上：它是 barrier 的 host 版本，代价是每 sublayer 一次跨进程往返，且同样不是数据驱动的 |
+| 每 replay 的 `gen` 归零（`DSV41_E2E_GRAPH_RESET` / `_reset_gen` / `static_reset_gen`） | `e2e_decode._reset_gen`、`static_schedule.static_reset_gen` | 治标：`gen` 是设备侧自增的，归零要么和 peer 在飞的 hello 冲突（实测死锁，12.45.4），要么需要再引入一个 rendezvous——又回到 barrier |
+| "PDL 与 TP start barrier 设计互斥" 这条结论 | 12.53 之前的 `tpb_flag` 注释 | 互斥的是 **barrier**，不是 PDL。barrier 废除后 PDL 就是主线：`griddepcontrol.launch_dependents/wait` 让后继 kernel 提前启动 |
+
+**替代关系（为什么这套是自洽的）**：
+
+1. `LOCAL_ONLY`（`sum_store` 的模板参数）让静态内核**只写本地 partial**，不做跨卡 push16/peer-add；
+2. T=1 decode 时 attention 是 head 并行、MoE 是专家分片且 token 复制，每个 rank 只算自己那批专家，
+   **本来就不需要 all-to-all**；
+3. 于是静态内核之间没有任何跨卡依赖，唯一需要跨卡的 8 卡求和交给 HOP：publish → 3 代槽位（BF16 负零哨兵、
+   release/acquire）→ collect 轮询自己那一代；
+4. 数据驱动意味着**不依赖 launch 间距**，所以能进 CUDA graph，也才装得下 PDL。
+
+**已钉住的参照点**（同一套 hop 数学，同步机制不同）：
+
+| 40 层 / pos 31906 | 同步机制 | logits vs dec_io2 / dec_io3 | 结论 |
+|---|---|---|---|
+| eager hop | 每 sublayer host barrier（已废除） | **0.87x / 1.07x band**，argmax 343，top-5 集合同 dec_io2 | 数学正确 |
+| graph hop（TPB=1） | kernel start barrier + 冻结的 host 间距 | **2.79x / 3.09x band** | barrier 路径在 graph 下错 |
+| graph hop（TPB=0 + `--pdl 1`） | 3 代 mailbox | 本轮验证中 | 目标形态 |
+
+**代码标注**：`tpb_flag`、`_sync`、`_reset_gen`、`GRAPH_RESET` 的 docstring 都加上了"已废除/仅诊断"的头注；
+任何新实验不要默认打开它们，也不要用它们的结果去解释 hop 链的行为。
+
+### 12.59.1 混合构建的第一批实测（2026-11-29）
+
+把 12.59 的决定落成**逐层** flag（`e2e_decode` 的构建循环按层设 `DSV41_STATIC_TPB` 并逐层传 `pdl`）：
+
+- hop 层（attention + MoE）：`TPB=0` + `--pdl 1`，跨卡同步只有 3 代 mailbox；
+- 仍保留静态 post 的两处：Engram host（L0/L13 的 MoE，它还要写 `streams_eg` 并算下一层的 gate）与 head 层（`head_w` GEMV），
+  这两处继续 `TPB=1`、不开 PDL。
+
+**2 层：graph 逐位幂等**（这是 barrier 废除后第一次 0 drift）：
+
+```
+captured 1 graphs over segments [(0, 1)]
+sig step 1..8: same（vs prev 也全 same）
+median 596.6 us (p10 569.2)  = 0.60 ms
+```
+
+**TPB=0 必须逐层做，不能全局**：`TPB=0` 铺满 2 层时，graph 第一拍就死锁（8 卡 100%，4 分钟 0 步），
+开不开 PDL 都一样——barrier 还在替 Engram host 的 peer exchange 定序。这是 12.59 里"barrier 只欠 Engram host"
+这一句的来源。
+
+**40 层（混合，graph，PDL）**：`captured 3 graphs over segments [(0,0),(1,13),(14,39)]`，`median 4117.9 us
+(p10 4081.7) = 4.12 ms`；logits **1.45x / 1.60x band**（barrier 全铺版是 3.09x），argmax 343 对，但 top-5 集合
+与两个参考都不同。仍不交付。
+
+**另一个已钉死的坑**：`DSV41_EG_ASYNC=1`（整步一张图）时，replay 不会重跑 `_sublayer`，`X_EG` 只在 capture 时
+写过一次——图里所有 Engram 层读的是陈旧输入。所以 40 层 graph 必须 `DSV41_EG_ASYNC=0`（三段图，段间 host 重算），
+3.09x → 1.45x 的很大一部分就来自这里。
+
+**`DSV41_STATIC_TPB_DEFERRED` 是幽灵 flag，已删除**（`tpb_flag`）：它往 flags 里加
+`-DSTATIC_TP_BARRIER_DEFERRED`，但 `include/` 里**没有任何 `#ifdef` 消费这个宏**（`core.cuh.bak_mb` 里也没有），
+所谓"stage 1 的 deferred rendezvous（会合点移到每 SM 第一个跨卡 task 之前，`core.cuh tp_rendezvous`）"从未写过。
+打开它的唯一实际效果是命中那句 `assert not pdl`，于是拿到的是 **TPB=1 + PDL 关**——正好是本节废除的那条路。
+docstring 里"deferred rendezvous 是地基、下一阶段是 PDL/scratch 双缓冲"的描述是**计划**，不是已实现的事实；
+真要这个语义，得先在 `core.cuh` 写 `tp_rendezvous` 并让内核读这个宏，再谈接线。
+
+### 12.59.7 Engram 托管层的 no-barrier hop 死锁：**host 每步复位打断了 3 代环**（2026-11-29）
+
+现象：`--layers 1 --pdl 1`（L0 = swa，MoE 托管 Engram L1），`TPB=0 + HOP=1 + NO_ATTN_POST=1 +
+NO_MOE_POST=1 + GATE=1 + GATE_LAUNCH=0`。**第 1 步干净，第 2 步卡在 `moe L0`**：
+
+- `nvidia-smi` 8 卡全 0%（不是忙等，是死的）；
+- 7 个 rank 被 `_wait` 的 watchdog `_exit(3)`，1 个孤儿进程（PPID=1）卡在 NCCL 重连；
+- hang dump 自相矛盾：`12/512` 计数器非零，可 `SMs entered 148/148, ended 148` —— 采样到的是别的 kernel，
+  因为那个内核根本没在跑（`_progress` 的 `sk.read` 走的是另一条流）。
+
+根因不在 engram、不在 kv 的三份分配，而在 `e2e_decode.step()` 每步做的这两行：
+
+```
+HOP._stage_state.zero_()
+HOP._mailbox.view(torch.int16).fill_(-32768)
+```
+
+环的协议是**自维持**的（`all_reduce_mhc.py:347/904/1027`）：生产者读 `stage_state[0]`（`NEXT_STAGE`）→ 写第
+`stage` 代 → 置 `stage_state[1]` 即 `ACTIVE_STAGE`；消费者读 `ACTIVE_STAGE` 轮询该代 → 读完**只 re-arm 自己
+读过的那一代**。它从来不需要 host 每步干预。
+
+而上面两行是**在一次协议中间做协议复位**：没有 host barrier（`TPB=0` 让 `_sync()` 直接 return）时，已经进
+step n+1 的 rank 用 `fill_` 把还在 step n 轮询的 peer 的 fragment 抹成哨兵 → 对端永远等不到 → 它也就不 publish
+自己的贡献 → 全员死锁。`zero_()` 还把 `NEXT_STAGE` 拽回 0，与内核写 `NEXT_STAGE` 抢同一个值。
+
+**修复**（`e2e_decode.py`）：
+
+1. 每步复位收进 `DSV41_E2E_HOP_RESET=1`，**默认关**；注释写清它会死锁及本次实测。
+2. 去掉每步复位后，环的 arming 需要**一次性**排序：构造后、`step()` 前加 `torch.cuda.synchronize()` +
+   `dist.barrier()`，保证 8 卡的初始哨兵填充都落盘后才有第一次 publish（symmetric memory 的 rendezvous 只排序
+   了分配，没排序这次 fill）。之后每步零 host op。
+
+**实测（同一配置，1 层，8 卡）**：
+
+| `DSV41_E2E_HOP_RESET` | 结果 |
+|---|---|
+| 1（旧行为，负对照） | 第 2 步卡住：`moe L0` 只完成 1 次后冻结，进程全在、无输出，需 pkill |
+| 0（默认，修复后） | **跑完**：`one step done`、`all 1 attn + 1 moe x_out finite`、`sig step 1/2/3: same`（逐位幂等） |
+
+3 代环因此第一次在"无 host barrier + PDL"下真的转起来了；它容忍 2 步的 rank 漂移，这正是它的价值。**下一步**
+才是 12.59.6 的 kv 单代写 + 隔代 re-arm（现在仍是 3 份广播写，代际隔离度为 0）。
