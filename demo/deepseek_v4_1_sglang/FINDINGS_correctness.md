@@ -4069,3 +4069,120 @@ stays at one launch）。**没有 TPB 的构建没有任何边界**——图 rep
 **一个差点报错的地方**：中间有一版测到 3 代 1.71 ms、2 套 1.05 ms，看着像"3 代快 30%"。实际是两次跑的
 `--reps`/`--warmup` 不同（5/1 vs 20/2），warmup 1 时第一步还没热（p90 3183 µs）。换成同参数后差 2%。**单层
 数字在这台机器上对 warmup 次数极其敏感，任何比较必须同参数。**
+
+### 12.59.14 整步 CUDA graph 现在幂等了：3 代交换区就是那个缺失的条件（2026-11-29）
+
+12.59.13 换掉交换区的代数之后，`DSV41_E2E_GRAPH` 历史上那个"单次 replay 逐位相同、第 2 次起分歧"的问题
+**消失了**。这是整条图路径第一次在多 replay 上站住。
+
+**实测**（8 卡，位置 31906，40 层，`--reps 8 --warmup 3`，`GRAPH=1 FUSE=0 HOP=1 TPB=0 EG_ASYNC=0`）：
+
+```
+captured 3 graphs over segments [(0, 0), (1, 13), (14, 39)] (40 layers, 40 sublayer pairs)
+  sig step  1: baseline (470 tensors, all 40 layers + layers 0-2 detail)
+  sig step  2 .. 11: same
+  40 layers: median 4466.6 us = 4.47 ms (p10 4415.3, p90 6556.4); 224 tok/s
+```
+
+**11 次指纹全部相同，470 个张量**（40 层的 `x_out`/`streams_out` + logits + 0–2 层的细节）。对比历史记录
+（12.45，同一判据）：第 2 次 replay 起 `attn3.x_out` 首先分歧，之后 **155/160** 个张量不同，logits 走到参考带的
+1.12× → 2.76×。
+
+**归因是干净的**：`GRAPH_RESET` 默认 0（已标 DEPRECATED），所以这次**没有**调用 `reset_gen`。幂等性不是靠
+"每次 replay 把 launch 号复位"骗出来的，而是 3 代交换区本身。这也解释了为什么之前找不到原因——当时的假设
+一直在 reset/parity 上，而真正的条件是**跨 rank 缓冲的代数**。
+
+**这印证了 12.59.13 的机制判断**：2 套的安全边界只由 `STATIC_TP_BARRIER` 维持，而这次跑的是 `TPB=0`——正是
+没有边界的那个配置。图 replay 抽掉 host 节流后，落后的 rank 会读到 peer 的 n−2 陈旧值（**不是哨兵，所以被
+静默接受**）；3 代之后那一代是 `0xFF`，消费者改为**等待**。
+
+**仍是 3 段，不是 1 段**：段被 Engram 层切开（`_segments()`：`EG_ASYNC=0` 时在 `EG_LAYERS` 处切，本模型是
+1 和 14），因为 Engram 层的 `norm(pre . R'')` 需要真同步，图装不下。`EG_ASYNC=1` 理论上能给单段图，但它自身
+有个未修的坑（replay 不重跑 `_sublayer`，`X_EG` 只在 capture 时写过一次，图里所有 Engram 层读陈旧输入）——
+**那是下一步**，不是这一节。
+
+**时间上的边界**：4.47 ms 这组数**不能**直接和记录的 4.23 ms（融合 launch 链）比，因为这里的 `FUSE=0` 是
+80 次 launch 的两 kernel 链，而 4.23 ms 是 `FUSE=1` 的 40 次。同参数对照另跑，见下一节结论。
+
+#### 12.59.14.1 对照差点报错：`TPB=0` 的 launch 链是"每次 launch 一次 host barrier"
+
+第一版对照用 `TPB=0`（因为那是"2 套没有边界"的配置，和图跑保持同参），结果：
+
+```
+40 layers, TPB=0, 无图: median 45043.1 us = 45.04 ms (p10 30669.5, p90 51147.0); 22 tok/s
+```
+
+看着像"图快 10 倍"。**不是。** `_sync()` 的实现是：
+
+```python
+    if NOSYNC or (TPB and not FORCE_BAR):
+        return
+    dist.barrier()
+```
+
+`TPB=0` 时它在**每次 launch 后**都调一次 `dist.barrier()`——80 次/步，40 ms 就是这 80 次 host barrier。
+这个数字测的是 host 同步，不是 launch 链。
+
+**而图模式根本不付这笔钱**：`_sublayer` 里所有 `_sync()` 都在 `if not _CAP:` 下，capture 期间一律跳过。
+所以"图比这个配置快 10 倍"这句话的正确读法是：**图模式消掉了 80 次 host barrier**，这是一个真实的收益，
+但不该和"launch 链本身的设备时间"混为一谈。
+
+正确的对照必须是 `TPB=1`（2 套本来就安全的配置，`_sync()` 直接 return）。
+
+#### 12.59.14.2 `TPB=1` 的 21 ms 也不是 GPU 时间：两次把 host 开销读成"链的性能"
+
+补上 `TPB=1` 的对照（2 套本来就安全的配置，`_sync()` 直接 return）：
+
+```
+TPB=0, FUSE=0, 无图:  45.04 ms   ← 80 次 dist.barrier（12.59.14.1）
+TPB=1, FUSE=0, 无图:  21.09 ms   (p10 19.61, p90 29.00); 47 tok/s
+GRAPH=1, FUSE=0:       4.47 ms   (p10 4.42); 224 tok/s
+```
+
+**21 ms 同样不是 GPU 时间**，论证只有一步：两条路径跑**同一批内核、同样 80 个 hop**，而图 4.47 ms 就跑完了
+⇒ GPU 本身需要 ≤ 4.47 ms ⇒ 21 ms 那条不是 GPU 受限。差额约 17 ms 是 Python 提交（120 次 launch + 80 次 hop
+的 host 侧，`_hop_attn`/`_hop_moe` 每次都有 dict 查找、`.contiguous()`、`mark_published` 等）。
+
+**教训**：在一个 host 提交是瓶颈的 harness 里，"无图 vs 有图"**不能**用来测 GPU 侧收益——它测的是 host。想要
+GPU 侧的数，只有两种：看内核自己的事件跨度（但 12.59.11 已证明 PDL 下会重叠、不可相加），或者直接对图跑
+before/after（图里没有 host，剩下的差异才是设备侧的）。
+
+这条也顺带说明了图模式收益的真实构成：**它消掉的是 host 提交，不是 GPU 工作**。
+
+#### 12.59.15 试过并否决：把 Engram 的 X_EG 重算挪进 capture（单段图）(2026-11-29)
+
+`EG_ASYNC=1` 能让整步变 **1 段图**（`_segments()` 直接返回 `[(0, 39)]`），但它自身原先有个坑：`X_EG` 的重算只在
+多段 replay 的 `if lo:` 分支和 launch 链里发生，单段图两头都不走，于是它只 capture 时算过一次，之后每次 replay
+所有 Engram 层读同一个陈旧值。
+
+**改法**（已写、已测、已回退）：把它挪进 `_segment()` 的循环，让 capture 收进去——
+
+```python
+for i in range(lo, hi + 1):
+    if EG_ON and EG_ASYNC and i > lo and i in EG_LAYERS:
+        X_EG[0].copy_(eg_next_x(moe[i - 1], i, dev))
+        _SX = X_EG
+    _sublayer(i)
+```
+
+**结构上成了，数值上没成**：
+
+```
+captured 1 graphs over segments [(0, 39)]          <- 段数 3 -> 1，目的达到
+40 layers: median 3876.5 us = 3.88 ms; 258 tok/s    <- 3 段是 4.47 ms，快了 13%
+  sig step  2: drift <- 52 differ: ['hop14.so', 'hop14.xo', 'hop15.so', 'hop15.xo']
+  sig step  3..11: drift <- 78 differ: ['hop1.so', 'hop1.xo', 'hop2.so', 'hop2.xo']
+```
+
+**`hop1` 精确指向这处改动**：`hop1` 是 Engram 层 L1 的 attention hop，它的输入就是 `X_EG`（由 `moe[0].streams_eg`
+派生）。所以漂移不是别处的，就是这条被 capture 的派生链。
+
+**结论**：把 `eg_next_x`（一串 torch op，内部走 `_hc_pre`/`_apply_pre`）整体收进 capture 是**不幂等**的。
+它和多段图里"host 在段间重算"那条路不等价——而那条路是逐位验证过的。所以单段图仍然是**未解决**的，
+`EG_ASYNC=0`（3 段＋段间 host 重算）仍是唯一正确的图配置。
+
+**下一步该查的**（不是继续猜）：`_hc_pre`/`_apply_pre` 里有没有 per-call 分配的临时张量、或按
+`_cur_key`/数据指针缓存的对象——`all_reduce_mhc._obuf` 就是那种模式。如果重算里有一个地址随捕获次数变化的
+中间量，图里冻结的指针就会指到旧的那份。把它改成固定缓冲再试，才是这条路的正确诊断方向。
+
+代码已回退，树保持"3 段图 + 已验证逐位幂等"的可用状态。

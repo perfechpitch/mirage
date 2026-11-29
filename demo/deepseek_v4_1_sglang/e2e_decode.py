@@ -1069,6 +1069,11 @@ def _sig():
         tb[f"hop{i}.xo"] = xo.detach()
     for _nm, _t in (("x_in", x), ("zeros_R", zeros_R)):
         cur[_nm] = int(_t.view(torch.int32).to(torch.int64).sum())
+    # (FINDINGS 12.59.15) X_EG on EVERY step, not only the baseline's: it is the one value the host (or, in a
+    # single-segment graph, the captured derivation) feeds an Engram layer, so whether it drifted is what separates
+    # "the input was different" from "the kernel read the same input and wrote different bits". Hashed inside the
+    # baseline branch it could never appear in a drift list, which is exactly when the question gets asked.
+    cur["X_EG"] = int(X_EG.view(torch.int32).to(torch.int64).sum())
     if _SIG_FIRST[0] is None:
         # do NOT restart `cur`: the baseline must include every layer's outputs (else layers past the detailed
         # range read as "new" and the SIG reports a drift that is only its own scope)
@@ -1087,7 +1092,6 @@ def _sig():
                     if torch.is_tensor(v) and v.numel():
                         cur[f"{nm}{i}/buf.{k}"] = int(v.view(torch.int32).to(torch.int64).sum()) \
                             if v.dtype != torch.uint8 else int(v.to(torch.int64).sum())
-        cur["X_EG"] = int(X_EG.view(torch.int32).to(torch.int64).sum())
         _SIG_FIRST[0] = cur
         _SIG_PREV[0] = cur
         if SIG_DIFF:
