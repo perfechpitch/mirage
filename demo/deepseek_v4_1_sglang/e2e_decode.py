@@ -198,6 +198,7 @@ HOP_SYNC = os.environ.get("DSV41_E2E_HOP_SYNC", "0") != "0"   # diagnosis: synch
 HOP_RESET = os.environ.get("DSV41_E2E_HOP_RESET", "0") != "0"
 HOP_ATTN = os.environ.get("DSV41_E2E_HOP_ATTN", "1") != "0"   # 0: keep the attention's static post (only the MoE hops)
 HOP_PTR = os.environ.get("DSV41_E2E_HOP_PTR", "0") != "0"     # diagnosis: print hop input/output pointers + ring state
+STEP_BAR = os.environ.get("DSV41_E2E_STEP_BAR", "0") != "0"   # diagnosis: a cross-rank barrier at the step boundary
 # (FINDINGS 12.59.11) DSV41_E2E_HOP_PROF=1: per-kernel time of AllReduceMHC's two launches, by CUDA event pairs around
 # the instance's own _publish/_collect (so the ring advances exactly as in a real hop). The go/no-go for merging the
 # publish into the static kernel: it can only be worth the PDL risk if the publish is a real share of the hop.
@@ -1717,6 +1718,15 @@ for _ in range(a.reps):
     step()
     end.record()
     torch.cuda.synchronize()
+    # (FINDINGS 12.59.16) DIAGNOSIS: a cross-rank step barrier. torch.cuda.synchronize() above is per-rank, so the
+    # step boundary is only a local one: this rank can finish step n, sync, and enter step n+1 while a peer is still
+    # polling in step n -- and the ring re-arms every fragment it consumed at the end of a step, so the generation
+    # this rank then publishes is the exact one the peer is waiting for. A host barrier closes that window; the
+    # question it answers is whether the drift is purely "no step barrier" or something inside the ring itself.
+    if STEP_BAR:
+        import torch.distributed as _d
+        _d.barrier()
+        torch.cuda.synchronize()
     _sig()
     if os.environ.get("DSV41_E2E_KVGEN", "0") == "2":   # per step: exactly one generation per step, under the same sync
         _kv_census(f"step {_ + 1}")
