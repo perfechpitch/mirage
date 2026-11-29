@@ -199,7 +199,7 @@ HOP_RESET = os.environ.get("DSV41_E2E_HOP_RESET", "0") != "0"
 HOP_ATTN = os.environ.get("DSV41_E2E_HOP_ATTN", "1") != "0"   # 0: keep the attention's static post (only the MoE hops)
 HOP_PTR = os.environ.get("DSV41_E2E_HOP_PTR", "0") != "0"     # diagnosis: print hop input/output pointers + ring state
 STEP_BAR = os.environ.get("DSV41_E2E_STEP_BAR", "0") != "0"   # diagnosis: a cross-rank barrier at the step boundary
-SEG_AT_EG = os.environ.get("DSV41_E2E_SEG_AT_EG", "0") != "0"  # diagnosis: keep the EG cuts with a device derivation
+CUTS = [int(v) for v in os.environ.get("DSV41_E2E_CUTS", "").split(",") if v.strip()]   # diagnosis: explicit segment cuts
 # (FINDINGS 12.59.11) DSV41_E2E_HOP_PROF=1: per-kernel time of AllReduceMHC's two launches, by CUDA event pairs around
 # the instance's own _publish/_collect (so the ring advances exactly as in a real hop). The go/no-go for merging the
 # publish into the static kernel: it can only be worth the PDL risk if the publish is a real share of the hop.
@@ -980,13 +980,12 @@ def _segments():
     re-derivation is a few device ops on the launch stream): the whole step is one segment, and its graph carries a
     reset_gen first so that every replay starts from the same launch number (which is what made the multi-replay
     graphs non-idempotent, FINDINGS 12.45.4)."""
-    if EG_ASYNC:
-        # (FINDINGS 12.59.17) SEG_AT_EG keeps the segment cuts even though the derivation is device-side. It isolates
-        # one variable: "where the derivation runs" is identical to a single segment's, so a difference against the
-        # reference can only come from how many hops run between host synchronizes.
-        if not SEG_AT_EG:
-            return [(0, a.layers - 1)]
-    cuts = [c for c in (sorted(EG_LAYERS) if EG_ON else []) if 0 < c < a.layers]
+    # (FINDINGS 12.59.18) CUTS places the segment boundaries explicitly, which is the only way to ask "is it the
+    # derivation being inside the graph, or is it that nothing breaks the step right after it?" -- an EG-only cut
+    # always puts the boundary exactly at the Engram layer, so the two questions cannot be separated.
+    if EG_ASYNC and not CUTS:
+        return [(0, a.layers - 1)]
+    cuts = CUTS if CUTS else [c for c in (sorted(EG_LAYERS) if EG_ON else []) if 0 < c < a.layers]
     segs, lo = [], 0
     for c in cuts:
         if c > lo:
@@ -1001,7 +1000,16 @@ def _seg_entry(lo: int):
     Engram host's R''. Only used at capture time -- a replay reads the buffers."""
     if lo == 0:
         return x, zeros_R
-    return X_EG, moe[lo - 1].w["streams_eg"].view(T, HC, HID)
+    if EG_ON and lo in EG_LAYERS:
+        return X_EG, moe[lo - 1].w["streams_eg"].view(T, HC, HID)
+    # (FINDINGS 12.59.18) a cut that is NOT at an Engram layer: layer lo-1's hop already published its (streams, x)
+    # into fixed per-task buffers (AllReduceMHC._obuf), so they can serve as the next segment's entry addresses. A
+    # value that is already in a static buffer is all a captured graph can bind -- the host tensors the launch chain
+    # passes around are the same addresses, they are just not reachable by name from here.
+    if HOP_ON and (lo - 1) in HOPOUT:
+        so, xo = HOPOUT[lo - 1]
+        return xo.view(T, HID), so.view(T, HC, HID)
+    raise RuntimeError(f"segment entry for layer {lo}: not an Engram layer and no hop output for {lo - 1}")
 
 
 GRAPH_RESET = os.environ.get("DSV41_E2E_GRAPH_RESET", "0") != "0"   # DEPRECATED (FINDINGS 12.59): barrier bookkeeping
@@ -1092,6 +1100,12 @@ def _sig():
     # "the input was different" from "the kernel read the same input and wrote different bits". Hashed inside the
     # baseline branch it could never appear in a drift list, which is exactly when the question gets asked.
     cur["X_EG"] = int(X_EG.view(torch.int32).to(torch.int64).sum())
+    # (FINDINGS 12.59.18) the hop's INPUT, i.e. the partial the layer's kernel wrote. HOPIN holds the tensor objects
+    # handed to AllReduceMHC (capture-time handles to fixed device buffers), so hashing them reads the live memory and
+    # separates "the producer kernel wrote something else" from "the hop read the right input and produced other bits".
+    for _i, _t in HOPIN.items():
+        if torch.is_tensor(_t) and _t.numel():
+            cur[f"hopin{_i}"] = int(_t.view(torch.int32).to(torch.int64).sum())
     if _SIG_FIRST[0] is None:
         # do NOT restart `cur`: the baseline must include every layer's outputs (else layers past the detailed
         # range read as "new" and the SIG reports a drift that is only its own scope)
@@ -1212,10 +1226,12 @@ def step():
     if _G:
         for k, (lo, hi) in enumerate(_SEGS):
             if lo:
-                # The attention of an Engram layer reads norm(pre . R''), R'' the residual the MoE of lo-1 just
-                # built. The kernel wrote its own x_out from R' (its post), one sublayer stale: re-derive on the host.
+                # The break itself: a host synchronize is what a captured graph cannot contain, and it is the
+                # variable under test (FINDINGS 12.59.18). (12.59.18) only an Engram layer's entry needs the
+                # re-derivation; a plain cut takes its entry from the previous hop's fixed buffers.
                 torch.cuda.synchronize(dev)
-                X_EG[0].copy_(eg_next_x(moe[lo - 1], lo, dev))
+                if EG_ON and lo in EG_LAYERS:
+                    X_EG[0].copy_(eg_next_x(moe[lo - 1], lo, dev))
             _G[k].replay()
         return
     _SX, _SR = _seg_entry(0)
