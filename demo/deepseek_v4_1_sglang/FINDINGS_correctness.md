@@ -4600,3 +4600,47 @@ SM 间不均衡就是全部的空隙。**把任务从最重 SM 挪到最轻 SM �
 
 这两条都说明一件事：**实验本身是需要验证的**。12.59 这一整段里，翻转结论的原因有一半是配置（gate 默认关、
 `--pdl` 不传 hop、warmup 步数、并行编译），而不是被测对象。
+
+### 12.61.1 编号对不上的根因是**一行**：`apply_grids` 的返回值被丢了（已修）(2026-11-29)
+
+`compiler.apply_grids` 的 docstring 写得很清楚——"**returns the nodes as they are then**"——而 `_plan` 里
+`apply_grids(...)` 的返回值被丢掉了，`_balance` 接着用的是**regrid 之前**的节点表：
+
+```python
+compiler.apply_grids(mpk, merged, validate=False)        # <- 返回值丢了
+_t = compiler.gpu_tasks(mpk, nodes, _g, tp)               # nodes 还是融合构件时的默认 grid
+```
+
+融合构件给的默认 grid 是 (10,1,1)，而计划表来自子层自己的 schedule（10,4,1）：于是 236/681 个条目在
+`gpu_tasks` 里找不到位置，`check_deadlock_free` 拿到的每卡任务表是空的，连原计划都过不了校验。改成
+
+```python
+nodes = compiler.apply_grids(mpk, merged, validate=False)
+```
+
+之后，同一次 2 层 run 的日志变成：
+
+```
+[fuse] balance: 6 moves (1 placements rejected by the checker), load 98.1 max / 64.0 mean (was 127.1 max); base_ok=True
+```
+
+`base_ok=True` 是关键：**原计划现在能过校验了**（这本身就是"编号对了"的证明），而且试挪的放置只有 1 个被拒。
+
+### 12.61.2 append-only 的挪法：**能跑、逐位正确、但没有收益**（4 层实测）
+
+同一套 4 层（`BALANCE=1`，成本来自 `/tmp/tt.json`）：
+
+```
+balance: 6 moves, load 98.1 max / 64.0 mean (was 127.1 max)
+4 layers: median 637.4 us (p10 620.3)     ← 原计划 618.4 us（同机、同层、同一份输入）
+dump vs /tmp/fuse40_dump: 17/17 逐位相同
+```
+
+**逐位正确**（任务顺序不改数值，符合预期），但**没有变快**，p10 还略差。原因在挪法本身：append-only 只能把任务
+放到目标 SM 队列的**末尾**，于是目标 SM 的忙时只是被别人塞了同样的时长——关键路径从"原来最重的 SM"转移到
+"新最重的 SM"，总 span 不变。估算模型也偏乐观（估 max 98 µs，实测每层 span 仍 ~86 µs 不降）。
+
+**下一步（工具已经就绪，`ok()` 现在能真正判定）**：把放置从"追加到末尾"换成"在依赖允许的最早索引插入"
+（`check_deadlock_free` 已经可用，可以逐次试验），或者直接做**整表配对**——把 12 个大的 MoE `gemm_fp8_tile`
+配给注意力负载最轻的 12 个 SM（需要处理 `one_task_per_sm` 的 `swiglu_moe_experts`：它钉在 SM 上，所以配对必须
+在这些钉住的槽位之外做）。
