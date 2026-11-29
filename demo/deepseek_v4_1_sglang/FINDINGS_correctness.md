@@ -4001,3 +4001,32 @@ T=1 时要按 rank wave 轮询 8 张卡，这才是 hop 的主要成本，比 pu
 
 **结论：先别动手。** 先按 1 做，但要用 before/after 步时验证；如果收益小于噪声，就不该付这个复杂度。而且从
 上面的占比看，先攻 `_collect` 的收益预期更大。
+
+### 12.59.12 试过并否决：publish 并进静态内核（2026-11-29）
+
+按 12.59.11 的第 1 条路实现了：`sum_store` 直接把 partial `multimem.st` 进 mailbox（含负零清洗，因为哨兵是
+BF16 `0x8000`），写 `ACTIVE_STAGE`，hop 侧 `mark_published()` 让 `__call__` 只启动 collect；静态内核用
+`-DSTATIC_PDL_TRIGGER=0`（结尾触发）。**1 层跑通且 sig 逐位一致（1.34 ms）。2 层挂死。**
+
+```
+one step done
+all 2 attn + 2 moe x_out finite
+（0 行 sig step，8 卡 100% 空转，需 pkill）
+```
+
+**原因（这不是实现 bug，是方案的结构问题）**：原来 publish 是**独立 kernel**，由 host 在 collect 之后启动，
+它读 `NEXT_STAGE` 时拿到的必然是 collect 刚写好的新值。塞进静态内核后，静态内核的启动被 PDL 提前：collect 在
+`trigger_at="poll"`（轮询成功处）就调 `launch_dependents`，**在它写 `NEXT_STAGE` 之前**。于是下层的 sum_store
+起来时读到的还是上一代，attention 与 MoE 两个 sublayer 写进同一代，环被自己踩住。
+
+`PDL_TRIGGER=0` 只解决了"collect 等不等得到静态内核的结尾"这一半；另一半（生产者读 `NEXT_STAGE` 的时序）没解。
+
+**"把 collect 也改成 trigger_at=end" 不是解**：那等于把 PDL 的重叠整个让出来——省一个 launch、丢掉 collect
+与前驱的重叠，净收益大概率为负。而 12.59.11 已量出 publish 只占 hop 墙钟的 25%、`_collect` 占 75%，这个方向
+本来就不值得。
+
+**结论：publish 合并 = 把 host 侧的定序搬进设备侧，而这层定序恰好就是 PDL 想跳过的那一段。否决。** 代码已回退
+（保留 `DSV41_E2E_HOP_PROF` 与 `bench_hop_kernels.py`），要复现看 `c04df76e` 之后的工作树历史。
+
+顺带记两个实现细节，重做时不用再踩：`buf_slots` 的下标要走 `slot_at<BUF_SLOTS, PARAMS::v[4]>()`（param 4 是
+槽位的**序号**，不是地址）；负零清洗是必需的，否则真值 −0.0 与"未落地"无法区分，会读出缺失的贡献。
