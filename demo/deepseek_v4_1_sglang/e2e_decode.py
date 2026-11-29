@@ -199,6 +199,7 @@ HOP_RESET = os.environ.get("DSV41_E2E_HOP_RESET", "0") != "0"
 HOP_ATTN = os.environ.get("DSV41_E2E_HOP_ATTN", "1") != "0"   # 0: keep the attention's static post (only the MoE hops)
 HOP_PTR = os.environ.get("DSV41_E2E_HOP_PTR", "0") != "0"     # diagnosis: print hop input/output pointers + ring state
 STEP_BAR = os.environ.get("DSV41_E2E_STEP_BAR", "0") != "0"   # diagnosis: a cross-rank barrier at the step boundary
+SEG_AT_EG = os.environ.get("DSV41_E2E_SEG_AT_EG", "0") != "0"  # diagnosis: keep the EG cuts with a device derivation
 # (FINDINGS 12.59.11) DSV41_E2E_HOP_PROF=1: per-kernel time of AllReduceMHC's two launches, by CUDA event pairs around
 # the instance's own _publish/_collect (so the ring advances exactly as in a real hop). The go/no-go for merging the
 # publish into the static kernel: it can only be worth the PDL risk if the publish is a real share of the hop.
@@ -546,10 +547,15 @@ for L in range(a.layers):
     # attention's x is re-derived on the host from streams_eg (eg_next_x). StaticMoE asserts exactly that pair.
     _noeng = os.environ.get("DSV41_E2E_EG_HOST_NOENGRAM", "0") != "0"   # isolation: the host MoE as a plain hop layer
     en = bool(EG_ON and L in EG_HOST) and not _noeng
+    # (12.59.6, fixed) the kv's generation index: only the TENSOR kv has one. With DSV41_ENGRAM=1 the MoE gathers the kv
+    # itself and the buffer is that launch's own output -- there is nothing to index, and engram_gate_layer asserts
+    # exactly that (gen needs kv a graph tensor). Passing it anyway broke every Engram host on the default path
+    # ("engram_gate_layer: gen is the tensor-kv path without NX"), measured on L0 of a 2-layer run.
+    _kv = EG_KV[L][0] if (_egattn is not None and not _noeng) else None
     sm = Lm.StaticMoE(L, a.checkpoint, RANK, WORLD, dev, a.out, _pdl_l, pool, norm_next=not en,
                       mhc=MHC, stats=False, engram=en, gamma_name="norm.weight" if head else None,
-                      engram_kv=(EG_KV[L][0] if (_egattn is not None and not _noeng) else None), head=head,
-                      step_gen=(STEP_GEN if (L in EG_HOST and not _noeng) else None))
+                      engram_kv=_kv, head=head,
+                      step_gen=(STEP_GEN if _kv is not None else None))
     moe.append(sm)
     os.environ["DSV41_STATIC_TPB"] = _tpb_prev
     log(f"L{L} {variants[L]}: attn+MoE built, {(time.perf_counter() - t0) / 60:.1f} min, "
@@ -975,7 +981,11 @@ def _segments():
     reset_gen first so that every replay starts from the same launch number (which is what made the multi-replay
     graphs non-idempotent, FINDINGS 12.45.4)."""
     if EG_ASYNC:
-        return [(0, a.layers - 1)]
+        # (FINDINGS 12.59.17) SEG_AT_EG keeps the segment cuts even though the derivation is device-side. It isolates
+        # one variable: "where the derivation runs" is identical to a single segment's, so a difference against the
+        # reference can only come from how many hops run between host synchronizes.
+        if not SEG_AT_EG:
+            return [(0, a.layers - 1)]
     cuts = [c for c in (sorted(EG_LAYERS) if EG_ON else []) if 0 < c < a.layers]
     segs, lo = [], 0
     for c in cuts:
