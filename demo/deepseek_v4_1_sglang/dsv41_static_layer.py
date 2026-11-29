@@ -1346,7 +1346,10 @@ class StaticFusedLayer:
             # per-node default. compile_plan validates the result (every task once, pinned tasks on their SM,
             # concurrent groups apart, no cycle) and a rejection falls back to the two sublayers' own lists.
             try:
-                compiler.apply_grids(mpk, {int(k): v for k, v in merged.items()}, validate=False)
+                # apply_grids RETURNS the nodes as they are after regrid: the fused build's own default grids are
+                # different (e.g. a 10x4 sublayer tile is 10x1 in the fresh fused graph), so checking the plan against
+                # the pre-regrid node list made 236 of 681 entries unresolvable and every move came back "cyclic".
+                nodes = compiler.apply_grids(mpk, {int(k): v for k, v in merged.items()}, validate=False)
                 _ft = []
                 for _g in range(tp):
                     _t = compiler.gpu_tasks(mpk, nodes, _g, tp)

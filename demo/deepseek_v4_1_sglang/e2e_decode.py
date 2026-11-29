@@ -200,6 +200,8 @@ HOP_ATTN = os.environ.get("DSV41_E2E_HOP_ATTN", "1") != "0"   # 0: keep the atte
 HOP_PTR = os.environ.get("DSV41_E2E_HOP_PTR", "0") != "0"     # diagnosis: print hop input/output pointers + ring state
 STEP_BAR = os.environ.get("DSV41_E2E_STEP_BAR", "0") != "0"   # diagnosis: a cross-rank barrier at the step boundary
 CUTS = [int(v) for v in os.environ.get("DSV41_E2E_CUTS", "").split(",") if v.strip()]   # diagnosis: explicit segment cuts
+DERIVE_MODE = os.environ.get("DSV41_E2E_DERIVE", "full")   # diagnosis: "full" (capture the chain) or "copy" (12.59.21)
+X_EG_STAGE = {}                                            # the frozen derivation value DERIVE_MODE="copy" replays
 # (FINDINGS 12.59.11) DSV41_E2E_HOP_PROF=1: per-kernel time of AllReduceMHC's two launches, by CUDA event pairs around
 # the instance's own _publish/_collect (so the ring advances exactly as in a real hop). The go/no-go for merging the
 # publish into the static kernel: it can only be worth the PDL risk if the publish is a real share of the hop.
@@ -965,7 +967,14 @@ def _segment(lo: int, hi: int) -> None:
             # -- including at a segment's FIRST layer. Excluding that case (i > lo) is what made "a break just before
             # an Engram layer, derivation still captured" unbuildable, i.e. it left seg3 and seg1 differing by two
             # things at once instead of one.
-            X_EG[0].copy_(eg_next_x(moe[i - 1], i, dev))
+            if DERIVE_MODE == "copy":
+                # (FINDINGS 12.59.21) bisect: compute the derivation ONCE at capture time into a staging buffer and
+                # capture only the copy. Every step of this harness feeds the same row/position, so a staging value
+                # frozen at capture is the value the host path would write -- which makes this a valid run whose only
+                # difference from the host path is "a captured copy instead of a captured chain".
+                X_EG[0].copy_(X_EG_STAGE[i])
+            else:
+                X_EG[0].copy_(eg_next_x(moe[i - 1], i, dev))
             _SX = X_EG
         _sublayer(i)
 
@@ -1040,6 +1049,13 @@ def capture_graph() -> None:
     global _CAP, _G, _SEGS, _SX, _SR
     assert not _CAP and not _G
     _SEGS = _segments()
+    if DERIVE_MODE == "copy":
+        # the frozen values this mode replays: exactly what the host path would write for the same inputs
+        torch.cuda.synchronize(dev)
+        for _L in EG_LAYERS:
+            if 0 < _L < a.layers:
+                X_EG_STAGE[_L] = eg_next_x(moe[_L - 1], _L, dev).clone()
+        torch.cuda.synchronize(dev)
     _CAP = True
     try:
         _SX, _SR = _seg_entry(0)
