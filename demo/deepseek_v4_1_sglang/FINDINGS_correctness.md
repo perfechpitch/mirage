@@ -4644,3 +4644,213 @@ dump vs /tmp/fuse40_dump: 17/17 逐位相同
 （`check_deadlock_free` 已经可用，可以逐次试验），或者直接做**整表配对**——把 12 个大的 MoE `gemm_fp8_tile`
 配给注意力负载最轻的 12 个 SM（需要处理 `one_task_per_sm` 的 `swiglu_moe_experts`：它钉在 SM 上，所以配对必须
 在这些钉住的槽位之外做）。
+
+## 12.62 fuse+graph 之后往 2 ms 砍：profile、调度实验与当前地板（2026-11-29）
+
+基线：12.60 / 12.61 之后，40 层、位置 31906、`FUSE=1 GRAPH=1 HOP=0 EG_ASYNC=1`、闲置 8×B300，原计划（无 balance）
+**median 3.90 ms**（nsys `CUPTI_ACTIVITY_KIND_GRAPH_TRACE` 中位约 **3.67 ms**/步；host 缝约 0.23 ms）。目标 **2 ms**。
+精度侧：HOP oneseg 相对 3-seg / dump 已闭合；本节调度改动的验收以 `x_out` / `streams_out` / logits 逐位为准。
+
+### 12.62.1 profile 里关键路径长什么样
+
+`/tmp/tt.json`（40 层 `--task-times`）与 nsys 对齐后：
+
+| 量 | 数值 |
+|---|---|
+| Σ 层内 max-SM busy | 3402 µs |
+| Σ 层内 mean-SM busy | 2845 µs |
+| 理论均衡上限 | 557 µs/步 |
+| 最重 SM 上累计 busy（按节点） | `gemm_fp8_tile` 1748 · `swiglu_moe_experts` 796 · `hc_post_combine` 554 |
+
+典型临界 SM（40–43）上叠的是：attn 侧 `(40,2)` / `(10,4)` 的 `gemm_fp8_tile`、MoE 侧 `(5,5)` 的 shared gate|up、
+钉死的 `swiglu_moe_experts`，以及 **整层只有 4 个 CTA** 的 `hc_post_combine`（Engram 层还有 `engram_gate`）。
+全局单 tile 最重的是 MoE w2 `(40,1)`（K=512，y 不能再拆）和 indexer 层的 `(40,2)` fused-act（~55–68 µs），它们
+多落在 60–90 号 SM。墙钟临界路径是 SM40–43 上多类任务的**叠层**。
+
+注意力最重的 SM 上 MoE 侧 busy 已经偏低；同下标拼接时，两边各自的中等偏重队列叠在同一组 SM 上。
+
+### 12.62.2 工具修复：`apply_grids` 返回值、最早插入、跳过 head
+
+接 12.61.1–12.61.2：
+
+1. `nodes = compiler.apply_grids(...)`，并在 `get_task_info` 仍报默认 grid 时用计划表强制 `Node.grid`（否则 y>0 条目
+   再次变成 unknown）。
+2. `_balance` 在依赖允许的插入区间上**逐索引试放**（不再只试队尾），接受条件仍是压低全局 max load。
+3. L39（head）上 balance 会让 40 层 GRAPH 在首步挂死（20 层 OK）；`sm.head` 时跳过 balance/hoist。
+
+### 12.62.3 全量 balance：估得动、墙钟不动或变差
+
+| 配置 | 结果 |
+|---|---|
+| 40L GRAPH，`BALANCE=1`，跳过 head | **3.95 ms**（相对 3.90 无收益） |
+| 20L 无 graph，nob vs bal + `--spans` | nob **2.07 ms** / span 1579 µs；bal **2.16 ms** / span 1641 µs（ΣΔ **+62 µs**） |
+| 日志里的估 | 例如 load 129 → 98（估 −31 µs），与墙钟方向不一致 |
+
+成本键最初是 `(layer, node_name, pos)`：多个 `gemm_fp8_tile` 共用同一 pos 时后写覆盖/取 max，重 tile 与轻 tile 被当成
+同一个成本，greedy 会搬错对象。搬完之后依赖空泡把 span 顶回去，所以「估 max 下降、墙钟不降」。
+
+`BALANCE` + `HOIST=hc_post_combine,engram_gate,swiglu_moe_experts`：40L 编完后 GPU 100%、日志停在
+`built 40 fused layers`，与更早的 balance+hoist 首步挂死同类；**HOIST 默认保持关闭**。
+
+### 12.62.4 白名单 MOVE：`hc_post_combine` + `engram_gate`（当前最好）
+
+环境：`DSV41_FUSE_BALANCE=1`、`DSV41_FUSE_MOVE=hc_post_combine,engram_gate`、`DSV41_FUSE_COSTS=/tmp/tt.json`、
+不开 HOIST、跳过 head。
+
+```
+40L GRAPH: median 3721.7 us = 3.72 ms (p10 3709.2, p90 3766.1); 269 tok/s
+相对原计划 3.90 ms：−180 µs（−4.6%）
+```
+
+部分层 1–3 次 move（估 load 例如 176 → 144）；部分层 0 move（估 max 不变）。fused0 的 schedule 上 SM40–43
+仍可能留着 attn 侧的 `hc_post_combine`/`engram_gate`（MoE 侧那 4 个 CTA 被挪走时，叠层只消掉一半）。
+
+**精度（4L dump，nob vs MOVE，122 文件）：**
+
+| 张量 | 逐位相同 |
+|---|---|
+| `x_out` | 8/8 |
+| `streams_out` | 8/8 |
+| logits / `logit_part` | 4/4 |
+| 中间 `_q` / `_part` / routed scratch | 44 个文件不同（消费后的可覆写缓冲） |
+
+调度只改 SM 与同 SM 内顺序；交付路径上的数据流张量与 logits 保持逐位相同。
+
+### 12.62.5 同一条路上的否定实验
+
+| 实验 | 结果 |
+|---|---|
+| `MOVE` 再加 `indexer_score` | 40L **3.74 ms**，相对 3.72 略差 |
+| MoE hand_plan `sgu_part` y：5 → 10（`DSV41_MOE_SGU_Y=10`） | grid 确认为 `(5,10,1)`；40L **4.30 ms**，更慢（任务数翻倍，临界 SM 更挤） |
+| ncu roofline（4L fuse，`sudo` + `LD_LIBRARY_PATH`） | replay 存内存失败，无报告 |
+| IKET | 静态 megakernel 为预编译 `.so`，MHC CuTe 无 iket marker，轨迹空 |
+
+`sgu_part` 的 y 上限来自 hand_plan 的 `kg <= max(1, 36 // blocks)`（TP8、5 个 row block 时 kg=5）。K=5120 在
+candidate_grids 上允许 y∈{1,2,4,5,10}；act_quant 消费侧 `at_most_parts(..., 10)`，y=10 合法，但墙钟不优。
+MoE w2 `(40,1)` 的 K=512 在 changeable y 上只有 y=1（每任务至少 2 个 256 列 unit）。
+
+### 12.62.6 成本模型：SM-aware（否定）
+
+动机：`(layer, name, pos)` 在多个 `gemm_fp8_tile` 上撞键，max-on-collision 让「估最重 SM」偏到 60–90，
+MOVE 反而没动真正叠层的 SM40–43（B2 的 3.72 是撞键下的运气搬法）。
+
+改动：`_load_costs` 增加 `(layer, name, pos, sm)`；`_balance` 用 `c_at(k, sm)` 按**当前所在 SM** 取 busy。
+
+```
+runs/opt_move_smcost（40L GRAPH，MOVE=hc+engram，COSTS=/tmp/tt.json，无 HOIST）
+每层 balance: 0 moves；估 max 不变（例如 88–118 µs）
+median step 3803.5 us = 3.80 ms (p10 3795.6, p90 4252.4); 263 tok/s
+相对 3.72：+82 µs（更差）；相对原计划 3.90：略快但无 move，属抖动/路径差，不是调度收益
+```
+
+SM-aware 后，估最重的 SM 上已经没有可搬的白名单任务（或搬了压不低全局 max），greedy 全程空转。
+**保留 SM 键作诊断，墙钟仍以 12.62.4 的 3.72 为地板。**
+
+### 12.62.7 尝试一览（相对 3.90 ms 原计划 / 3.72 ms 最好）
+
+| 编号 | 配置 | 墙钟 | 相对最好 | 结论 |
+|---|---|---|---|---|
+| A0 | fuse+GRAPH，无 balance | **3.90 ms** | +180 µs | 原计划地板 |
+| A1 | 全量 BALANCE，跳过 head | 3.95 ms | +230 µs | 估降墙钟不降 |
+| A2 | 20L nob vs bal + spans | 2.07 → 2.16（ΣΔ +62 µs） | — | 设备 span 也变差 |
+| B1 | MOVE=hc+engram + HOIST | 编完后 GPU 100% 挂死（EC=137） | — | **HOIST 默认关** |
+| B2 | MOVE=hc+engram，无 HOIST | **3.72 ms** | 0 | **当前最好**；交付张量 bit-eq |
+| B3 | MOVE 再加 indexer_score | 3.74 ms | +20 µs | 略差 |
+| B4 | B2 + `DSV41_MOE_SGU_Y=10` | 4.30 ms | +580 µs | grid 合法但更挤 |
+| B5 | B2 + SM-aware `c_at` | 3.80 ms / **0 moves** | +82 µs | 成本修对了，greedy 不搬 |
+| B6 | B5 + `FUSE_SPREAD=hc,engram` | **3.79 ms**（每层 4–8 spread moves） | +70 µs | 强制揭走了，墙钟仍差于 B2 |
+| B7 | B2 + `GRID_OVERRIDE=wq_a_part=10,10` | **4.36 ms** | +640 µs | wq_a 更细 K 合法但更慢；cache 934 hit / 26 cold |
+| — | ncu roofline / IKET | 无报告 / 空轨迹 | — | 工具侧失败 |
+
+精度：4L dump nob vs B2，`x_out`/`streams_out`/logits 全同；中间 scratch 可覆写缓冲不同（预期）。
+
+### 12.62.8 账与下一步
+
+```
+当前最好墙钟     3.72 ms   (B2 MOVE hc/engram)
+nsys 图中位       ~3.67 ms
+Σ max-SM busy    3.40 ms
+Σ mean-SM busy   2.85 ms   ← 理想均衡后的设备下界（仍高于 2 ms）
+目标             2.00 ms
+```
+
+理想均衡吃掉 557 µs 之后，设备侧大约还在 3.1 ms 量级；到 2 ms 还缺约 **1 ms 量级的算子变短**（主要是临界
+路径上的 `gemm_fp8_tile`，其次 `swiglu_moe_experts`）。
+
+### 12.62.9 B6 `FUSE_SPREAD`（否定）
+
+环境：SM-aware costs + `MOVE=hc,engram` + `SPREAD=hc,engram`，无 HOIST，40L GRAPH。
+每层 balance 仍 0 moves；spread 每层 **4 或 8** 次（成对局部接受）。估 load 有时从 97.7→94.0。
+
+```
+runs/opt_spread: median step 3785.3 us = 3.79 ms (p10 3777.5, p90 3837.3); 264 tok/s
+相对 B2 3.72：+64 µs（更差）
+```
+
+强制揭走 hc/engram 改变了同 SM 叠层，但引入的跨 SM 依赖空泡 / 新临界路径盖过了收益。
+**调度白名单这条线停在 B2（3.72）**。
+
+### 12.62.10 B7 `wq_a_part` 更细 K（否定）
+
+临界 SM 上 attn 侧叠着 `wq_a`（grid 默认 `(10,4)`）与 `wo_a` fused-act `(40,2)`。
+`GRID_OVERRIDE=wq_a_part=10,10`（K=5120 → 每任务 2×256 unit，合法最细）+ B2 MOVE（`COST_SM=0`）：
+
+```
+runs/opt_wqa10: median step 4358.5 us = 4.36 ms (p10 4338.6, p90 16799.0); 229 tok/s
+相对 B2 3.72：+640 µs（更差）
+```
+
+build cache：`MIRAGE_STATIC_BUILD_CACHE` 命中 934 次；仅新 hash 冷编译 26 次（改 grid 后的变体首编）。
+同配置再跑应几乎全命中。
+
+下一步：不动 grid 时复用 B2 的 `.so` cache；主杠杆仍是 `wo_a` fused-act（临界 ~67 µs/层）、
+MoE w2 K=512、`swiglu` 与 gemm 共 SM。对照 **3.72 ms**。
+
+**代码入口（均在板子 `/opt/dlami/nvme/saboxu/mirage`）：**
+
+- `demo/deepseek_v4_1_sglang/dsv41_static_layer.py`：`BALANCE` / `MOVE` / `HOIST` / `SPREAD` / `_balance` / `_load_costs`
+- `demo/deepseek_v4_1_moe/demo.py`：`DSV41_MOE_SGU_Y`（hand_plan `sgu_part` 的 kg 上限）
+- 产物（`/opt/dlami/nvme/saboxu/runs/`）：`opt_hc_move_only`（3.72）、`opt_move_smcost`（3.80）、
+  `opt_spread`（3.79）、`opt_sgu10`（4.30）、`opt_hc_move`（HOIST 挂死）、`sig_nob_4l`+`sig_move_4l`、
+  `span20_*`、`prof_tpot/nsys`；`/tmp/tt.json`
+
+### 12.62.11 B8 gemm_fp8_tile + swiglu kernel micro-edits (negative)
+
+This run keeps the B2 schedule (MOVE=hc_post_combine,engram_gate, COST_SM=0, no HOIST/SPREAD, 40L GRAPH) and changes kernel internals in two places:
+
+- include/mirage/static_megakernel/tasks/gemm_fp8_tile.cuh
+  - add L2-only prefetch for future weight/scale stages via cp.async.bulk.prefetch.tensor.3d.L2.global.tile.L2::cache_hint
+  - in fused path, overlap warp0 weight TMA with other-warps wo_a K-part prefetch.global.L2, then rendezvous on bar.sync 6
+  - in fp8_fused_act, remove nanosleep for T=1 and spin directly
+- include/mirage/static_megakernel/tasks/swiglu_moe_experts.cuh
+  - after x_q ready, early prefetch tmap descriptors for W2/W2X2/W2SF/W2SFX2/HQ_KT/HQ_SF2
+  - before phase switch, prewarm both W13 and W2 descriptor sets
+
+Measured result (first run after cold rebuild):
+
+runs/opt_gemm_b8: built 40 fused layers in 5.6 min
+runs/opt_gemm_b8: median step 3747.9 us = 3.75 ms (p10 3723.8, p90 8579.8); 267 tok/s
+EC=0, cache_hits=917, nvcc=43
+vs B2 3.72 ms: +26 us (slower)
+
+Conclusion: this pipeline/prefetch/TMEM touch-up has no visible win on current 40L decode graph. Bottleneck remains total critical-SM kernel time.
+Next round continues kernel-body cuts (priority: wo_a fused-act and MoE w2/swiglu overlap window), B-only against 3.72 ms.
+
+### 12.62.12 B21: critical wo_b is compute; FlashInfer mxfp8_ll full op ~9 us (2026-11-29)
+
+NCU layer_kernel application-replay hung again at pass 1; killed. Evidence below is from task-times stage stamps plus a CUDA-graph microbench.
+
+Critical SM (tt.json, indexer fused20 SM40): gemm_fp8_tile pos (9,1) of wo_b grid (40,2) is ~65-68 us; swiglu_moe ~18 us; hc_post ~13 us. That heavy tile has stage0/busy ~0.01 (FP8_STAMP=1), so almost all time is MMA/epilogue, not fused_act poll. Full-graph mean-SM act_quant/q_norm are only ~6/~2 us — shared_fold/q_norm_gemm are not the main lever on this critical SM.
+
+FlashInfer mxfp8_ll on the same B300 (bench_wo_b_ll.py, CUDA-graph median):
+- wo_b TP8 full MNK=(1,5120,1024): **8.74 us**
+- wo_b half-K (1,5120,512): 8.77 us
+- one mirage-tile shape (1,128,512): 8.74 us
+- wo_b TP4 (1,5120,2048): 8.93 us
+
+Mirage spends ~68 us on one of 80 tiles on the critical SM; low-lat finishes the entire wo_b in ~9 us. Further gemm_fp8_tile poll/prefetch micro-opts (B8-B17) cannot close that gap.
+
+Toward 2 ms: replace wo_b (and similar low-M MXFP8 GEMMs) with FlashInfer cutedsl_low_latency / mega mxfp8_ll inside the graph (with scale-layout conversion). Then in-graph hop to hide hc_post+AR. Host AllReduceMHC collect is ~75% of hop (12.59.11); merging only publish is not enough.
+
+Next (B22): convert mirage w8_scale_chunks weights/acts to FlashInfer 128x4; split or absorb wo_b at the FUSE boundary; measure 40L B-only vs B18 3.69 ms (opt_b18_fwk_flush0).
+

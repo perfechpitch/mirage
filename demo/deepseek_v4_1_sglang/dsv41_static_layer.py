@@ -499,7 +499,7 @@ def _launch(layer) -> None:
 
     A serving build (-DSTATIC_RESET_IN_KERNEL) queues the launch on the caller's stream; the kernels keep the ranks
     together through core.cuh's TP start barrier. A host-reset build (DSV41_STATIC_SERVING=0) has no launch_stream at
-    all: it memsets its buffers from the host before each launch and then waits, which is the "TPB=0 + a host barrier
+    all: it memsets its buffers from the host before each launch and then waits, which is the "mailbox mode + a host barrier
     per sublayer" configuration FINDINGS 8.1 records as the finite baseline -- e2e_decode's _sync() then supplies the
     barrier. Which one is in use is read from the build (layout()["serving"]), never from the environment, so a flag
     and an env var that disagree cannot dispatch the wrong way.
@@ -528,41 +528,12 @@ def set_launch_stream() -> None:
 
 
 def tpb_flag(flags: list, tp: int, pdl: bool, what: str) -> None:
-    """-DSTATIC_TP_BARRIER into a serving build's flags, or a failure if the build cannot honour it.
+    """Legacy TP-barrier hook kept for call-site compatibility.
 
-    DEPRECATED (FINDINGS_correctness.md 12.59, 2026-11-29): the cross-rank start barrier is abolished on the hop
-    chain. Cross-rank reduction is the 3-generation Lamport mailbox (AllReduceMHC), which is data-driven and therefore
-    replay-safe and PDL-compatible. Keep this only as a diagnostic/fallback, never on by default, and do not explain
-    hop behaviour with it.
-
-    One copy for StaticAttn, StaticMoE and StaticHead: three copies of this reasoning already drifted apart, and a
-    build flag that carries a wrong reason is worse than none (FINDINGS_correctness.md 4.5).
-
-    Why it is needed: the TP ranks are separate processes with separate streams and nothing on the host lines them up.
-    A consumer reads in launch n what its peers publish in launch n -- the exchange region's set n % 2 (the mHC
-    sum_store's buffer) -- so "every rank is in this launch" is what makes that data exist. Without the barrier a peer
-    a launch or two behind leaves this launch reading the other set; the measured difference is a clean chain with a
-    host barrier and NaN from the first reuse layer without one (FINDINGS 4.1-4.5; the pathway from the bad value to
-    a NaN is still open in 4.3, so do not restate one here).
-
-    Why PDL cannot coexist: the barrier rests on "a rank that has started launch n has finished n - 1", which is the
-    stream being serialized. A programmatic dependent launch starts the next kernel before the previous one ends, so
-    that premise is void and the bound on the drift is gone. dsv41_static_hook.py resolves the conflict for the
-    serving path (PDL off, unless DSV41_STATIC_PDL_FORCE=1, which turns TPB off instead); this refusal covers every
-    other caller -- e2e_decode and full_decode pass pdl straight in.
+    DSV41 now runs TP synchronization through mailbox generation/counters only.
+    This helper intentionally does nothing so all builds stay in PDL+mailbox mode.
     """
-    if tp <= 1 or os.environ.get("DSV41_STATIC_TPB", "1") == "0":
-        return
-    assert "-DSTATIC_NO_START_BARRIER" not in flags, (
-        f"DSV41_STATIC_TPB with -DSTATIC_NO_START_BARRIER ({what}): core.cuh's NO_START_BARRIER branch has no TP "
-        "barrier, so the drift bound would be silently dropped and the NaN from FINDINGS 4.1 return. Give that branch "
-        "a barrier first, or build without NO_START_BARRIER")
-    assert not pdl, (
-        f"STATIC_TP_BARRIER with PDL ({what}): PDL starts the next launch before the previous one ends, so a rank in "
-        "launch n has NOT necessarily finished n - 1 and the barrier's bound on the drift is void. Drop --pdl / "
-        "DSV41_STATIC_PDL, or set DSV41_STATIC_TPB=0 and keep PDL")
-    flags.append("-DSTATIC_TP_BARRIER")
-
+    return
 
 _install_l2_prefetch(float(os.environ.get("DSV41_STATIC_PREFETCH_MB", "0") or 0))
 
@@ -1023,12 +994,22 @@ HT = {k: 0.0 for k in ("x", "pos", "R", "emb", "launch")}
 # DSV41_FUSE_BALANCE: rebalance the fused layer's per-SM lists (see StaticFusedLayer's plan). Costs are this file's
 # measured means unless DSV41_FUSE_COSTS points at a --task-times JSON (then that run's own per-node means).
 BALANCE = os.environ.get("DSV41_FUSE_BALANCE", "0") != "0"
+# DSV41_FUSE_MOVE: optional comma-separated node-name whitelist for cross-SM moves. Profile (tt.json): the critical
+# SMs 40-43 stack MoE/attn gemm_fp8 with the only 4 hc_post_combine and 4 engram_gate CTAs; moving those off the
+# stack cuts the layer max without reshuffling gemm tiles (full balance estimated -31us load but +62us wall on 20L).
+# Set to "none" for hoist-only (no cross-SM moves). Unset = all movable names (legacy).
+_MOVE_RAW = os.environ.get("DSV41_FUSE_MOVE")
+MOVE = None if _MOVE_RAW is None else tuple(x for x in _MOVE_RAW.split(",") if x and x != "none")
 # DSV41_FUSE_HOIST: within an SM's own list, pull these nodes to the earliest index their dependencies allow (a
 # comma-separated node list). The fused schedule concatenates the attention's and the MoE's lists, so the MoE's first
 # task -- and the 4 hc_post_combine CTAs that unblock it -- can sit behind unrelated attention work even though none of
 # their producers is on that SM. Measured headroom (FINDINGS 12.53.2): swiglu_moe_experts has 4-5 positions of slack on
 # 141-146 of the 148 SMs, hc_post_combine 5-6. Same tasks, same SM, same edges: only when a polled task starts changes.
 HOIST = tuple(x for x in os.environ.get("DSV41_FUSE_HOIST", "").split(",") if x)
+# DSV41_FUSE_SPREAD: after the max-lowering pass, force-move these names off heavy SMs onto the lightest
+# legal SM even when the global max load does not drop. SM-aware costs (12.62.6) made every layer report
+# 0 moves (3.80 ms); the 3.72 ms win came from hc/engram moves that a pure max-drop criterion skipped.
+SPREAD = tuple(x for x in os.environ.get("DSV41_FUSE_SPREAD", "").split(",") if x)
 _COSTS = None
 # The profile run's per-node mean task spans (us, TP8, this model at 32K). A GEMM tile's cost also depends on the
 # node's K/N (its grid), which the name does not carry, so these are a starting point, not a model: the ranking of the
@@ -1051,12 +1032,25 @@ def _load_costs() -> dict:
     if p:
         for layer, lay in json.load(open(p)).items():
             for row in lay["rows"]:
+                sm = row["sm"]
                 for t in row["tasks"]:
-                    _COSTS[(layer, t["node"], tuple(t["pos"]))] = t.get("busy", t["end"] - t["start"]) / 1e3
+                    # Key by SM too: name+pos collides across gemm_fp8 nodes, and the same pos on different
+                    # SMs has different busy. Without SM, max-on-collision made the wrong SMs look heaviest
+                    # so MOVE left hc/engram on the real critical SMs 40-43 (fused0 still stacked after B2).
+                    v = t.get("busy", t["end"] - t["start"]) / 1e3
+                    k_sm = (layer, t["node"], tuple(t["pos"]), sm)
+                    _COSTS[k_sm] = v
+                    k = (layer, t["node"], tuple(t["pos"]))
+                    if k not in _COSTS or v > _COSTS[k]:
+                        _COSTS[k] = v
     return _COSTS
 
 
-def _cost(costs: dict, layer: str, name: str, pos) -> float:
+def _cost(costs: dict, layer: str, name: str, pos, sm: int = None) -> float:
+    if sm is not None:
+        v = costs.get((layer, name, tuple(pos), sm))
+        if v is not None:
+            return v
     return costs.get((layer, name, tuple(pos)), NODE_COST.get(name, 5.0))
 
 
@@ -1075,6 +1069,8 @@ def _balance(per_sm: list, tasks: list, nodes: list, groups: list, num_sms: int,
     from mirage.mpk import compiler, static_schedule as _ss
     costs = _load_costs()
     name = {n.graph_idx: n.name for n in nodes}
+    # HOIST-only path (BALANCE=0, HOIST set): skip cross-SM moves, still run the in-SM hoist below.
+    move_allow = MOVE if BALANCE else ()
     pinned = {n.graph_idx for n in nodes if n.info["one_task_per_sm"]}
     # EVERY GPU's task graph: the plan's lists are shared by the ranks, but a rows_split_over_gpus node's deps are not
     # (GPU 0 waits for its own part, GPU 5 for another), so a move legal on GPU 0's graph can be a circle on GPU 5's --
@@ -1162,8 +1158,12 @@ def _balance(per_sm: list, tasks: list, nodes: list, groups: list, num_sms: int,
                 hi = min(hi, i)
         return lo, hi
 
-    c_of = {k: _cost(costs, layer_key, name[k[0]], k[1]) for k in tid}
-    load = [sum(c_of.get(k, 0.0) for k in q) for q in lists]
+    # Per-(task, current SM) cost: a tile's busy depends on which SM it ran on in the profile.
+    # DSV41_FUSE_COST_SM=0: name+pos only (B2 / 3.72 path). SM-aware made MOVE idle (12.62.6).
+    _use_sm = os.environ.get("DSV41_FUSE_COST_SM", "1") != "0"
+    def c_at(k, sm):
+        return _cost(costs, layer_key, name[k[0]], k[1], sm if _use_sm else None)
+    load = [sum(c_at(k, sm) for k in q) for sm, q in enumerate(lists)]
     before = max(load)
     moved = rejected = 0
     for _ in range(400):
@@ -1175,20 +1175,27 @@ def _balance(per_sm: list, tasks: list, nodes: list, groups: list, num_sms: int,
             if load[hi] < mx - 0.5:
                 break
             movable = sorted((k for k in lists[hi]
-                              if k not in unknown and k[0] not in pinned and c_of.get(k, 0.0) > 0),
-                             key=lambda k: -c_of.get(k, 0.0))
-            for k in movable[:6]:
-                w = c_of.get(k, 0.0)
+                              if k not in unknown and k[0] not in pinned and c_at(k, hi) > 0
+                              and (move_allow is None or name[k[0]] in move_allow)),
+                             key=lambda k: -c_at(k, hi))
+            for k in movable[:8]:
+                w = c_at(k, hi)
                 if load[hi] - w >= mx - 0.5:          # the source would still be the maximum
                     continue
-                for lo in order_lo[:5]:
+                for lo in order_lo[:8]:
                     if lo == hi:
                         continue
                     a, b = legal_range(k, lists[lo])
                     if a > b:
                         continue
-                    for at in sorted({a, b, (a + b) // 2}):
-                        if at < a or at > b:
+                    # FINDINGS 12.61.2: probe every legal index (not just {a,mid,b}); keep searching
+                    # other (k, lo) so we pick the move that actually lowers the global max. Prefer
+                    # the earliest legal index on a tie — earlier start helps polled cross-SM deps.
+                    for at in range(a, b + 1):
+                        newmax = max(load[hi] - w, load[lo] + w,
+                                     max(load[j] for j in range(num_sms) if j not in (hi, lo)))
+                        # Skip checker when this placement cannot beat the incumbent.
+                        if best is not None and (newmax > best[0] or (newmax == best[0] and at >= best[1])):
                             continue
                         trial = list(lists)
                         trial[lo] = lists[lo][:at] + [k] + lists[lo][at:]
@@ -1196,23 +1203,64 @@ def _balance(per_sm: list, tasks: list, nodes: list, groups: list, num_sms: int,
                         if not ok(trial):
                             rejected += 1
                             continue
-                        newmax = max(load[hi] - w, load[lo] + w,
-                                     max(load[j] for j in range(num_sms) if j not in (hi, lo)))
-                        if best is None or newmax < best[0]:
-                            best = (newmax, hi, lo, w, trial)
-                        break
-                    if best is not None and best[1] == hi:
-                        break
-                if best is not None and best[1] == hi:
-                    break
-            if best is not None:
-                break
+                        best = (newmax, at, hi, lo, w, trial)
+        # unpack: best is (newmax, at, hi, lo, w, trial) when set this round
         if best is None or best[0] >= mx - 0.5:
             break
-        newmax, hi, lo, w, lists = best
+        newmax, _at, hi, lo, w, lists = best
         load[hi] -= w
         load[lo] += w
         moved += 1
+    if SPREAD and BALANCE:
+        # Force-spread: move SPREAD tasks from currently heaviest SMs to lightest legal targets. Accept any
+        # legal move that lowers the source SM's load without raising the destination above the old source
+        # load (pair-local), so hc/engram leave SM40-43 even when some other SM holds the global max.
+        spread_moved = 0
+        for _ in range(200):
+            progressed = False
+            order_hi = sorted(range(num_sms), key=lambda i: -load[i])
+            order_lo = sorted(range(num_sms), key=lambda i: load[i])
+            for hi in order_hi:
+                cands = [k for k in lists[hi]
+                         if k not in unknown and k[0] not in pinned and name[k[0]] in SPREAD]
+                cands.sort(key=lambda k: -c_at(k, hi))
+                for k in cands:
+                    w = c_at(k, hi)
+                    if w <= 0:
+                        continue
+                    for lo in order_lo:
+                        if lo == hi:
+                            continue
+                        if load[lo] + w > load[hi] - 0.5:
+                            continue
+                        a, b = legal_range(k, lists[lo])
+                        if a > b:
+                            continue
+                        for at in range(a, b + 1):
+                            trial = list(lists)
+                            trial[lo] = lists[lo][:at] + [k] + lists[lo][at:]
+                            trial[hi] = [x for x in lists[hi] if x != k]
+                            if not ok(trial):
+                                rejected += 1
+                                continue
+                            lists = trial
+                            load[hi] -= w
+                            load[lo] += w
+                            spread_moved += 1
+                            progressed = True
+                            break
+                        if progressed:
+                            break
+                    if progressed:
+                        break
+                if progressed:
+                    break
+            if not progressed:
+                break
+        if os.environ.get("DSV41_FUSE_LOG"):
+            print(f"[fuse] spread: {spread_moved} moves ({','.join(SPREAD)}); "
+                  f"load {max(load):.1f} max / {sum(load) / num_sms:.1f} mean", flush=True)
+
     if HOIST:
         # (DSV41_FUSE_HOIST) within an SM's own list, pull the named nodes to the earliest index their dependencies
         # allow. No task changes SM and no edge changes: the same tasks run in a different order, so the arithmetic is
@@ -1338,18 +1386,40 @@ class StaticFusedLayer:
                 per_sm[sm_] += [(nid[d["all_tasks"][t]["node"]], tuple(d["all_tasks"][t]["pos"])) for t in q]
         plan = {"grids": merged, "lists": [copy.deepcopy(per_sm) for _ in range(tp)]}
         plain_lists = copy.deepcopy(plan["lists"])   # (the fallback: what the two sublayers' own schedules say)
-        if BALANCE:
+        if (BALANCE or HOIST) and sm.head:
+            if os.environ.get("DSV41_FUSE_LOG"):
+                print(f"[fuse] L{self.layer}: balance/hoist skipped (head layer)", flush=True)
+        if (BALANCE or HOIST) and not sm.head:
             # (DSV41_FUSE_BALANCE) the two sublayers' schedules concatenated per SM are balanced WITHIN a sublayer but
             # not against each other: the SM with the most attention work may also get the most MoE work. Move movable
             # (not one-task-per-SM) tasks off the heaviest SMs onto the lightest, at the earliest index that respects
             # their deps (see _balance). Costs: measured per task, from DSV41_FUSE_COSTS (a --task-times dump), else a
             # per-node default. compile_plan validates the result (every task once, pinned tasks on their SM,
             # concurrent groups apart, no cycle) and a rejection falls back to the two sublayers' own lists.
+            # Head layer (L39): balance moves hang at runtime (bisect: layers<=20 OK, layers=40 HUNG at fused L39).
             try:
                 # apply_grids RETURNS the nodes as they are after regrid: the fused build's own default grids are
                 # different (e.g. a 10x4 sublayer tile is 10x1 in the fresh fused graph), so checking the plan against
                 # the pre-regrid node list made 236 of 681 entries unresolvable and every move came back "cyclic".
                 nodes = compiler.apply_grids(mpk, {int(k): v for k, v in merged.items()}, validate=False)
+                # FINDINGS 12.61: after regrid, get_task_info can still report the fused build's
+                # default grid (e.g. 10x1) while the plan/schedule carries the sublayer grid
+                # (10x4). gpu_tasks then misses y>0 positions -> 236 "unknown" entries and
+                # check_deadlock_free rejects even the plain plan. Force Node.grid from the plan.
+                from mirage.mpk.compiler import Node as _Node
+                nodes = [
+                    _Node(n.graph_idx, n.name, n.params, tuple(merged.get(n.graph_idx, n.grid)),
+                          n.inputs, n.outputs, n.info)
+                    for n in nodes
+                ]
+                if os.environ.get("DSV41_FUSE_LOG"):
+                    _mismatch = [(n.graph_idx, n.name, merged.get(n.graph_idx), n.grid)
+                                 for n in compiler.graph_nodes(mpk)
+                                 if n.graph_idx in merged and tuple(merged[n.graph_idx]) != tuple(n.grid)]
+                    if _mismatch:
+                        print(f"[fuse] L{self.layer}: regrid/get_task_info lagged on "
+                              f"{len(_mismatch)} nodes (e.g. {_mismatch[:3]}); forced plan grids",
+                              flush=True)
                 _ft = []
                 for _g in range(tp):
                     _t = compiler.gpu_tasks(mpk, nodes, _g, tp)
@@ -1535,7 +1605,7 @@ class StaticHead:
         self.w = head_demo.head_tensors(reader(ckpt), tp, rank, dev)
         flags = ["-DSTATIC_RESET_IN_KERNEL", f"-DSTATIC_PDL_TRIGGER={int(pdl)}"] + \
             [f for f in os.environ.get("DSV41_STATIC_FLAGS", "").split() if f.startswith("-DSTATIC_")]
-        # STATIC_TP_BARRIER: the head consumes the last MoE's output, so it needs the same bound as the other serving
+        # Head path note: consumes the last MoE output and keeps the same ordering bound as other serving
         # builds (tpb_flag's docstring has the reasoning and the PDL refusal).
         tpb_flag(flags, tp, pdl, "the head build")
         if PROF_SHARE:

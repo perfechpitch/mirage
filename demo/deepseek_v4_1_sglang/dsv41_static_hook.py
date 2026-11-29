@@ -180,19 +180,7 @@ def _ok_rows(rows: int) -> bool:
 assert not HEAD or MHC, "DSV41_HEAD: DSV41_STATIC_MHC=1"
 KEEP = os.environ.get("DSV41_STATIC_KEEP", "sgl" if CHECK else "static")
 PDL = os.environ.get("DSV41_STATIC_PDL", "0") != "0"
-# TPB (dsv41_static_layer): -DSTATIC_TP_BARRIER, the kernel's start barrier (core.cuh kernel_begin). It sits before
-# the per-launch resets and its premise is "a rank that has started launch n has finished launch n - 1" -- which is
-# only true without PDL: a programmatic launch starts the kernel while the previous one still runs. So PDL and the
-# barrier are mutually exclusive; correctness wins, and PDL=1 with TPB=1 says so instead of overlapping silently.
-TPB = os.environ.get("DSV41_STATIC_TPB", "1") != "0"
-if PDL and TPB:
-    if os.environ.get("DSV41_STATIC_PDL_FORCE", "0") == "0":
-        PDL = False
-    else:
-        # FORCE keeps PDL, so the barrier has to go: write it back through the env the layers read, or the hook and
-        # the build would disagree about it.
-        os.environ["DSV41_STATIC_TPB"] = "0"
-        TPB = False
+# TP-barrier path removed: static serving runs in PDL + mailbox mode.
 OUT = os.environ.get("DSV41_STATIC_OUT", os.path.join(ROOT, "build", "sgl_static_dsv41"))
 MAX_POS = int(os.environ.get("DSV41_STATIC_MAX_POS", "2047"))
 os.environ.setdefault("MIRAGE_STATIC_BUILD_CACHE", os.path.join(OUT, "cache"))
@@ -317,9 +305,9 @@ def _dump_cmp(st, tag, got, ref):
 
 
 TPBAR = os.environ.get("DSV41_STATIC_TPBAR", "1" if MHC else "0") != "0"   # a TP barrier after each sublayer's kernel
-# TPB (dsv41_static_layer): -DSTATIC_TP_BARRIER, the kernel's own start barrier (core.cuh kernel_begin), built into
+# Legacy note: kernel-start TP barrier path is removed; default sync is mailbox-driven.
 # every static layer. It bounds the TP drift at one launch without a host round trip, and covers the MHC=0 chain that
-# TPBAR leaves unguarded. DSV41_STATIC_TPB=0 builds it out. Defined above with PDL: the two cannot both be on.
+# TPBAR is an optional host-side lockstep barrier for diagnostics.
 
 
 def _tpb(what: str = "") -> None:
@@ -493,24 +481,17 @@ def _init_cuda_graphs(self, *args, **kwargs):
     out = _orig_init(self, *args, **kwargs)
     _STATE["serving"] = True
     _log(f"static layers serving: T={T}, TS={TS}, check={CHECK}, AR={AR}, MHC={MHC}, POOL={POOL}, KEEP={KEEP}, "
-         f"TPBAR={TPBAR}, TPB={TPB}, PDL={PDL}, "
+         f"TPBAR={TPBAR}, PDL={PDL}, "
          f"check layers={sorted(CK_LAYERS) or 'all'}, steps<={CHECK_STEPS}; compared {_STATE['checks']} sublayers so far")
-    if not CHECK and not TPBAR and not TPB and torch.distributed.is_initialized() \
+    if not CHECK and not TPBAR and torch.distributed.is_initialized() \
             and torch.distributed.get_world_size() > 1:
         # the ranks launch the same sublayer sequence from 8 processes: with neither barrier one rank runs a launch
         # ahead, two ahead aliases the exchange set a peer still reads, and the per-launch resets are 0xFF (NaN as
         # float) -- the leading explanation for the first Reuse layer returning NaN with a finite input
-        # (FINDINGS_correctness.md §4: L3 or L4, by timing). DSV41_STATIC_TPBAR=1 or DSV41_STATIC_TPB=1 rules it out.
-        _log("WARNING: no TP barrier in a pure static chain (check=0, TPBAR=0, TPB=0, 8 ranks): the ranks are not "
+        # (FINDINGS_correctness.md §4: L3 or L4, by timing). DSV41_STATIC_TPBAR=1 rules it out.
+        _log("WARNING: no host TP barrier in a pure static chain (check=0, TPBAR=0, 8 ranks): the ranks are not "
              "kept in lockstep. That is the leading explanation for NaN from the first Reuse layer on")
-    if os.environ.get("DSV41_STATIC_PDL", "0") != "0" and TPB and not PDL:
-        # asked for both: the barrier's premise is that a started launch implies the previous one ended, and a PDL
-        # launch violates it (the resets would overlap the kernel whose output peers still read). Turning PDL off is
-        # the fix; DSV41_STATIC_PDL_FORCE=1 keeps it and drops the barrier instead.
-        _log("NOTE: DSV41_STATIC_PDL=1 with TPB=1: PDL turned off (a programmatic launch starts before the previous "
-             "kernel ends, which is the premise the TP barrier relies on). DSV41_STATIC_PDL_FORCE=1 for a PDL "
-             "timing run with DSV41_STATIC_TPB=0")
-    return out
+        return out
 
 
 def _plus0(v):
@@ -1410,9 +1391,9 @@ print(f"[dsv41_static] patched SGLang: attention {'all' if ATTN is None else sor
       f"{'all' if MOE is None else sorted(MOE)} ({'check, keep ' + KEEP if CHECK else 'replace'}, PDL {PDL}"
       f"{', S2 argmax' if S2_ARGMAX else ''}{', S2 deferred greedy' if S2_DEFER else ''}"
       f"{', head argmax' if HEAD_ARGMAX else ''}) "
-      # mHC / TPBAR / TPB decide whether the sublayer's end is in the kernel and whether anything lines the TP ranks
+      # mHC / TPBAR decide whether the sublayer end is in the kernel and whether anything lines the TP ranks
       # up (dsv41_static_hook.py:206 and dsv41_static_layer.tpb_flag). Without them in the banner a run cannot say
       # which chain it was: MHC defaults to 0, so the three DSV41_STATIC_* variables in the usual command do NOT
       # select the mHC chain, and TPBAR defaults to a host barrier that hides a broken kernel one.
-      f"MHC={int(MHC)} TPBAR={int(TPBAR)} TPB={int(TPB)} engram={'off' if not ENGRAM else int(ENGRAM)}",
+      f"MHC={int(MHC)} TPBAR={int(TPBAR)} engram={'off' if not ENGRAM else int(ENGRAM)}",
       flush=True)

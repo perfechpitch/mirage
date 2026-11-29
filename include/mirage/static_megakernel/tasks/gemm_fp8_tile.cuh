@@ -386,32 +386,73 @@ __device__ __noinline__ void
   // work and the rest leave -- always whole warps, so the group's shuffle
   // below (__shfl_xor_sync over 4 threads) is safe
   for (int u = i; u < 32 * nst * T; u += 256) {
-    int const t = u / g8, cg = u - t * g8, kk = cg >> 4,
-              jl = cg & 15, st = (g0 + (kk >> 1)) % SMAX;
-    float const *const src = part + (size_t)t * KA + c0 + 8 * cg;
+    int t, cg;
+    if constexpr (T == 1) {
+      // B=1 decode fastpath: token index is constant and address math collapses.
+      t = 0;
+      cg = u;
+    } else {
+      t = u / g8;
+      cg = u - t * g8;
+    }
+    int const kk = cg >> 4, jl = cg & 15, st = (g0 + (kk >> 1)) % SMAX;
+    float const *const src =
+        part + (size_t)(T == 1 ? 0 : t) * KA + c0 + 8 * cg;
+    // Pull the P K-part lines into L2 before the 0xFF poll (wo_b fused act on the
+    // critical SM: ~67 us/tile; the parts live in HBM until the first hit).
+    size_t const p_stride = (size_t)(T == 1 ? KA : T * KA);
+    if constexpr (T != 1) {
+#pragma unroll
+      for (int p = 0; p < P; p++) {
+        float const *const sp = src + (size_t)p * p_stride;
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(sp) : "memory");
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(sp + 4) : "memory");
+      }
+    }
     float4 v[P][2];
-    bool ok[P] = {};
     bool all;
-    do {
-      all = true;
+    if constexpr (T == 1) {
+      // B=1 decode hot loop: optimistic full-read poll avoids per-part ok[] checks.
+      do {
+        all = true;
 #pragma unroll
-      for (int p = 0; p < P; p++) {
-        if (!ok[p]) {
-          v[p][0] = ldf4_poll(src + (size_t)p * T * KA);
-          v[p][1] = ldf4_poll(src + (size_t)p * T * KA + 4);
+        for (int p = 0; p < P; p++) {
+          float const *const sp = src + (size_t)p * KA;
+          v[p][0] = ldf4_poll(sp);
+          v[p][1] = ldf4_poll(sp + 4);
+          all = all && validf4(v[p][0]) && validf4(v[p][1]);
         }
-      }
+        if (!all) {
+          // Keep a short pause to limit inter-SM contention while polling.
+          poll_pause(STATIC_POLL_NS);
+        }
+      } while (!all);
+    } else {
+      bool ok[P] = {};
+      do {
+        all = true;
 #pragma unroll
-      for (int p = 0; p < P; p++) {
-        if (!ok[p]) {
-          ok[p] = validf4(v[p][0]) && validf4(v[p][1]);
+        for (int p = 0; p < P; p++) {
+          if (!ok[p]) {
+            float const *const sp = src + (size_t)p * p_stride;
+            v[p][0] = ldf4_poll(sp);
+            v[p][1] = ldf4_poll(sp + 4);
+          }
         }
-        all = all && ok[p];
-      }
-      if (!all) {
-        poll_pause(STATIC_POLL_NS);
-      }
-    } while (!all);
+#pragma unroll
+        for (int p = 0; p < P; p++) {
+          if (!ok[p]) {
+            ok[p] = validf4(v[p][0]) && validf4(v[p][1]);
+          }
+          all = all && ok[p];
+        }
+        if (!all) {
+          // Keep a short pause between polls to reduce inter-SM contention on
+          // producer-written lines; this stabilizes tail latency in decode.
+          poll_pause(STATIC_POLL_NS);
+        }
+      } while (!all);
+    }
     float y[8];
 #pragma unroll
     for (int h = 0; h < 2; h++) {
@@ -443,15 +484,27 @@ __device__ __noinline__ void
     // 16-B chunk (cg % 16) / 2 of row t, its 8-B half cg % 2
     uint32_t const tile =
         base + st * FSTAGE + W_STAGE + (kk & 1) * (TW * 128);
+    int const t_swz = T == 1 ? 0 : (TW == 8 ? t : (t & 7));
+    int const t_row = T == 1 ? 0 : t;
     asm volatile(
         "st.shared.v2.b32 [%0], {%1, %2};" ::"r"(
-            tile + t * 128 + ((((cg >> 1) & 7) ^ (TW == 8 ? t : (t & 7))) << 4) +
-            8 * (cg & 1)),
+            tile + t_row * 128 + ((((cg >> 1) & 7) ^ t_swz) << 4) + 8 * (cg & 1)),
         "r"(q0),
         "r"(q1)
         : "memory");
     uint32_t const chunk = base + OFF_XSF + (2 * st + (kk & 1)) * SF_CHUNK;
-    if constexpr (TW <= 32) {
+    if constexpr (T == 1) {
+      // B=1 decode fastpath: scale writes always target row 0.
+      if (jl < XQ_LINES) {
+        asm volatile("st.shared.v4.b32 [%0], {%1, %2, %3, %4};" ::"r"(
+                         chunk + (T * jl) * 16),
+                     "r"(jl == 0 ? s4 : 0u),
+                     "r"(0u),
+                     "r"(0u),
+                     "r"(0u)
+                     : "memory");
+      }
+    } else if constexpr (TW <= 32) {
       if (jl < XQ_LINES) { // line t + T jl of the scale chunk (xq_scale_line)
         asm volatile("st.shared.v4.b32 [%0], {%1, %2, %3, %4};" ::"r"(
                          chunk + (t + T * jl) * 16),
@@ -657,17 +710,9 @@ __device__ __forceinline__ void run_gemm_fp8_tile(Maps const &maps,
 #endif
   };
   if constexpr (FUSED) {
-    // the loader (warp 0) issues the job's weights first (it does not wait:
-    // act_cnt nullptr), then the CTA's 8 warps make x_q in the job's stages
-    // (fp8_fused_act; the issuers and the epilogue would only wait for it),
-    // then the issuers (warps 1, 6) and the epilogue (warps 2..5) run the job.
-    // The job's first ring slot g0 % SMAX: issuer 0's counter (lane 0 of warp
-    // 1 runs its loops) as the count of warp 1's lanes below it (bar.red.popc
-    // on named barrier 4: no shared memory); named barrier 5: x_q is in the
-    // stages (after each thread's async-proxy fence)
-    if (warp == 0) {
-      task();
-    }
+    // g0 first (needs all 256 on bar 4), then overlap: warp0 issues weight TMAs
+    // while other warps L2-prefetch wo_a's K-part lines; then every warp runs
+    // fused_act/copy (weight TMAs stay in flight into the MMA wait).
     int const s0 = warp == 1 ? __shfl_sync(0xffffffffu, L.gi0, 0) % SMAX : 0;
     uint32_t const vote = warp == 1 && (threadIdx.x & 31) < s0;
     uint32_t g0;
@@ -676,6 +721,23 @@ __device__ __forceinline__ void run_gemm_fp8_tile(Maps const &maps,
                  : "=r"(g0)
                  : "r"(vote)
                  : "memory");
+    if (warp == 0) {
+      task(); // loader only: weight TMAs (act_cnt nullptr)
+    } else {
+      // Touch the first units of each K part so fused_act's poll hits L2.
+      float const *const part = buf_at<float const>(g, ACT::buf);
+      int const g8 = 32 * j.nst;
+      for (int u = threadIdx.x; u < 32 * j.nst * T; u += 256) {
+        int const t = u / g8, cg = u - t * g8;
+        float const *const src = part + (size_t)t * K + j.kt0 * 128 + 8 * cg;
+#pragma unroll
+        for (int p = 0; p < ACT::y; p++) {
+          asm volatile("prefetch.global.L2 [%0];" ::"l"(src + (size_t)p * T * K)
+                       : "memory");
+        }
+      }
+    }
+    asm volatile("bar.sync 6, 256;" ::: "memory");
     // the SM's previous GEMM job was this node's with the same columns (the
     // hand plan's second wo_b task on an SM: 148 SMs, a multiple of the 4 K
     // parts): copy its x_q instead of polling and quantizing again

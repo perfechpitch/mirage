@@ -50,8 +50,10 @@ python demo.py --layer 3 --record costs.json              (cost records of this 
 python demo.py --layer 3 --search costs.json              (the solver's plan from these records)
 """
 import argparse
+import os
 import copy
 import json
+import os
 import os
 import statistics
 
@@ -236,9 +238,11 @@ def hand_plan(mpk: StaticMegakernel, sms: int) -> dict:
     blocks = next(n.inputs[1].dim(0) for n in nodes
                   if n.outputs and compiler.tname(mpk, n.outputs[0]) == "sgu_part") // 128
     # sgu_part's y: whole K stages of 256, so a divisor of the K tiles; 36 columns a stage's share, at most (TP8's 5 row
-    # blocks: 36 // 5 = 7 is not one, 5 is)
+    # blocks: 36 // 5 = 7 is not one, 5 is). DSV41_MOE_SGU_Y: raise the cap (e.g. 10) so each tile does less K;
+    # act_quant after sgu allows at most 10 K parts. Profile: gemm_fp8 on the critical SM is dominated by these tiles.
     kdiv = HID // 256
-    kg = max(d for d in range(1, kdiv + 1) if kdiv % d == 0 and d <= max(1, 36 // blocks))
+    _kg_cap = int(os.environ["DSV41_MOE_SGU_Y"]) if os.environ.get("DSV41_MOE_SGU_Y") else max(1, 36 // blocks)
+    kg = max(d for d in range(1, kdiv + 1) if kdiv % d == 0 and d <= _kg_cap)
     grid = {"logit_part": (E // 128, ROUTER_PARTS, 1), "pairs": (T, 1, 1), "x_q": (T, 1, 1), "sgu_part": (blocks, kg, 1),
             "hs_q": (T, 1, 1), "sd_part": (HID // 128, 1, 1), "routed_rows": (sms, 1, 1), "y": (HID // 128, 1, 1),
             "y_sent": (HID // 128, 1, 1)}

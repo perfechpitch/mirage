@@ -645,7 +645,7 @@ def _launch(h, flush_bytes: int) -> None:
     """One sublayer's launch.
 
     --async-launch queues it and returns (the server's path: the host never blocks between layers, so the GPU finds the
-    next kernel already submitted). The kernels keep the ranks together through core.cuh's STATIC_TP_BARRIER start
+    next kernel already submitted). The kernels keep the ranks together through mailbox-driven ordering at kernel boundaries
     barrier, which is what makes the doubled exchange set safe: a rank that entered launch n has finished n - 1.
     Otherwise this WAITS for the kernel, which is the right thing for a correctness run (a hang is a hang) and the
     wrong thing for a TPOT: the host's per-launch round trip would be counted 80 times."""

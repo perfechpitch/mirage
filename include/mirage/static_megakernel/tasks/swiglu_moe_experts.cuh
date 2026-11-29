@@ -492,8 +492,17 @@ __device__ __forceinline__ void run_dynamic(G const &g,
                   par = (ACC_STAGES == 4 ? (wtt0 >> 2) : acc_round(wtt0)) & 1;
         float v[TW];
         int const row = drain_acc(tb, a, par, v);
-        for (int t = 0; t < TW; t++) { // TW columns; past T the MMA's pad, zero
-          acc_s[row * TW + t] = t < T ? v[t] : 0.f;
+        if constexpr (T == 1) {
+          // B=1 decode fastpath: only one valid token column.
+          acc_s[row * TW] = v[0];
+#pragma unroll
+          for (int t = 1; t < TW; t++) {
+            acc_s[row * TW + t] = 0.f;
+          }
+        } else {
+          for (int t = 0; t < TW; t++) { // TW columns; past T the MMA's pad, zero
+            acc_s[row * TW + t] = t < T ? v[t] : 0.f;
+          }
         }
         asm volatile("bar.sync 1, 128;" ::: "memory");
         if (row < 64) { // a warp's 32 lanes: one 32-feature group of h
@@ -666,6 +675,20 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
   }
   if (threadIdx.x == 0) { // x_q: all act_quant tasks (acquire)
     cnt_wait(g.cnt + XQ::counter, XQ::x * XQ::y * XQ::z);
+    // Descriptor cache: W13 + W2 maps before phase_switch / first TMA (was only
+    // on the first W2 queue entry, after W13 work had already started).
+    prefetch_tmap(&maps.m[RES::W13]);
+    prefetch_tmap(&maps.m[RES::W13X2]);
+    prefetch_tmap(&maps.m[RES::W13SF]);
+    prefetch_tmap(&maps.m[RES::W13SFX2]);
+    prefetch_tmap(&maps.m[RES::ZQ]);
+    prefetch_tmap(&maps.m[RES::ZQ_KT]);
+    prefetch_tmap(&maps.m[RES::W2]);
+    prefetch_tmap(&maps.m[RES::W2X2]);
+    prefetch_tmap(&maps.m[RES::W2SF]);
+    prefetch_tmap(&maps.m[RES::W2SFX2]);
+    prefetch_tmap(&maps.m[RES::HQ_KT]);
+    prefetch_tmap(&maps.m[RES::HQ_SF2]);
   }
   __syncthreads();
   asm volatile("fence.proxy.async.global;" ::: "memory"); // TMA reads x_q
