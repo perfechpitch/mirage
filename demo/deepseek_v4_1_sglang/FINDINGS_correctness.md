@@ -4149,7 +4149,7 @@ before/after（图里没有 host，剩下的差异才是设备侧的）。
 
 这条也顺带说明了图模式收益的真实构成：**它消掉的是 host 提交，不是 GPU 工作**。
 
-#### 12.59.15 试过并否决：把 Engram 的 X_EG 重算挪进 capture（单段图）(2026-11-29)
+#### 12.59.15 单段图：Engram 派生是对的，卡住它的是 hop ring (2026-11-29)
 
 `EG_ASYNC=1` 能让整步变 **1 段图**（`_segments()` 直接返回 `[(0, 39)]`），但它自身原先有个坑：`X_EG` 的重算只在
 多段 replay 的 `if lo:` 分支和 launch 链里发生，单段图两头都不走，于是它只 capture 时算过一次，之后每次 replay
@@ -4174,15 +4174,33 @@ captured 1 graphs over segments [(0, 39)]          <- 段数 3 -> 1，目的达�
   sig step  3..11: drift <- 78 differ: ['hop1.so', 'hop1.xo', 'hop2.so', 'hop2.xo']
 ```
 
-**`hop1` 精确指向这处改动**：`hop1` 是 Engram 层 L1 的 attention hop，它的输入就是 `X_EG`（由 `moe[0].streams_eg`
-派生）。所以漂移不是别处的，就是这条被 capture 的派生链。
+**先纠正一个我当场写下、后来被数据推翻的归因。** 我当时的推理是：`hop1` 是 Engram 层 L1 的 attention hop，它的
+输入就是 `X_EG`，所以漂移就是那条被 capture 的派生链。这个推理有一个没验证的前提——`hop1` 的输入真的变了。
+`SIG` 本来号称能分开这两件事，但 `X_EG` 的哈希写在**基线分支里**，只在第 1 步执行，之后不进比较，所以它
+**永远不可能出现在 drift 列表里**。把哈希移到每步之后，2 层的最小复现给出：
 
-**结论**：把 `eg_next_x`（一串 torch op，内部走 `_hc_pre`/`_apply_pre`）整体收进 capture 是**不幂等**的。
-它和多段图里"host 在段间重算"那条路不等价——而那条路是逐位验证过的。所以单段图仍然是**未解决**的，
-`EG_ASYNC=0`（3 段＋段间 host 重算）仍是唯一正确的图配置。
+```
+captured 1 graphs over segments [(0, 1)]
+  sig step  2: same
+  sig step  3: drift <- 2 differ: ['hop1.so', 'hop1.xo']     <- 只有 hop1，X_EG 不在里面
+  sig step  5..: drift <- 2 differ   (vs prev: same)         <- 瞬态后稳定
+```
 
-**下一步该查的**（不是继续猜）：`_hc_pre`/`_apply_pre` 里有没有 per-call 分配的临时张量、或按
-`_cur_key`/数据指针缓存的对象——`all_reduce_mhc._obuf` 就是那种模式。如果重算里有一个地址随捕获次数变化的
-中间量，图里冻结的指针就会指到旧的那份。把它改成固定缓冲再试，才是这条路的正确诊断方向。
+**`X_EG` 不在列表里，`attn1.*`/`moe1.*` 也不在。** 所以单段图里的 Engram 派生是**对的**，先前那个归因是错的。
+真正在动的是**段尾的 hop ring**——`hop1` 是这个 2 层 run 的最后一个 hop。
 
-代码已回退，树保持"3 段图 + 已验证逐位幂等"的可用状态。
+**2 层与 40 层的差别是代际数，不是层次**：2 层单次 replay 里 2 个 hop 代际，漂移是瞬态（step 3-4 不同，
+`vs prev` 从 step 4 起一直 `same`）；40 层单次 80 个代际，`vs prev` **一步都没 same 过**，而且首个分歧索引
+在往后推（`hop1` → `hop2` → `hop3` → `hop4`）——那才是真的传播。
+
+**结论（改过）**：单段图不是被 Engram 派生卡住的，`X_EG` 那条路是好的；卡住它的是 **hop ring 在一张图里跑
+80 个代际**。所以单段图仍然**可修**，方向从"capture 不幂等"转到 hop ring 的代际/节流。
+
+**同时这也说明 `EG_ASYNC=0` 的 3 段图为什么看起来没事**：段间的 host synchronize 顺带把 hop ring 也节流了，
+80 个代际被切成 3 段、每段之间对齐一次。那不是一个独立的正确性机制，只是巧合的副作用——所以 3 段图
+"逐位幂等"这个结论仍然成立，但它成立的**原因**不是段数本身。
+
+`_hc_pre`/`_apply_pre` 里的指针键缓存假设也查了：本文件里 `_cur_key`/`_obuf`/`data_ptr` 全无，`pre` 是
+hc_coef 的活视图（fp32 上 `.float()` 是 no-op），每步读新值——这条也否定掉了。
+
+`_segment()` 里的改动保留，用来继续做 HOP=0 的隔离实验（40 层单段图 + 无 hop ring）。

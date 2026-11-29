@@ -953,6 +953,13 @@ def _sublayer(i: int) -> None:
 
 def _segment(lo: int, hi: int) -> None:
     for i in range(lo, hi + 1):
+        if EG_ON and EG_ASYNC and i > lo and i in EG_LAYERS:
+            # (FINDINGS 12.59.15, the diagnosis in progress) the multi-segment path derives X_EG between segments on
+            # the host; a segment that STARTS at an Engram layer gets it from the caller before this runs, so only
+            # the strictly-inner ones are derived here. A single-segment capture reaches neither, which is why it
+            # needed this at all.
+            X_EG[0].copy_(eg_next_x(moe[i - 1], i, dev))
+            _SX = X_EG
         _sublayer(i)
 
 
