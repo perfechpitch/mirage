@@ -294,17 +294,26 @@ __device__ __forceinline__ void run_sum_store(Maps const &,
                 "sum_store: grid (column blocks)");
   static_assert(SELF::counter >= 0, "sum_store: a counter of its tasks");
   constexpr int LOCAL_ONLY = param_or0<PARAMS, 2>();   // the partial path: no exchange, no cross-rank
+  // B24: EXTERNAL when buf_slots[1] holds the host-filled part (params stay [N] so
+  // register_task num_inputs=params.size()=1 and y_sent is an output).
+  constexpr int EXTERNAL = slot_or<BUF_SLOTS, 1, -1>() >= 0 ? 1 : 0;
   static_assert((GPUS == 1 || LOCAL_ONLY) ? SELF::buf < 0
                           : SELF::buf >= 0 &&
                                 exchange_bytes[SELF::buf < 0 ? 0 : SELF::buf] ==
                                     (size_t)GPUS * T * N * 2,
                 "sum_store: one GPU: no buffer (y a graph tensor); GPUS > 1: "
                 "its buffer [GPUS][T][N] bf16 in the exchange region");
-  static_assert(OB::buf >= 0 && OB::v[0] == COMBINE_SLOTS && OB::v[2] == N &&
-                    OB::y >= 1 && OB::y <= 16,
-                "sum_store: wo_b's K parts in slots, at most 16 (in "
-                "registers)");
+  if constexpr (!EXTERNAL) {
+    static_assert(OB::buf >= 0 && OB::v[0] == COMBINE_SLOTS && OB::v[2] == N &&
+                      OB::y >= 1 && OB::y <= 16,
+                  "sum_store: wo_b's K parts in slots, at most 16 (in "
+                  "registers)");
+  } else {
+    static_assert(slot_at<BUF_SLOTS, 1>() >= 0,
+                  "sum_store EXTERNAL: part in buf_slots[1]");
+  }
   constexpr int RK = param_or0<PARAMS, 1>(); // routed rows per token; 0: none
+  static_assert(!(EXTERNAL && RK > 0), "sum_store EXTERNAL: no routed");
   float const *rows = nullptr;
   uint32_t const *rows_cnt = nullptr;
   uint32_t rows_target = 0;
@@ -322,23 +331,17 @@ __device__ __forceinline__ void run_sum_store(Maps const &,
   if constexpr (!SEND_ONLY) {
     y = buf_at<__nv_bfloat16>(g, slot_at<BUF_SLOTS, 0>());
   }
-  sum_store_task<N,
-                 N / SELF::x,
-                 OB::y,
-                 (GPUS > 1 ? exchange_offset[SELF::buf < 0 ? 0 : SELF::buf]
-                           : 0),
-                 RK,
-                 SEND_ONLY,
-                 bool(LOCAL_ONLY)>(
-      g,
-      buf_at<float const>(g, OB::buf),
-      rows,
-      rows_cnt,
-      rows_target,
-      y,
-      g.cnt + SELF::counter,
-      tk.x,
-      warm);
+  constexpr size_t XOFF =
+      (GPUS > 1 ? exchange_offset[SELF::buf < 0 ? 0 : SELF::buf] : 0);
+  if constexpr (EXTERNAL) {
+    sum_store_task<N, N / SELF::x, 1, XOFF, RK, SEND_ONLY, bool(LOCAL_ONLY)>(
+        g, buf_at<float const>(g, slot_at<BUF_SLOTS, 1>()), rows, rows_cnt,
+        rows_target, y, g.cnt + SELF::counter, tk.x, warm);
+  } else {
+    sum_store_task<N, N / SELF::x, OB::y, XOFF, RK, SEND_ONLY, bool(LOCAL_ONLY)>(
+        g, buf_at<float const>(g, OB::buf), rows, rows_cnt, rows_target, y,
+        g.cnt + SELF::counter, tk.x, warm);
+  }
 }
 
 template <class SELF,

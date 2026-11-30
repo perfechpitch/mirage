@@ -186,6 +186,23 @@ FUSE = os.environ.get("DSV41_E2E_FUSE", "1") != "0" or a.fuse_sublayers
 # mailbox + PDL). The attention kernel's sum_store writes the local TP-partial into the exchange; the hop reads the
 # current set's local slot, all-reduces it and runs the mHC post + RMSNorm; the MoE kernel reads its x_out/streams_out.
 HOP_ON = os.environ.get("DSV41_E2E_HOP", "0") != "0"
+# DSV41_WO_B_LL: host FlashInfer mxfp8_ll replaces static wo_b (B=1 TP8). Needs FUSE=0 and HOP=1
+# (mxfp8 writes local partial; AllReduceMHC does AR + mHC post).
+WO_B_LL = os.environ.get("DSV41_WO_B_LL", "0") != "0"
+# DSV41_WO_B_POST: after mxfp8, run StaticAttnPost (in-kernel AR+mHC) instead of HOP/NCCL.
+WO_B_POST = os.environ.get("DSV41_WO_B_POST", "0") != "0"
+# B25: fuse StaticAttnPost + MoE into one megakernel (still FUSE=0 for attn|mxfp8|postmoe split).
+WO_B_FUSE_POST = os.environ.get("DSV41_WO_B_FUSE_POST", "0") != "0"
+if WO_B_LL:
+    if FUSE:
+        raise SystemExit("DSV41_WO_B_LL needs DSV41_E2E_FUSE=0 (inject mxfp8 between attn pre and post)")
+    if WO_B_FUSE_POST and not WO_B_POST:
+        raise SystemExit("DSV41_WO_B_FUSE_POST needs DSV41_WO_B_POST=1")
+    if WO_B_POST and HOP_ON:
+        raise SystemExit("DSV41_WO_B_POST conflicts with DSV41_E2E_HOP (post megakernel does AR)")
+    # HOP=1 B22; HOP=0+POST=0 B23 NCCL; POST=1 B24 in-kernel AR.
+    os.environ["DSV41_NO_ATTN_POST"] = "1"  # defensive if someone builds without WO_B_LL graph branch
+
 NO_MOE_POST = os.environ.get("DSV41_NO_MOE_POST", "0") != "0"
 HOP = None
 HOP_EPS = 0.0
@@ -547,7 +564,7 @@ log(f"decode token {dec_tok}{' (golden ids[0])' if dec_tok != ids[-1] else ''}; 
     f"x0 norm {X0.float().norm():.3f} (normed), stream0 norm {emb.float().norm():.3f}")
 
 # one region per layer kernel (attention, MoE) that has an exchange; the first take sets the slot size
-pool = Lm.ExchangePool(GROUP, dev, 2 * a.layers + 4 + (a.layers + 2 if FUSE else 0))
+pool = Lm.ExchangePool(GROUP, dev, 2 * a.layers + 4 + (a.layers + 2 if FUSE else 0) + (a.layers if (WO_B_LL and WO_B_POST) else 0) + (a.layers if (WO_B_LL and WO_B_FUSE_POST) else 0))
 pool.take(int(a.pool_mb * 2**20))
 
 attn, moe = [], []
@@ -863,6 +880,32 @@ def _prepare_sublayers() -> None:
         FSUB.append((fused[i], fused[i].out_streams().view(T, HC, HID), moe[i].w.get("x_out")))
 
 
+
+def _attn_post_ll(i: int, y: torch.Tensor, R: torch.Tensor):
+    """After NCCL-summed attn output y [T,HID] bf16: mHC post + RMSNorm into streams_out/x_out.
+    Matches hc_post_combine: R'_j = bf16(post_j*y + sum_i comb[i][j]*R_i); x = rmsnorm(pre·R')."""
+    lay = attn[i]
+    coef = lay.bufs[0]["hc_coef"].view(torch.float32)
+    pre = coef[0:HC].view(T, HC)
+    post = coef[HC:2 * HC].view(T, HC)
+    comb = coef[2 * HC:2 * HC + HC * HC].view(T, HC, HC)  # [src, tgt]
+    gam = lay.w.get("gamma_next", _GAMMA_ONES)
+    # R: [T,HC,HID] bf16; y: [T,HID] bf16 (already allreduced)
+    Rf = R.float().view(T, HC, HID)
+    yf = y.float().view(T, HID)
+    # Rp[t,j,:] = post[t,j]*y + sum_i comb[t,i,j]*R[t,i,:]
+    Rp = post.unsqueeze(-1) * yf.unsqueeze(1)
+    Rp = Rp + torch.einsum("tij,tik->tjk", comb, Rf)
+    Rp = Rp.bfloat16()
+    lay.w["streams_out"].view(T, HC, HID).copy_(Rp)
+    # x = rmsnorm(sum_j pre_j * Rp_j) * gamma
+    xf = (pre.unsqueeze(-1) * Rp.float()).sum(1)  # [T,HID]
+    xf = xf.bfloat16().float()
+    xf = xf * torch.rsqrt(xf.square().mean(-1, keepdim=True) + float(cfg["norm_eps"])) * gam.float().view(1, -1)
+    xo = xf.bfloat16()
+    lay.w["x_out"].view(T, HID).copy_(xo)
+    return Rp, xo
+
 def _hop_attn(i: int, R: torch.Tensor):
     """sgl-nvidia-mega's hop A for the attention post (DSV41_E2E_HOP): the sum_store's local TP-partial from the
     exchange's current launch set, then AllReduceMHC (3-generation mailbox + PDL) does the all-reduce, the mHC post
@@ -1024,7 +1067,52 @@ def _sublayer(i: int) -> None:
         if TRACE and i in TRACE:
             torch.cuda.synchronize(dev)
             log(f"attn L{i} AFTER" + "\n" + _trace(attn[i], f"L{i} after"))
-    if HOP_ON and HOP_ATTN:
+    if WO_B_LL:
+        # Sum wo_a K-parts -> mxfp8_ll local partial; then AR+post via attn_post / HOP / NCCL.
+        _ab = (ai.bufs[0] if ai.bufs else {}) or {}
+        _wap = _ab.get("wo_a_part")
+        if _wap is None:
+            _wap = ai.w.get("wo_a_part")
+        assert _wap is not None, f"L{i}: wo_a_part missing for WO_B_LL"
+        _parts = _wap.view(torch.float32).view(-1, T, OL_LOCAL)
+        _act = _parts[0].clone()
+        for _p in range(1, _parts.shape[0]):
+            _act.add_(_parts[_p])
+        _bf = _wo_b_ll.wo_b_ll(_act.bfloat16(), WO_B_WQ[i], WO_B_WS[i], out=ai.w["partial"].view(T, HID))
+        if WO_B_POST and fused_pm:
+            _fm = fused_pm[i]
+            _dst = _fm.w.get("p.wo_b_part")
+            assert _dst is not None, f"L{i}: postmoe missing p.wo_b_part"
+            _dst.copy_(_bf.float().view_as(_dst))
+            _emb = None if (GATE_ON and EG_ON and i in EG_HOST) else EG_EMB.get(i)
+            xx = _fm.run(R, emb=_emb)
+            R = _fm.out_streams().view(T, HC, HID)
+            if not _CAP:
+                _wait(_fm, f"postmoe L{i}")
+                _sync()
+            if HOP_ON and NO_MOE_POST and (GATE_ON or not (EG_ON and i in EG_HOST)):
+                R, xx = _hop_moe(i, R)
+            _SX, _SR = xx, R
+            return
+        if WO_B_POST:
+            _ap = attn_post[i]
+            _dst = _ap.w.get("wo_b_part")
+            assert _dst is not None, f"L{i}: attn_post missing wo_b_part"
+            _dst.copy_(_bf.float().view_as(_dst))
+            _ap.run(R)
+            R = _ap.w["streams_out"].view(T, HC, HID)
+            xx = _ap.w["x_out"].view(T, HID) if "x_out" in _ap.w else aX
+            ai.w["streams_out"].view(T, HC, HID).copy_(R)
+            if "x_out" in ai.w and "x_out" in _ap.w:
+                ai.w["x_out"].view(T, HID).copy_(xx)
+        elif HOP_ON and HOP_ATTN:
+            R, xx = _hop_attn(i, R)
+            ai.w["streams_out"].view(T, HC, HID).copy_(R)
+            ai.w["x_out"].view(T, HID).copy_(xx)
+        else:
+            dist.all_reduce(_bf, group=GROUP)
+            R, xx = _attn_post_ll(i, _bf, R.view(T, HC, HID))
+    elif HOP_ON and HOP_ATTN:
         R, xx = _hop_attn(i, R)
     else:
         R = aR
@@ -1471,6 +1559,40 @@ if HOP_ON:
     log(f"[hop] AllReduceMHC built: hidden {HID} hc {HC} top_k {int(_cfg['num_experts_per_tok'])} eps {HOP_EPS:g}")
     if HOP_PROF:
         _hop_prof(HOP)
+# ---- WO_B_LL: convert each attn layer's wo_b weights to mxfp8_ll layout once ----
+WO_B_WQ = WO_B_WS = None
+OL_LOCAL = 1024  # G*OL at TP8 (G=1)
+if WO_B_LL:
+    import sys as _sys
+    if HERE not in _sys.path:
+        _sys.path.insert(0, HERE)
+    _sys.path.insert(0, "/opt/dlami/nvme/saboxu/sgl-nvidia-mega")
+    import wo_b_ll as _wo_b_ll
+    assert T == 1, f"DSV41_WO_B_LL measured for B=1/T=1, got T={T}"
+    WO_B_WQ, WO_B_WS = [], []
+    for _i, _sa in enumerate(attn):
+        _w = _sa.w["wo_b_weight"]
+        _s = _sa.w["wo_b_scales"]
+        _wq, _ws = _wo_b_ll.prepare_wo_b_ll(_w, _s)
+        WO_B_WQ.append(_wq)
+        WO_B_WS.append(_ws)
+        # act K must match weight K
+        assert _wq.shape[1] == OL_LOCAL, (_wq.shape, OL_LOCAL)
+    log(f"[wo_b_ll] prepared mxfp8 weights for {len(attn)} attn layers (N={WO_B_WQ[0].shape[0]}, K={OL_LOCAL})")
+
+attn_post = []
+fused_pm = []
+if WO_B_LL and WO_B_POST:
+    log(f"[wo_b_post] building StaticAttnPost x {len(attn)}")
+    for _i, _sa in enumerate(attn):
+        attn_post.append(Lm.StaticAttnPost(_i, _sa.w, RANK, WORLD, dev, a.out, bool(a.pdl), exchange_pool=pool))
+    log(f"[wo_b_post] built {len(attn_post)} post kernels")
+    if WO_B_FUSE_POST:
+        log(f"[wo_b_postmoe] building StaticFusedPostMoE x {len(attn)}")
+        for _i in range(len(attn)):
+            fused_pm.append(Lm.StaticFusedPostMoE(attn_post[_i], moe[_i], pool, WORLD, RANK, dev, out_root=a.out))
+        log(f"[wo_b_postmoe] built {len(fused_pm)} post+moe kernels")
+
 _prepare_sublayers()      # (the per-layer tensors _sublayer binds: constant from here on, see its docstring)
 if HOP_ON and HOP is not None:
     # (12.59.7) the ring's arming has to be ordered across the ranks, ONCE: the constructor filled every slot with the

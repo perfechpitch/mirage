@@ -1545,6 +1545,24 @@ __device__ __forceinline__ void run_sparse_attn(Maps const &,
                     KV::v[1] == W && KV::x == T && KV::y == 1 && KV::z == 1,
                 "sparse_attn: the window cache is kv_post's, one task (and "
                 "counter) per token");
+#if defined(STATIC_SPARSE_ATTN_NOP) && STATIC_SPARSE_ATTN_NOP
+  // B30 ceiling: skip attn MMA but zero o_q so wo_a's bf16 0xFF-poll exits
+  // (B27c left reset fill → 5.51 ms spin). Correctness off.
+  {
+    unsigned char *out = buf_at<unsigned char>(g, SELF::buf);
+    // BF16O: [T][H*D] bf16; else e4m3 payload + scale bytes (act_quant layout).
+    int const nbytes = BF16O ? (T * H * D * (int)sizeof(__nv_bfloat16))
+                             : (T * H * D + ((H * D) / 32) * T);
+    for (int i = (int)threadIdx.x; i < nbytes; i += (int)blockDim.x) {
+      out[i] = 0;
+    }
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    cnt_add(g.cnt + SELF::counter, 1);
+  }
+  return;
+#endif
   sparse_attn_task<H,
                    D,
                    W,

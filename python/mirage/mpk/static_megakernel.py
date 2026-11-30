@@ -937,6 +937,7 @@ class StaticMegakernel(PersistentKernel):
         routed: DTensor = None,   # DeepSeek-V4.1's MoE: an expert node's routed rows [T x RK, N] fp32, added first
         partial: DTensor = None,  # (DSV41_E2E_HOP) [T, N] bf16: ONLY the local K-sum, no exchange and no cross-rank;
                                   # the hop all-reduces it with sgl-nvidia-mega's mailbox. output/sent must be None.
+        external: bool = False,   # (B24) input is a graph tensor [T,N] fp32 already reduced locally (mxfp8_ll); P=1
     ):
         """Task x: columns [128 x, 128 x + 128) (default; the compiler may give a task 1..8 such blocks): DeepSeek-V4.1's
         attention output (model.py L790, x = wo_b(o)): wo_b's K parts added in part order (polled) -> bf16 -> y, written by
@@ -952,10 +953,16 @@ class StaticMegakernel(PersistentKernel):
         expert's). params = [N, RK]."""
         from .compiler import graph_nodes, producer_of
         p = producer_of(input, graph_nodes(self))
-        if p is None or p.name != "gemm_fp8_tile" or p.params[0] != COMBINE["slots"]:
-            raise ValueError(f"sum_store_layer: the input must be a gemm_fp8_tile node's output in slots; it comes from "
-                             f"{p.name if p else 'the graph inputs'}")
-        at_most_parts(p, 16)   # tasks/sum_store.cuh: at most 16 K parts
+        if external:
+            if p is not None:
+                raise ValueError("sum_store_layer(external=True): input must be a graph tensor (no in-kernel producer)")
+            if routed is not None or partial is not None:
+                raise ValueError("sum_store_layer(external=True): no routed/partial")
+        else:
+            if p is None or p.name != "gemm_fp8_tile" or p.params[0] != COMBINE["slots"]:
+                raise ValueError(f"sum_store_layer: the input must be a gemm_fp8_tile node's output in slots; it comes from "
+                                 f"{p.name if p else 'the graph inputs'}")
+            at_most_parts(p, 16)   # tasks/sum_store.cuh: at most 16 K parts
         T, N, GPUS = self._tokens(input.dim(0)), input.dim(1), self.num_gpus
         self._dtypes("sum_store_layer", input=(input, float32))
         assert input.num_dims == 2 and N % 128 == 0
@@ -1000,6 +1007,16 @@ class StaticMegakernel(PersistentKernel):
             tp = dict(out_buffer=lambda n: (GPUS * T * N * 2, 0xFF, True), exchange=True)   # re-armed by its reader (the task)
         outputs = [t for t in ([sent, output] if GPUS > 1 else [output]) if t is not None]   # y an output: its readers wait
         tensors = [input] + ([routed] if rk else []) + outputs
+        if external:
+            # params [N] only: C++ sum_store registration uses params.size() as num_inputs.
+            # EXTERNAL is detected in the kernel via buf_slots[1] (host-filled part).
+            y_slot = -1 if output is None else self._tensor_slot(output)
+            part_slot = self._tensor_slot(input)
+            imap = [(1, -1, -1)] * len(tensors)
+            self._add_node("sum_store", (N // 128, 1, 1), block_dim, tensors, imap, [N],
+                           changeable_grid_dims={0: (128, 1, 8)}, counters=1,
+                           buf_slots=[y_slot, part_slot], cost_inputs=[0], dry=True, **tp)
+            return
         self._add_node("sum_store", (N // 128, 1, 1), block_dim, tensors,
                        [(1, -1, -1)] * len(tensors), [N] + ([rk] if rk else []),
                        changeable_grid_dims={0: (128, 1, 8)}, counters=1,

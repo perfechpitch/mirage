@@ -692,6 +692,15 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
   }
   __syncthreads();
   asm volatile("fence.proxy.async.global;" ::: "memory"); // TMA reads x_q
+#if defined(STATIC_SWIGLU_NOP) && STATIC_SWIGLU_NOP
+  // B27 ceiling: skip expert MMA; still count the SM done so consumers unblock.
+  if (threadIdx.x == 0) {
+    g.stamps[sm_id * NSTAMP + STAMP_TASK0] = gtime();
+    g.stamps[sm_id * NSTAMP + STAMP_TASK1] = gtime();
+    cnt_add(g.cnt + SELF::counter, 1);
+  }
+  return;
+#endif
   if (threadIdx.x == 0) {
     g.stamps[sm_id * NSTAMP + STAMP_TASK0] = gtime();
   }

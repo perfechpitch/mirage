@@ -208,46 +208,70 @@ def build_graph(mpk: StaticMegakernel, w: dict, variant: str, ratio: int, csrc: 
         mpk.gemm_tile_layer(input=o_q, weight=a("wo_a_weight"), output=wo_a_part)
     else:
         mpk.gemm_fp8_tile_layer(input=o_q, weight=a("wo_a_weight"), weight_scales=a("wo_a_scales"), output=wo_a_part, groups=G)
-    # fused only when each of wo_b's 4 K parts (hand_grids) is at most half the ring's stages (T <= 16: 5, 32: 4, 64: 3):
-    # TP4 (K 2048) at T <= 32, not TP2 / TP1
-    fused = variant in OA_Q_FUSED_IN and G * OL // 4 // 256 <= ring_stages(T) // 2
-    if fused:   # wo_b's tasks quantize wo_a's K parts themselves (gemm_fp8_tile.cuh fp8_fused_act): no oa_q hop
-        oa_q = wo_a_part
-        # x_q still lands in "oa_q" (act_quant's layout; build returns it with the node buffers): wo_b's row block 0 copies it
-        w.setdefault("oa_q", torch.zeros(zq_bytes(T, G * OL), dtype=torch.uint8, device=w["x"].device))
+    # DSV41_WO_B_LL=1 (B=1, TP8): no static wo_b / in-kernel attn post. Host runs
+    # FlashInfer mxfp8_ll on summed wo_a_part, then AR+mHC (e2e HOP).
+    WO_B_LL = os.environ.get("DSV41_WO_B_LL", "0") != "0"
+    if WO_B_LL:
+        if "streams" not in w or "h_comb" in w:
+            raise ValueError("DSV41_WO_B_LL: needs mHC streams path without h_comb stats-only mode")
+        mb = getattr(mpk, "max_bufs", 24)
+        mpk.max_bufs = 64
+        mix = mpk.new_tensor(dims=(T, 128), dtype=float32, name="hc_mix")
+        mpk.gemm_tile_layer(input=a("streams"), weight=a("hc_fn_w"), output=mix)
+        coef = mpk.new_tensor(dims=(T, 32), dtype=float32, name="hc_coef")
+        mpk.hc_coef_layer(mix=mix, residual=a("streams"), hc_small=a("hc_small"), h_pre=a("h_pre"), output=coef)
+        mpk.max_bufs = max(mb, len(mpk._bufs))
+        w.setdefault("partial", torch.zeros(T, HID, dtype=torch.bfloat16, device=w["x"].device))
+        w.setdefault("x_out", torch.zeros(T, HID, dtype=torch.bfloat16, device=w["x"].device))
+        w.setdefault("streams_out", torch.zeros(T, 4 * HID, dtype=torch.bfloat16, device=w["x"].device))
     else:
-        oa_q = nt((T, G * OL), uint8, "oa_q")
-        mpk.act_quant_layer(input=wo_a_part, output=oa_q)
-    wo_b_part = nt((T, HID), float32, "wo_b_part")
-    mpk.gemm_fp8_tile_layer(input=oa_q, weight=a("wo_b_weight"), weight_scales=a("wo_b_scales"), output=wo_b_part,
-                            tap=a("oa_q") if fused else None)
-    if "streams" in w and "h_comb" not in w:     # the sublayer's end in the kernel: the sums land in mHC's post (StaticMegakernel.dsv41_mhc_nodes)
-        if os.environ.get("DSV41_NO_ATTN_POST", "0") == "0":
-            sent = nt((mpk.num_gpus * T, HID), bfloat16, "y_sent")
-            mpk.sum_store_layer(input=wo_b_part, output=None, sent=sent)
-            mpk.dsv41_mhc_nodes(a, w, sent)
+        # fused only when each of wo_b's 4 K parts (hand_grids) is at most half the ring's stages (T <= 16: 5, 32: 4, 64: 3):
+        # TP4 (K 2048) at T <= 32, not TP2 / TP1
+        fused = variant in OA_Q_FUSED_IN and G * OL // 4 // 256 <= ring_stages(T) // 2
+        if fused:   # wo_b's tasks quantize wo_a's K parts themselves (gemm_fp8_tile.cuh fp8_fused_act): no oa_q hop
+            oa_q = wo_a_part
+            # x_q still lands in "oa_q" (act_quant's layout; build returns it with the node buffers): wo_b's row block 0 copies it
+            w.setdefault("oa_q", torch.zeros(zq_bytes(T, G * OL), dtype=torch.uint8, device=w["x"].device))
         else:
-            # the graph tensor (`nt`, what sum_store_layer's _dtypes/plan need) and the torch tensor the host binds
-            # a `tensor` buf_slot to, under the same name (like `y` / its `w` entry).
-            partial_dt = nt((T, HID), bfloat16, "partial")
-            w["partial"] = torch.zeros(T, HID, dtype=torch.bfloat16, device=w["x"].device)
-            mpk.sum_store_layer(input=wo_b_part, output=None, partial=partial_dt)
-            # DSV41_E2E_HOP: the mHC post runs outside the kernel (sgl-nvidia-mega's AllReduceMHC reads the exchange
-            # partial and hc_coef). Keep only the coefficients; the in-kernel post (and its x_out/streams_out) is
-            # skipped. (Not dsv41_mhc_stats_nodes: it needs h_post/h_comb in w, which would then enable the later
-            # "only coefficients" branch and add the stats twice.)
-            mb = getattr(mpk, "max_bufs", 24)
-            mpk.max_bufs = 64
-            mix = mpk.new_tensor(dims=(T, 128), dtype=float32, name="hc_mix")
-            mpk.gemm_tile_layer(input=a("streams"), weight=a("hc_fn_w"), output=mix)
-            coef = mpk.new_tensor(dims=(T, 32), dtype=float32, name="hc_coef")
-            mpk.hc_coef_layer(mix=mix, residual=a("streams"), hc_small=a("hc_small"), h_pre=a("h_pre"), output=coef)
-            mpk.max_bufs = max(mb, len(mpk._bufs))
-    elif mpk.num_gpus > 1:   # y = the GPUs' parts added (sum_store's tasks send theirs to every GPU, then add)
-        sent = nt((mpk.num_gpus * T, HID), bfloat16, "y_sent")
-        mpk.sum_store_layer(input=wo_b_part, output=a("y"), sent=sent)                             # y on every GPU
-    else:
-        mpk.sum_store_layer(input=wo_b_part, output=a("y"))                                        # this GPU's y
+            oa_q = nt((T, G * OL), uint8, "oa_q")
+            mpk.act_quant_layer(input=wo_a_part, output=oa_q)
+        # DSV41_WO_B_NOP=1 (B26b ceiling): no wo_b GEMM; host-bound zero wo_b_part + EXTERNAL sum_store.
+        # Correctness off; measures FUSE wall without wo_b MMA vs A=3.69.
+        _wob_nop = os.environ.get("DSV41_WO_B_NOP", "0") != "0"
+        if _wob_nop:
+            w["wo_b_part"] = torch.zeros(T, HID, dtype=torch.float32, device=w["x"].device)
+            wo_b_part = a("wo_b_part")
+        else:
+            wo_b_part = nt((T, HID), float32, "wo_b_part")
+            mpk.gemm_fp8_tile_layer(input=oa_q, weight=a("wo_b_weight"), weight_scales=a("wo_b_scales"), output=wo_b_part,
+                                    tap=a("oa_q") if fused else None)
+        if "streams" in w and "h_comb" not in w:     # the sublayer's end in the kernel: the sums land in mHC's post (StaticMegakernel.dsv41_mhc_nodes)
+            if os.environ.get("DSV41_NO_ATTN_POST", "0") == "0":
+                sent = nt((mpk.num_gpus * T, HID), bfloat16, "y_sent")
+                mpk.sum_store_layer(input=wo_b_part, output=None, sent=sent, external=_wob_nop)
+                mpk.dsv41_mhc_nodes(a, w, sent)
+            else:
+                # the graph tensor (`nt`, what sum_store_layer's _dtypes/plan need) and the torch tensor the host binds
+                # a `tensor` buf_slot to, under the same name (like `y` / its `w` entry).
+                partial_dt = nt((T, HID), bfloat16, "partial")
+                w["partial"] = torch.zeros(T, HID, dtype=torch.bfloat16, device=w["x"].device)
+                mpk.sum_store_layer(input=wo_b_part, output=None, partial=partial_dt)
+                # DSV41_E2E_HOP: the mHC post runs outside the kernel (sgl-nvidia-mega's AllReduceMHC reads the exchange
+                # partial and hc_coef). Keep only the coefficients; the in-kernel post (and its x_out/streams_out) is
+                # skipped. (Not dsv41_mhc_stats_nodes: it needs h_post/h_comb in w, which would then enable the later
+                # "only coefficients" branch and add the stats twice.)
+                mb = getattr(mpk, "max_bufs", 24)
+                mpk.max_bufs = 64
+                mix = mpk.new_tensor(dims=(T, 128), dtype=float32, name="hc_mix")
+                mpk.gemm_tile_layer(input=a("streams"), weight=a("hc_fn_w"), output=mix)
+                coef = mpk.new_tensor(dims=(T, 32), dtype=float32, name="hc_coef")
+                mpk.hc_coef_layer(mix=mix, residual=a("streams"), hc_small=a("hc_small"), h_pre=a("h_pre"), output=coef)
+                mpk.max_bufs = max(mb, len(mpk._bufs))
+        elif mpk.num_gpus > 1:   # y = the GPUs' parts added (sum_store's tasks send theirs to every GPU, then add)
+            sent = nt((mpk.num_gpus * T, HID), bfloat16, "y_sent")
+            mpk.sum_store_layer(input=wo_b_part, output=a("y"), sent=sent)                             # y on every GPU
+        else:
+            mpk.sum_store_layer(input=wo_b_part, output=a("y"))                                        # this GPU's y
     if "h_comb" in w:      # only mHC's coefficients beside the sublayer (the framework runs the all-reduce and the post)
         mpk.dsv41_mhc_stats_nodes(a, w)
     if "eg_wkv" in w:      # (11-20, DSV41_ENGRAM=2) the next layer's Engram kv, gathered into eg_kv for the MoE kernel's gate
@@ -256,6 +280,88 @@ def build_graph(mpk: StaticMegakernel, w: dict, variant: str, ratio: int, csrc: 
         mpk.max_bufs = 64   # (until the slots are known, below)
         engram_kv_nodes(mpk, a, w)
         mpk.max_bufs = max(mb, len(mpk._bufs))
+
+
+
+
+def build_attn_post_graph(mpk, w: dict):
+    """B24: in-kernel AR + mHC after host mxfp8_ll. wo_b_part is a graph input
+    (host fills fp32 [T,HID]); sum_store(external) does TP AR into y_sent, then mHC.
+    EXTERNAL is flagged by buf_slots[1]; params stay [N] so y_sent is a real output.
+    """
+    from mirage.mpk.static_megakernel import float32, bfloat16
+    mpk.poll_ns = int(os.environ.get("DSV41_POLL_NS", "0"))
+    mpk.max_bufs = 64
+    t = {}
+    def a(k):
+        if k in t:
+            return t[k]
+        t[k] = mpk.attach_input(torch_tensor=w[k], name=k)
+        return t[k]
+    nt = lambda dims, dtype, name: mpk.new_tensor(dims=dims, dtype=dtype, name=name)
+    assert "wo_b_part" in w
+    sent = nt((mpk.num_gpus * T, HID), bfloat16, "y_sent")
+    mpk.sum_store_layer(input=a("wo_b_part"), output=None, sent=sent, external=True)
+    mpk.dsv41_mhc_nodes(a, w, sent)
+
+
+def build_attn_post(ws: list, out: str, extra_flags: list = None, device: int = 0,
+                    num_gpus: int = None, rank: int = None, exchange_pool=None, profile: bool = False):
+    """Compile attn_post megakernel (external wo_b_part -> sum_store AR -> mHC)."""
+    from mirage.mpk import compiler, plan_gen
+    gpus, w = num_gpus or len(ws), ws[0]
+    sms = torch.cuda.get_device_properties(0).multi_processor_count - int(
+        os.environ.get("STATIC_FREE_SMS_ATTN", 0))
+    mpk = StaticMegakernel(num_gpus=gpus, num_sms=sms)
+    build_attn_post_graph(mpk, w)
+    nodes = compiler.graph_nodes(mpk)
+    grids = {}
+    for n in nodes:
+        if n.name == "sum_store":
+            grids[n.graph_idx] = (HID // 128, 1, 1)
+        elif n.name == "hc_coef":
+            grids[n.graph_idx] = (T, 1, 1)
+        elif n.name == "hc_post_combine":
+            grids[n.graph_idx] = (int(os.environ.get("HC_PARTS", 4)), T, 1)
+        elif n.name == "gemm_tile":
+            grids[n.graph_idx] = (1, 32, 1)
+        else:
+            grids[n.graph_idx] = tuple(n.grid)
+    p = plan_gen.round_robin_plan(mpk, grids)
+    paths, info = compiler.compile_plan(mpk, p, os.path.join(out, "schedules"))
+    nodes = compiler.graph_nodes(mpk)
+    nb = any("STATIC_NO_START_BARRIER" in f for f in (extra_flags or []))
+
+    def given(n):
+        if n.info["out_buffer"] is None or n.info["exchange"]:
+            return False
+        fill = n.info["out_buffer"](n)
+        if nb and fill[1] >= 0 and not fill[2]:
+            return False
+        return True
+
+    bufs = []
+    for wg in ws:
+        bg = {}
+        for n in nodes:
+            if not n.outputs or n.info.get("out_buffer") is None:
+                continue
+            nm = compiler.tname(mpk, n.outputs[0])
+            if given(n):
+                bg[nm] = torch.zeros(n.info["out_buffer"](n)[0], dtype=torch.uint8,
+                                     device=wg["x"].device)
+        bufs.append(bg)
+
+    sk = mpk.compile_static(
+        paths, gpu_tensors=[{**bg, **wg} for wg, bg in zip(ws, bufs)],
+        out_dir=os.path.join(out, "build"), extra_flags=extra_flags, profile=profile,
+        device=device,
+        **({} if rank is None else {"rank": rank,
+                                    "exchange": exchange_pool.take(mpk.exchange_region_bytes())}))
+    for wg in ws:
+        torch.cuda.synchronize(wg["x"].device)
+    return sk, bufs, dict(info, paths=paths, mpk=mpk, plan=p)
+
 
 
 def score_chunks(heads: int, cap: int, sms: int) -> int:
@@ -278,7 +384,8 @@ def hand_grids(heads: int, cap: int, cmp_rows: int = 0) -> dict:
     # wo_a's K is heads D, wo_b's G OL (TP4: 8192 / 2048, TP8: 4096 / 1024): 512 columns a K part keeps 4 parts at TP4 and 2 at
     # TP8, which is also the fused path's limit (RING_STAGES / 2 stages a task at T = 8)
     wap = min(4, max(2, heads * D // 2048))
-    wbp = min(4, max(2, G * OL // 512))
+    # WO_B_PARTS: force K-part count (B26: 1 = full K=1024/task on TP8, fewer critical-SM waves)
+    wbp = int(os.environ["WO_B_PARTS"]) if os.environ.get("WO_B_PARTS") else min(4, max(2, G * OL // 512))
     return {"x_q": (T, 2, 1), "wq_a_part": (QL // 128, 4, 1), "qr_q": (T, 1, 1), "wq_b_part": (heads * D // 128, 1, 1),
             "wkv_part": (D // 128, wkvp, 1),
             "window_cache": (T, 1, 1), "o_q": (T, max(1, heads // 16), 1),

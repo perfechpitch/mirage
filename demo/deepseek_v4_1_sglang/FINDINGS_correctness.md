@@ -4854,3 +4854,256 @@ Toward 2 ms: replace wo_b (and similar low-M MXFP8 GEMMs) with FlashInfer cuteds
 
 Next (B22): convert mirage w8_scale_chunks weights/acts to FlashInfer 128x4; split or absorb wo_b at the FUSE boundary; measure 40L B-only vs B18 3.69 ms (opt_b18_fwk_flush0).
 
+
+### 12.62.13 B22: host WO_B_LL + HOP 墙钟 4.77 ms（负于 3.69）
+
+配置：FUSE=0 HOP=1 WO_B_LL=1 GRAPH=1 EG_ASYNC=0 flush0，40L B-only（A = B18 3.69 ms，不重跑）。
+- 2L smoke OK；40L median step 4773.5 us = 4.77 ms（p10 4747.7, p90 4901.1）
+- mxfp8_ll 权重转换与 per-step host wo_b 通了，但 host HOP/AR 缝吞掉 low-lat 收益。
+- 结论：WO_B_LL 必须进 FUSE+GRAPH（或同 stream 无 HOP 的 in-kernel AR+post），不能靠 FUSE=0+HOP 冲 2 ms。
+
+### 12.62.14 B23: NCCL + torch mHC post 仍慢 — 6.64 ms
+
+FUSE=0 HOP=0 WO_B_LL=1 GRAPH=1 EG_ASYNC=1 flush0，40L B-only vs A=3.69 ms。
+- median 6636.8 us = 6.64 ms（比 B22 的 4.77 更差）
+- 根因：拆成 attn/moe 双 launch + host mxfp8/NCCL/einsum post，缝远大于 wo_b 省下的 ~60 us/层。
+- 要赢 3.69 必须把 mxfp8（或等价 low-lat GEMM）留在单段 FUSE+GRAPH 里，并保留 in-kernel AR/post。
+
+### 12.62.15 B24: StaticAttnPost (in-kernel AR) + host mxfp8 — 4.53 ms (still worse than 3.69)
+
+Path: attn_pre | mxfp8_ll | StaticAttnPost(sum_store EXTERNAL + mHC) | moe, FUSE=0 GRAPH=1.
+
+- Root fix: C++ sum_store register_task uses params.size() as num_inputs. EXTERNAL with params=[N,0,0,1] made y_sent an input so hc_post lost its producer. Now params=[N] only; EXTERNAL is detected by buf_slots[1]>=0.
+- 2L smoke (opt_b24_post_smoke4): 0.32 ms, x_out finite, EC=0.
+- 40L B-only (opt_b24_post_40): 4.53 ms (p10 4.52, p90 4.55) vs A=opt_b18_fwk_flush0 3.69 ms; better than B22 4.77 / B23 6.64, still ~0.84 ms slower.
+- Read: FUSE=0 split + host mxfp8 seam still costs; beating 3.69 needs mxfp8/post inside the FUSE megakernel (true in-FUSE), not host mid-layer injection.
+
+### 12.62.16 B25: fuse StaticAttnPost+MoE — 4.71 ms (worse than B24 4.53)
+
+Path: attn_pre | mxfp8_ll | StaticFusedPostMoE, FUSE=0 GRAPH=1 WO_B_FUSE_POST=1.
+
+- 2L smoke 0.34 ms (EC=0); 40L B-only opt_b25_postmoe_40: 4.71 ms vs A=3.69 / B24=4.53.
+- Fusing post+moe does not recover the lost SM overlap of the single FUSE megakernel; host mxfp8 seam + attn_pre split still dominate.
+- Next toward 2 ms: replace wo_b gemm_fp8_tile inside the FUSE=1 megakernel with a native low-lat MXFP8 task (or equivalent), keeping in-kernel AR. Host mid-layer injection is closed as a wall-clock path.
+
+### 12.62.17 B26a: WO_B_PARTS=1 illegal on TP8 (closed)
+
+Goal: fewer K-part waves on critical SM by forcing fused wo_b grid y=1 (full K=1024/task).
+
+- hand_grids hook WO_B_PARTS added in csa2/demo.py.
+- 2L smoke false positive: build-cache hit; never validated the new grid.
+- 40L (opt_b26a_wobp1_40) fails at fuse/plan validate: gemm_fp8_tile grid (40,1,1) not in candidates [(40,2,1)].
+- Root cause: fused path requires 2*(K/y/256) <= SMAX with SMAX=5, so y=1 needs 8 stages; only y=2 fits. Python fused changeable_grid_dims hi = RING_STAGES//2 = 2. config.cuh notes SMAX=6 already does not fit next to moe_experts smem.
+- B26a closed. Default TP8 wo_b remains (40,2). Next (B26b): keep FUSE=1 and cut wo_b body (native low-lat / mega wo_b_split+PDL mid-attn), not K-part count.
+
+
+### 12.62.18 B26b: WO_B_NOP ceiling — 3.71 ms approx A 3.69 (wo_b not wall-clock critical)
+
+FUSE=1 GRAPH=1 flush0, DSV41_WO_B_NOP=1: omit wo_b gemm_fp8_tile; zero wo_b_part + EXTERNAL sum_store. Correctness off.
+
+- 2L smoke 0.29 ms EC=0; 40L opt_b26b_wob_nop_40: 3.71 ms (p10 3.70, p90 3.73) vs A=opt_b18_fwk_flush0 3.69 ms.
+- Fused node counts drop by 1 (e.g. L0 29->28); attn plan has no wo_b (40,2) gemm — NOP took effect.
+- Read: eliminating wo_b MMA does not move 40L TPOT. In FUSE, wo_b is overlapped; the wall-clock pole is elsewhere (remaining gemm_fp8 / swiglu_moe_experts / sparse_attn / hc on the max-SM). Host or in-FUSE mxfp8-for-wo_b alone cannot reach 2 ms.
+- Next (B27): cut operators that remain on the max-SM after wo_b removal — priority swiglu_moe + non-wo_b gemm_fp8 + sparse_attn — against A=3.69.
+
+
+### 12.62.18b B26b follow-up: wo_b max-SM math
+
+From opt_b18 tt.json + schedules: sum of per-layer max-SM busy = 3402 us. Role on those worst SMs: wo_b 1372, swiglu 796, hc_post 554, moe_w13 185, wq_a 179.
+Recomputed max after zeroing wo_b on the same placement: 2984 us (only -418 us). Other SMs without wo_b become the new max.
+Measured NOP wall 3.71 ms matches limited headroom (reschedule may erase the 0.42 ms). Replacing wo_b alone cannot reach 2 ms; need cuts that lower the *recomputed* max (swiglu on all 148 SMs, hc_post, moe_w13, and wo_b together).
+
+
+### 12.62.19 B27a: STATIC_SWIGLU_NOP ceiling — 3.05 ms (−0.64 vs A 3.69)
+
+FUSE=1 GRAPH=1 flush0, `-DSTATIC_SWIGLU_NOP=1` (early-return after x_q wait; correctness off).
+
+- 2L smoke 0.25 ms; 40L `opt_b27a_swiglu_nop_40`: **3.05 ms** (p10 3.05, p90 3.07) vs A=3.69.
+- Matches recomputed max-SM math (~−0.80 ms device → ~−0.64 ms wall).
+- Next: dual NOP (wo_b+swiglu) then attack remaining pole (sparse_attn / gemm_tile/wo_a); real cut = faster in-FUSE swiglu/expert path (mega routed_expert_gemm).
+
+
+### 12.62.20 B27b: wo_b+swiglu dual NOP — 2.93 ms (−0.76 vs A 3.69)
+
+FUSE=1 GRAPH=1 flush0, WO_B_NOP=1 + STATIC_SWIGLU_NOP=1. Correctness off.
+
+- 2L smoke 0.20 ms; 40L opt_b27b_dual_nop_40: **2.93 ms** (p10 2.92, p90 2.94).
+- vs B27a swiglu-only 3.05: only −0.12 ms more — wo_b still small on the recomputed wall.
+- Still ~0.93 ms above 2.0. Next poles after dual: sparse_attn / gemm_tile(wo_a) on the new max-SM; real work = faster in-FUSE swiglu/experts then sparse_attn.
+
+
+### 12.62.21 B27c: +sparse_attn NOP — 5.51 ms (negative; closed)
+
+Dual NOP + STATIC_SPARSE_ATTN_NOP=1 (early cnt_add, o_q left as reset fill).
+
+- 2L smoke 0.25 ms; 40L opt_b27c_triple_nop_40: **5.51 ms** vs dual 2.93 / A 3.69.
+- Skipping sparse without writing a valid o_q makes downstream wo_a/fused_act poll/spin — wall gets worse.
+- Sparse NOP hook kept for diagnosis only; do not use for ceilings. Remaining path to 2 ms: real cuts to swiglu/shared-expert/wo_a (B28 T=1 quant fastpath next), not hollow sparse.
+
+### 12.62.22 B28: swiglu T=1 quant fastpath — 6.35 ms (**VACATED**: HAPPA contention; reverted)
+
+FUSE=1 GRAPH=1 flush0, real cut (no NOP): W13 epilogue skips 8-wide pad quant when `T==1`, writes only live token 0 HQ/HSF.
+
+- 2L smoke `opt_b28_swiglu_t1q_smoke`: 0.29 ms EC=0 (does not expose 40L regression).
+- 40L B-only `opt_b28_swiglu_t1q_40`: **6.35 ms** (p10 6.32, p90 6.36) vs A=3.69 — ~1.7× worse, stable.
+- Pattern matches B27c-style wall blow-up (downstream poll/overlap broken) more than a small epilogue win/loss. Logic looked bit-equivalent for `tt=0`, but 40L says otherwise or codegen/hazard interacts badly.
+- **Reverted** the T=1 quant branch (restored `if constexpr (TW == 8) quant8(0)`). Kept pre-existing T=1 `acc_s` store fastpath.
+- Lesson: micro-rewrites inside swiglu W13 quant need dump/bitcmp before 40L; 2L smoke is insufficient.
+- Next (B29): attack shared-expert path on max-SM (`sgu` gemm_fp8 K=5120×N=640 / `act_quant_swiglu`) or a safer swiglu body cut with correctness check — not another opaque quant rewrite.
+
+
+### 12.62.23 B29: HCP_FAST_REARM — 8.61 ms (**VACATED**: HAPPA contention; flag still unsafe / closed)
+
+FUSE=1 GRAPH=1 flush0, `-DHCP_FAST_REARM` (+ briefly a safe T=1 quant pad-skip that kept 8-wide shfl).
+
+- 2L smoke 0.24 ms EC=0; 40L `opt_b29_hcp_rearm_40`: **8.61 ms** (p10 8.55, p90 8.64) vs A=3.69.
+- Worse than B28's 6.35. Early re-arm of GPU partial slots races in-FUSE consumers → poll/spin. `HCP_FAST_END` is also unsafe when later nodes wait on hc_post.
+- Reverted quant pad-skip; do **not** pass `-DHCP_FAST_REARM` / `-DHCP_FAST_END` on FUSE e2e.
+- Next (B30): real swiglu/shared-expert body cut with dump/bitcmp before 40L — not mailbox/rearm or opaque quant rewrites.
+
+
+### 12.62.24 B30: sparse NOP + zero o_q — 6.31 ms (**VACATED**: HAPPA contention)
+
+FUSE=1 GRAPH=1 flush0, `-DSTATIC_SPARSE_ATTN_NOP=1` with full bf16 `o_q` zero-fill before `cnt_add` (fix B27c 0xFF-poll theory).
+
+- 2L smoke 0.25 ms; 40L `opt_b30_sparse_zero_40`: **6.31 ms** (p10 6.31, p90 6.33) vs A=3.69.
+- Same ~6.3 ms band as B28 quant rewrite. Zeroing o_q does not yield a usable sparse ceiling; hollow sparse skip remains invalid for ranking.
+- Next: remeasure vanilla (no STATIC_FLAGS / no WO_B_NOP) after B28/B29 reverts — if also ~6.3, source regressed vs B26b 3.71; if ~3.69, sparse/quant rewrites are the sole blow-ups.
+
+
+### 12.62.25 B31: vanilla remeasure after B28/B29 revert — 3.80 ms (**PROVISIONAL / during HAPPA**)
+
+FUSE=1 GRAPH=1 flush0, no STATIC_FLAGS, WO_B_NOP=0. Fresh `static_cache_b31_vanilla`.
+
+- 40L `opt_b31_vanilla_40`: **3.80 ms** (p10 3.79, p90 4.48); 263 tok/s. EC=0, finite.
+- Old A `opt_b18_fwk_flush0` 3.69; B26b WO_B_NOP 3.71. Current tree is ~0.11 ms slower than B18, not the 6.3 ms band.
+- Concludes B28 (6.35) / B30 (6.31) blow-ups were from those patches, not a silent whole-tree break.
+- Recorded during HAPPA; **not** the A for subsequent B. Trusted A remains `opt_b18_fwk_flush0` 3.69 ms until idle vanilla (B34). Next attempted (B32): overlap swiglu `prefetch_tmap` with `cnt_wait(x_q)`.
+
+
+### 12.62.26 B32: prefetch before cnt_wait — 6.36 ms (**VACATED**: HAPPA contention; reverted)
+
+Moved 12x `prefetch_tmap` ahead of `cnt_wait(x_q)` to overlap wait. FUSE=1 GRAPH=1 flush0.
+
+- 40L `opt_b32_prefetch_ov_40`: **6.36 ms** (p10 4.28, p90 6.40) vs A=B31 3.80 — same blow-up band as B28/B30.
+- Prefetching ZQ/W maps before x_q is published appears unsafe (descriptor/TMA vs readiness). Restored post-wait prefetch order.
+- Micro-reorders around swiglu acquire remain high-risk; next cuts need dump/bitcmp or stay inside proven epilogue/MMA body with unchanged sync.
+
+
+### 12.62.27 B33: remove T=1 acc_s — 6.40 ms (**VACATED**: HAPPA contention; T=1 acc_s restored)
+
+Removed `if constexpr (T==1)` acc_s store specialization (logically equivalent loop). FUSE=1 flush0.
+
+- 40L `opt_b33_no_t1acc_40`: **6.40 ms** vs A=B31 3.80. Same blow-up band.
+- Restored T=1 acc_s path. Treat that specialization as load-bearing for current nvcc codegen on this kernel (do not "simplify" it away).
+- Next (B34): confirm restore ≈3.80 on fresh cache; then only attempt compute-body cuts that keep identical control/sync structure.
+
+
+### 12.62.28 Machine contention — HAPPA occupying all 8×B300 (invalidates B32–B33)
+
+`nvidia-smi` 2026-11-29 18:25Z: eight `/home/skyhappy/HAPPA/.venv/bin/python` procs, **GPU-Util 100%** on every B300, ~32–54 GiB/GPU.
+
+- B32 6.36 / B33 6.40 (and likely B28/B30 6.3-band runs after HAPPA started) are **not trustworthy** as kernel regressions.
+- B31 3.80 may have been a quieter window; treat as provisional A until remeasured on a truly idle node.
+- Stopped our e2e_decode; waiting for HAPPA to release GPUs before B34 restore confirm / further 2 ms work.
+
+
+### 12.62.29 Contention timeline — B28+ 6.3 ms band likely invalid
+
+HAPPA `happa.v7_pretrain_parallel` (skyhappy) PIDs 781082–089: elapsed ~2h21 at 19:58Z ⇒ started ~17:37Z.
+
+| Run | UTC window | Result | Notes |
+|---|---|---|---|
+| B27a/b | ~17:20–17:35 | 3.05 / 2.93 | likely pre-HAPPA / cleaner |
+| B28–B30, B32–B33 | ≥17:42 | 6.3–8.6 ms | **overlap HAPPA 100% util** |
+| B31 vanilla | 18:13 | 3.80 (p90 4.48) | during HAPPA; provisional |
+
+Do **not** treat B28/B30/B32/B33 negatives as kernel proof until remeasured idle. Resume order when GPUs free:
+
+1. Vanilla 40L confirm (expect ~3.69–3.80) → set A.
+2. Re-test highest-leverage real cut (swiglu body) with bitcmp/2L before trusting 40L.
+3. Ignore prior 6.3-band as contention unless it reproduces idle.
+
+
+
+### 12.62.30 Idle wait + auto B34→B35 pipeline (2026-11-29 ~21:00Z)
+
+HAPPA (`happa.v7_pretrain_parallel`, skyhappy) still owns all 8×B300 at 100% util (~3.5h+). Our e2e stopped; `gpu_saturate` finished.
+
+Armed unattended resume on idle (`wait_idle_then_b34.sh` → `idle_pipeline_b34_b35.sh`):
+
+1. **B34** vanilla 40L flush0 (source without B35) → set idle A (expect ~3.69–3.80).
+2. **2L dump** vanilla ref.
+3. Apply **B35** T=1 W13 quant fastpath (live token only; same `expf`/amax/e4m3; bars/`cnt_add` unchanged).
+4. **2L dump + e2e_dump_bitcmp.py** (byte-exact `.bin`) vs ref; revert+abort on mismatch.
+5. **40L B35** B-only vs B34 A.
+
+B28's 6.35 ms under HAPPA is treated as unproven; B35 is the idle retest of that class of cut with mandatory bitcmp first.
+
+
+### 12.62.31 HAPPA still holding GPUs (2026-11-29 ~22:30Z)
+
+`happa.v7_pretrain_parallel` elapsed ~5h, util 100% all 8 GPUs, mem stable ~34–55 GiB/GPU. Idle watcher + `idle_pipeline_b34_b35.sh` still armed; source remains vanilla (B35 not applied until after B34).
+
+
+### 12.62.32 Trusted 40L ledger through B27 (post-contention audit)
+
+**Scope.** Idle / pre-HAPPA 8×B300, `FUSE=1 GRAPH=1 HOP=0 EG_ASYNC=1`, `--flush-l2-mb 0`, pos 31906, 40 layers, TP8. Numbers re-read from each run's `e2e_decode.json` (2026-11-29 audit).
+
+**Trusted wall-clock rows**
+
+| ID | Config | median ms | p10 | p90 | tok/s | artifact |
+|---|---|---:|---:|---:|---:|---|
+| **A / B18** | vanilla flush0 | **3.694** | 3.686 | 3.720 | 270.7 | `opt_b18_fwk_flush0` |
+| B26a | `WO_B_PARTS=1` | — | — | — | — | closed: grid (40,1) illegal on TP8 SMAX |
+| B26b | `DSV41_WO_B_NOP=1` | **3.711** | 3.698 | 3.728 | 269.5 | `opt_b26b_wob_nop_40` |
+| B27a | `-DSTATIC_SWIGLU_NOP=1` | **3.050** | 3.045 | 3.070 | 327.9 | `opt_b27a_swiglu_nop_40` |
+| B27b | WO_B_NOP + SWIGLU_NOP | **2.930** | 2.922 | 2.941 | 341.3 | `opt_b27b_dual_nop_40` |
+| B27c | dual + SPARSE_ATTN_NOP | 5.506 | 5.483 | 5.518 | 181.6 | `opt_b27c_triple_nop_40` (diagnostic only) |
+
+**What these rows establish**
+
+1. **Baseline A = 3.694 ms** (`opt_b18_fwk_flush0`). All later trusted deltas are vs this A.
+2. **wo_b alone is not the wall-clock pole.** B26b NOP Δ = +0.017 ms vs A. Max-SM role math (12.62.18b): on worst SMs wo_b 1372 / swiglu 796 / hc_post 554 / moe_w13 185 / wq_a 179 µs; zeroing wo_b on the same placement recomputes max to 2984 µs (−418 µs), matching the small measured wall move.
+3. **swiglu is a real wall lever.** B27a NOP Δ = **−0.644 ms** vs A (3.050).
+4. **Dual wo_b+swiglu NOP floor = 2.930 ms** (B27b), Δ = **−0.764 ms** vs A. Extra vs swiglu-only: −0.120 ms. Gap to 2.0 ms target: **0.930 ms**.
+5. **Hollow sparse_attn NOP is not a ceiling method.** B27c left o_q as reset fill; wall 5.506 ms. Sparse contributes on the critical path only through a real body cut or a NOP that still publishes a valid `o_q` for downstream consumers.
+
+**Vacated after B27 (HAPPA from ~17:37Z, 100% util)**
+
+| ID | logged median ms | status |
+|---|---:|---|
+| B28 T=1 quant | 6.350 | vacated; patch reverted |
+| B29 HCP_FAST_REARM | 8.612 | vacated; flag remains unsafe on FUSE |
+| B30 sparse zero o_q | 6.313 | vacated |
+| B31 vanilla | 3.805 (p90 4.476) | provisional during HAPPA; not A |
+| B32 prefetch-before-wait | 6.362 | vacated; reverted |
+| B33 drop T=1 acc_s | 6.402 | vacated; T=1 acc_s restored |
+
+Source after reverts: B31-like vanilla (T=1 `acc_s` + post-`cnt_wait` prefetch). Idle A and any post-B27 cut require a quiet-node remeasure (B34+).
+
+**2 ms path from the trusted ledger**
+
+- Ceiling after dual NOP: 2.93 ms → need ~0.93 ms more on the recomputed max-SM.
+- Primary real cut: in-FUSE **swiglu_moe_experts** body (B27a showed −0.64 ms headroom).
+- Secondary: shared-expert / `act_quant_swiglu` / remaining `gemm_fp8_tile` (wo_a) / `hc_post` on the new max after swiglu shrinks.
+- Host mxfp8 / FUSE-split wo_b paths (B22–B25) already closed as slower than A; wo_b replace alone cannot hit 2 ms (B26).
+
+
+### 12.62.33 Post-B27 critical-SM stack (from opt_b18 fused20 schedule)
+
+Trusted ceiling after B27b dual NOP = **2.930 ms**; gap to 2.0 = **0.930 ms**. On fused20 worst SMs (40–43) the colocated queue is:
+
+| order on SM | node | role (grid / K×N) |
+|---|---|---|
+| 1 | gemm_fp8_tile #7 | attn-side `(10,4)` K=5120×N=1280 (wq_a-class) |
+| 2 | indexer_score #49 | `(1,125)` |
+| 3 | gemm_tile #70 | `(1,32)` K=20480×N=128 |
+| 4 | gemm_fp8_tile #64 | **wo_b** `(40,2)` K=1024×N=5120 — NOP'd in B26b/B27b |
+| 5 | gemm_fp8_tile #90 | **shared gate\|up** `(5,5)` K=5120×N=640 |
+| 6 | swiglu_moe_experts #102 | `(148,1)` — NOP'd in B27a/b (−0.64 ms wall alone) |
+| 7 | hc_post_combine #115 | `(4,1)` |
+
+Downstream of #90: `act_quant` #92 is SwiGLU quant (`params=[512, 320, LIMIT]`, I=320) into shared down-proj `gemm_fp8_tile` #96 `(40,1)` K=512×N=5120.
+
+**Idle resume order (unchanged):** B34 vanilla A → B35 T=1 swiglu W13 quant (bitcmp-gated) → next real cuts on remaining poles: shared #90/#92 body, then wq_a-class #7 / hc_post #115 / indexer_score, keeping FUSE+GRAPH sync structure.

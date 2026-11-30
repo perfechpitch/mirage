@@ -796,6 +796,52 @@ def engram_tensors(read, layer: int, tp: int, rank: int, dev, shared: dict = Non
     return {k: v.to(dev).contiguous() for k, v in w.items()}
 
 
+
+class StaticAttnPost(MhcMixin):
+    """B24: megakernel that only does sum_store(EXTERNAL) + mHC post.
+    Caller fills w["wo_b_part"] (fp32 [T,HID]) via mxfp8_ll before run()."""
+
+    def __init__(self, layer: int, sa_w: dict, rank: int, tp: int, dev, out_root: str, pdl: bool,
+                 exchange_pool: ExchangePool = None):
+        from deepseek_v4_1_csa2 import demo as attn_demo
+        self.T = T
+        self.layer, self.pdl, self.steps, self.pool, self.binds = layer, pdl, 0, False, {}
+        w = {
+            "streams": sa_w["streams"],
+            "hc_fn_w": sa_w["hc_fn_w"],
+            "hc_small": sa_w["hc_small"],
+            "h_pre": sa_w["h_pre"],
+            "streams_out": sa_w["streams_out"],
+            "wo_b_part": torch.zeros(T, HID, dtype=torch.float32, device=dev),
+            "x": sa_w.get("x", torch.zeros(T, HID, dtype=torch.bfloat16, device=dev)),
+        }
+        if "x_out" in sa_w:
+            w["x_out"] = sa_w["x_out"]
+        if "gamma_next" in sa_w:
+            w["gamma_next"] = sa_w["gamma_next"]
+        out = os.path.join(out_root, f"rank{rank}", f"attn_post{layer}" + (f"_t{T}" if T != 8 else ""))
+        flags = [f"-DSTATIC_PDL_TRIGGER={int(pdl)}"] + os.environ.get("DSV41_STATIC_FLAGS", "").split()
+        if os.environ.get("DSV41_STATIC_SERVING", "1") != "0":
+            flags.insert(0, "-DSTATIC_RESET_IN_KERNEL")
+            tpb_flag(flags, tp, pdl, "the attn_post build")
+        rk = dict(num_gpus=tp, rank=rank, exchange_pool=exchange_pool) if exchange_pool is not None else {}
+        self.sk, self.bufs, self.info, self.shared = _build_shared(
+            attn_demo.build_attn_post, [w], out, extra_flags=flags, device=dev.index, profile=TIMING, **rk)
+        self.w = w
+        self.out, self.flags = out, flags
+        self.exchange_view = getattr(exchange_pool, "last_view", None)
+
+    def _launch(self):
+        self._own()
+        _launch(self)
+
+    def run(self, R: torch.Tensor = None) -> None:
+        if R is not None:
+            self.bind_streams(R)
+        self._launch()
+        self.steps += 1
+
+
 class StaticMoE(MhcMixin):
     def __init__(self, layer: int, ckpt: str, rank: int, tp: int, dev, out_root: str, pdl: bool,
                  exchange_pool: ExchangePool = None, mhc: bool = False, norm_next: bool = False, stats: bool = False,
@@ -1591,6 +1637,133 @@ class StaticFusedLayer:
         """The residual the next sublayer reads (R'' when this layer hosts the Engram, R' otherwise)."""
         w = self.sm.w
         return w["streams_eg"] if "streams_eg" in w else w["streams_out"]
+
+
+class StaticFusedPostMoE:
+    """B25: StaticAttnPost (EXTERNAL wo_b + AR + mHC) fused with MoE into one megakernel.
+    Host fills p.wo_b_part (mxfp8_ll) before run(); one launch does AR/post + MoE."""
+
+    def __init__(self, post: "StaticAttnPost", sm: "StaticMoE", exchange_pool: ExchangePool, tp: int, rank: int, dev,
+                 out_root: str = None):
+        import copy
+        import re
+        from mirage.mpk import compiler
+        from mirage.mpk.static_schedule import generate_code
+        self.layer, self.pdl, self.steps, self.binds, self.absent = post.layer, post.pdl, 0, {}, set()
+        self.post, self.sm, self.T = post, sm, T
+        sms = torch.cuda.get_device_properties(dev).multi_processor_count - int(os.environ.get("STATIC_FREE_SMS_ATTN", 0))
+        mpk = fused_megakernel(num_gpus=tp, num_sms=sms)
+        mpk._floor("bufs", 96)
+        mpk._floor("maps", 96)
+        mpk._floor("counter_lines", 48)
+        mpk.moe_rows_poll = "-DMOE_ROWS_POLL" in sm.flags
+        captured = {}
+        os.environ["HC_DRY"] = os.environ.get("HC_DRY_ATTN", "0")
+        with _Scoped(mpk, "p.", captured):
+            attn_demo.build_attn_post_graph(mpk, post.w)
+        x_out, p_streams = captured["p.x_out"], captured["p.streams_out"]
+        compiler.PRODUCER_ALIAS[x_out.guid] = p_streams.guid
+        os.environ["HC_DRY"] = os.environ.get("HC_DRY_MOE", "1")
+        mpk.max_bufs = 96
+        with _Scoped(mpk, "m.", captured):
+            moe_demo.build_graph(mpk, sm.w, bind=lambda k, t: x_out if k == "x" else (p_streams if k == "streams" else None))
+        for k in ("bufs", "maps", "counter_lines"):
+            mpk.__dict__.pop("_floor_" + k, None)
+        mpk.max_bufs, mpk.max_maps = len(mpk._bufs), len(mpk._maps)
+        mpk.max_counter_lines = mpk._counter_lines
+        nodes = compiler.graph_nodes(mpk)
+        merged, per_sm = {}, [[] for _ in range(sms)]
+        for tag, out in (("p.", post.out), ("m.", sm.out)):
+            d = json.load(open(os.path.join(out, "schedules", "schedule_gpu0.json")))
+            sub = sorted((int(k), v["name"]) for k, v in d["nodes"].items())
+            fused = [n.graph_idx for n in nodes if compiler.tname(mpk, n.outputs[0]).startswith(tag)]
+            assert [nm for _, nm in sub] == [n.name for n in nodes if n.graph_idx in fused], \
+                f"{tag}: fused graph nodes != built layer"
+            nid = dict(zip([i for i, _ in sub], fused))
+            for i, nm in sub:
+                merged[nid[i]] = tuple(d["nodes"][str(i)]["grid"])
+            for sm_, q in enumerate(d["worker_task_queues"]):
+                per_sm[sm_] += [(nid[d["all_tasks"][t]["node"]], tuple(d["all_tasks"][t]["pos"])) for t in q]
+        plan = {"grids": merged, "lists": [copy.deepcopy(per_sm) for _ in range(tp)]}
+        self.out = os.path.join(out_root or os.path.dirname(os.path.dirname(post.out)), f"rank{rank}", f"postmoe{self.layer}")
+        os.makedirs(self.out, exist_ok=True)
+        paths, self.info = compiler.compile_plan(mpk, plan, os.path.join(self.out, "schedules"), validate_grids=False)
+        os.makedirs(os.path.join(self.out, "build"), exist_ok=True)
+        cu = os.path.join(self.out, "build", "layer.cu")
+        with open(cu, "w") as f:
+            f.write(generate_code(mpk, [json.load(open(pp)) for pp in paths], False))
+        decl, kinds, fill = {}, {}, {}
+        for m in re.finditer(r'"buf\.\d+", "(out|tensor|exchange|scratch) ([^" ]+) (\d+) (-?\d+)', open(cu).read()):
+            kinds[m.group(2)] = m.group(1)
+            decl[m.group(2)] = max(decl.get(m.group(2), 0), int(m.group(3)))
+            fill[m.group(2)] = max(int(m.group(4)), -1)
+        self.w = {**{f"p.{k}": v for k, v in post.w.items()}, **{f"m.{k}": v for k, v in sm.w.items()}}
+        named = {**{f"p.{k}": v for k, v in (post.bufs[0] or {}).items()},
+                 **{f"m.{k}": v for k, v in (sm.bufs[0] or {}).items()}}
+        for nm, ten in named.items():
+            if nm not in self.w and torch.is_tensor(ten):
+                self.w[nm] = ten
+        nb = lambda ten: ten.numel() * ten.element_size()
+        fresh = {}
+        for nm, nbytes in decl.items():
+            if kinds[nm] == "tensor":
+                assert nm in self.w, f"postmoe L{self.layer}: missing graph tensor {nm}"
+                continue
+            if nm in self.w and nb(self.w[nm]) == nbytes:
+                continue
+            fresh[nm] = (torch.full((nbytes,), fill[nm], dtype=torch.uint8, device=dev) if fill.get(nm, 0) > 0
+                         else torch.zeros(nbytes, dtype=torch.uint8, device=dev))
+        missing = sorted(set(decl) - set(self.w) - set(fresh))
+        assert not missing, f"postmoe L{self.layer}: missing buffers {missing}"
+        self.bufs = [fresh]
+        flags = ["-DSTATIC_RESET_IN_KERNEL", "-DHC_RES_LATE", "-DGEMM_ACT_PROXY_FENCE"] + os.environ.get("DSV41_STATIC_FLAGS", "").split()
+        tpb_flag(flags, tp, self.pdl, f"the postmoe L{self.layer} build")
+        for extra in post.flags + sm.flags:
+            if extra not in flags and not extra.startswith("-DSTATIC_PDL_TRIGGER"):
+                flags.append(extra)
+        self.flags = flags
+        _ex = exchange_pool.take(mpk.exchange_region_bytes())
+        self.exchange_view = exchange_pool.last_view
+        self.sk = mpk.compile_static(paths, gpu_tensors=[{**self.w, **fresh}], out_dir=os.path.join(self.out, "build"),
+                                     extra_flags=flags, device=dev.index, rank=rank,
+                                     exchange=_ex, profile=TIMING)
+        compiler.PRODUCER_ALIAS.pop(x_out.guid, None)
+        torch.cuda.synchronize(dev)
+        try:
+            self.sk.rebind("@prime", 0)
+        except KeyError:
+            pass
+        self.enabled = True
+
+    def _rb(self, name: str, ptr: int) -> None:
+        if name in self.absent or self.binds.get(name) == ptr:
+            return
+        try:
+            self.sk.rebind(name, ptr)
+        except KeyError:
+            self.absent.add(name)
+            return
+        self.binds[name] = ptr
+
+    def run(self, R: torch.Tensor = None, emb: torch.Tensor = None) -> torch.Tensor:
+        """wo_b_part already filled in self.w['p.wo_b_part']; bind residual R and launch."""
+        if R is not None:
+            assert R.is_contiguous() and R.dtype == torch.bfloat16 and R.shape[1:] == (HC, HID)
+            ptr = R.data_ptr() if (R.shape[0] == T or backed(R, T)) else None
+            if ptr is None:
+                self.post.w["streams"].view(T, HC, HID)[:R.shape[0]].copy_(R)
+                ptr = self.post.w["streams"].data_ptr()
+            self._rb("p.streams", ptr)
+        if emb is not None:
+            self._rb("m.eg_emb", emb.data_ptr())
+        _launch(self)
+        self.steps += 1
+        return self.sm.w["x_out"] if "x_out" in self.sm.w else self.sm.w["y"]
+
+    def out_streams(self) -> torch.Tensor:
+        w = self.sm.w
+        return w["streams_eg"] if "streams_eg" in w else w["streams_out"]
+
 
 
 class StaticHead:
