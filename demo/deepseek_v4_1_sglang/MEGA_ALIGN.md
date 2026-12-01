@@ -117,3 +117,59 @@ Expected: the only lane that can move `total_busy` by more than a few us/layer.
   ledger entry quotes the observable (per-layer output RMS vs the bit-exact arm) and the argmax/token check;
   "bitwise" must not be claimed.
 - `MIRAGE_STATIC_BUILD_CACHE` per flag set, cleared after any `.cuh` edit (`12.62.108` trap).
+
+## 5. The weight bytes at B=1 — computed from the checkpoint, not estimated
+
+Read from `model.safetensors.index.json` + each shard's header (dtype and shape per tensor), not from a run:
+
+| | full | **per rank (TP8)** |
+|---|---|---|
+| all 40 layers | 498.7 GB | **62.3 GB** |
+| one ordinary layer (L5, `reuse`) | 7.390 GB | **0.924 GB** |
+| — its attention (`wq_a/wq_b/wkv/wo_a/wo_b` + sink/norms) | 126.8 MB | 15.8 MB |
+| — its MoE (`ffn.*`: 384 experts + 1 shared) | 7,258.8 MB | 907.4 MB |
+| an index layer (L2, `full_r2`) | 7.406 GB | 0.926 GB |
+| `head.weight` | 1,323.8 MB (bf16) | 165.5 MB |
+
+Per expert matrix: `moe_intermediate_size` 2304 x `hidden_size` 5120 at MXFP4 + a UE8M0 scale per 32 = 6.27 MB;
+w1 + w3 + w2 = **18.8 MB an expert**, x 384 = 7.2 GB, which is the 907.4 MB x 8 above to 0.2 %.
+
+**The B=1 read set is 6 of 384 experts** (`num_experts_per_tok` 6, `n_shared_experts` 1, `index_topk` 512,
+`sliding_window` 128 from `config.json`). So a layer's *traffic* is not 0.924 GB:
+
+- 6 routed x 18.8 MB = 113 MB, plus the shared expert's 3 matrices at e4m3 = 35.4 MB, plus 16 MB of attention
+  = **~164 MB a layer**, per rank.
+- B59 (`12.62.79`) measured the MoE half directly: **122 MB a rank a layer**, 825 KB an SM, in 10.46 us =
+  79 GB/s an SM, **11.6 TB/s aggregate**. That is the machine's rate (B300 SXM6, 275 GB, 3,996 MHz
+  memory clock), and 4.9 GB x 40 would be 0.42 ms of the step.
+
+This is why the 39.5 % swiglu share of SM-time is not a bandwidth figure but an *occupancy* figure: the payload
+is 10.46 us of a 28.1 us task (`12.62.70`), and the 122 MB is already fully overlapped with the MMA (B59).
+The other 17.6 us a task is what a 2.0 ms step has to attack.
+
+**The head is the one clean byte lever, and it is 165 MB a rank.** `head.weight` is bf16 in the checkpoint and
+`gather_f32` needs one row a token, so the shard streams 165.5 MB a rank a step against a 20 KB result. At
+8 bits with a UE8M0 scale per 32 columns (mega's `target_lm_head_mxfp8`) it is 83 MB; the codes are the bf16
+values rounded to 8 bits of mantissa, so this is a `numerics change` lane, judged by the greedy token.
+
+### 5.1 What this does to the bound
+
+`12.62.73`'s 2.85 ms is `total_busy / 148` measured **with the current work content**, so it is not a
+hardware bound and 2.0 ms does not contradict it — but the route to a lower one is explicit:
+
+| layer's 148 x 88 us = 10,500 us of SM-time | us | share |
+|---|---|---|
+| `swiglu_moe_experts` (148 tasks x 28.1) | 4,160 | 39.5 % |
+| — of which payload `run_dynamic` (10.46 a task, at 11.6 TB/s) | 1,548 | 14.7 % |
+| — of which `switch` + `table` (12.62.79's fixed cost) | 577 | 5.5 % |
+| — **balance: not accounted for by the four stamped phases** | **~2,035** | **19.4 %** |
+| everything else (GEMMs, attention, quant, mHC) | 6,363 | 60.5 % |
+
+50 us a layer is 7,400 us. The only line big enough to matter on its own is the 2,035 us that the phase stamps
+do not explain — 11.5 us a task of the 28.1 busy, measured at 40 layers (`12.62.70`) but only 16.74 us of
+stamped phases at 8 (B59). That gap is the next measurement, and it is a 0.5 ms question: if it is entry and
+queue-claim cost, it is removable; if it is a cross-rank wait it is the hop (lane A).
+
+**Do not read the weight bytes as a lever.** 6-of-384 experts is already the B=1 structure; the traffic is at
+the machine's rate; `12.62.78` closed precision. The payload is 15 % of the SM-time. What is left is the
+occupancy of the 148 CTAs around that payload.
