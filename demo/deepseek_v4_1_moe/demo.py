@@ -247,7 +247,12 @@ def hand_plan(mpk: StaticMegakernel, sms: int) -> dict:
             "hs_q": (T, 1, 1), "sd_part": (HID // 128, 1, 1), "routed_rows": (sms, 1, 1), "y": (HID // 128, 1, 1),
             "y_sent": (HID // 128, 1, 1)}
     grid.update({names[n.graph_idx]: n.grid for n in nodes if n.name in ("hc_coef", "hc_post_combine")})
-    grid["hc_mix"] = (1, 32, 1)   # the mixes as a gemm_tile: K 20480 in 32 parts of 5 K tiles
+    # the mixes as a gemm_tile: K 20480 in 32 parts of 5 K tiles. 32 CTAs cover 32 of the SMs and each task is ~69 us,
+    # which after the swiglu / wo_b NOP projections is most of the layer's remaining span; x = 2 halves each task's
+    # weight rows (ROWS 128 -> 64, the task body's own 64-row path with the weight map's next slot) and doubles the
+    # CTAs. Only x may move: y IS the split count, and hc_coef sums the split parts in fp32, so a different y is a
+    # different summation order. DSV41_HC_MIX_GRID="2:32:1".
+    grid["hc_mix"] = tuple(int(v) for v in os.environ.get("DSV41_HC_MIX_GRID", "1:32:1").split(":"))
     eg = "eg_part" in names.values()   # (11-20) Engram's nodes (engram_nodes)
     if eg:
         egw = next(n.inputs[1].dim(0) for n in nodes if n.outputs and compiler.tname(mpk, n.outputs[0]) == "eg_part")

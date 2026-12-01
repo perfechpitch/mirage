@@ -1030,9 +1030,116 @@ def compile_command(cu_path: str, so_path: str, extra_flags: Optional[List[str]]
             + list(extra_flags or []))
 
 
+# ---- deferred builds --------------------------------------------------------------------------------
+# A fused chain is N layers whose layer.cu differs only in the plan tables (the kernel body is identical),
+# so each one costs its own ~9.7 s nvcc while the host sits idle. With defer=True the .cu is written and
+# the nvcc is queued on a pool; finish_static() waits for it and does the importlib load. The load has to
+# stay on the calling thread: it is what touches CUDA and the caller's exchange region.
+_BUILD_POOL = None
+
+
+def _pool():
+    """the build pool: MIRAGE_STATIC_JOBS workers (default 16). Created once per process."""
+    global _BUILD_POOL
+    if _BUILD_POOL is None:
+        import concurrent.futures as _cf
+        n = int(os.environ.get("MIRAGE_STATIC_JOBS", "16"))
+        _BUILD_POOL = _cf.ThreadPoolExecutor(max_workers=max(1, n), thread_name_prefix="mirage-nvcc")
+    return _BUILD_POOL
+
+
+class DeferredStatic:
+    """A layer whose layer.cu is on disk and whose nvcc is queued: finish_static(this) waits and loads it.
+    Everything the load needs is captured here, because the caller's build scope is gone by then."""
+    __slots__ = ("cu_path", "so_path", "gpu_tensors", "device", "rank", "exchange", "num_gpus", "future")
+
+    def __init__(self, cu_path, so_path, gpu_tensors, device, rank, exchange, num_gpus, future):
+        self.cu_path, self.so_path, self.gpu_tensors = cu_path, so_path, gpu_tensors
+        self.device, self.rank, self.exchange = device, rank, exchange
+        self.num_gpus, self.future = num_gpus, future
+
+    def __repr__(self):
+        return "DeferredStatic(%s)" % os.path.basename(os.path.dirname(self.so_path))
+
+
+def _build_so(cu_path, so_path, command, extra_flags):
+    """the nvcc + build-cache step, safe on a worker thread (no CUDA, no caller state)"""
+    cache = os.environ.get("MIRAGE_STATIC_BUILD_CACHE")
+    if cache:
+        import fcntl
+        os.makedirs(cache, exist_ok=True)
+        with open(cu_path, "rb") as f:
+            h = hashlib.md5(f.read())
+        h.update(" ".join(command[1:5] + list(extra_flags or [])).encode())   # -O3 .. the arch, the flags
+        h.update(code_tag().encode())
+        cached = os.path.join(cache, h.hexdigest() + sysconfig.get_config_var("EXT_SUFFIX"))
+        with open(cached + ".lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)   # another process building the same layer: wait for it
+            if not os.path.exists(cached):
+                print("building the layer:", " ".join(command), flush=True)
+                subprocess.check_call(command)
+                shutil.copy(so_path, cached + ".tmp")
+                os.replace(cached + ".tmp", cached)
+            else:
+                print("the layer from the build cache: %s" % cached, flush=True)
+                shutil.copy(cached, so_path)
+    else:
+        print("building the layer:", " ".join(command), flush=True)
+        subprocess.check_call(command)
+
+
+def _load_static(cu_path, so_path, gpu_tensors, device, rank, exchange, num_gpus):
+    """import the built .so and bind it: the part that must run on the caller's thread."""
+    spec = importlib.util.spec_from_file_location("__mirage_static_launcher", so_path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    names = [list(tensors.keys()) for tensors in gpu_tensors]
+    pointers = [[t.data_ptr() for t in tensors.values()] for tensors in gpu_tensors]
+    module.set_device_func(int(device))
+    if rank is None:
+        module.init_func(names, pointers)
+        return StaticKernel(module, num_gpus, cu_path, so_path)
+    module.init_rank_func(int(rank), names[0], pointers[0], int(exchange[0]), int(exchange[1]),
+                          [int(p) for p in exchange[2]] if len(exchange) > 2 else None)
+    return StaticKernel(module, 1, cu_path, so_path)
+
+
+def finish_static(d):
+    """wait for a deferred build's nvcc, then load it. Returns the StaticKernel compile_static would have."""
+    if not isinstance(d, DeferredStatic):
+        return d
+    d.future.result()          # re-raises a failed nvcc here, on the caller's thread
+    return _load_static(d.cu_path, d.so_path, d.gpu_tensors, d.device, d.rank, d.exchange, d.num_gpus)
+
+
+def finish_all(built):
+    """finish_static for every element of a list built with defer=True: waits for every nvcc, then loads."""
+    return [finish_static(d) for d in built]
+
+
+# ---- build-phase accounting (MIRAGE_BUILD_TIMING=1 prints it at exit) --------------------------------
+_PHASE = {}
+
+
+def _phase(name, seconds):
+    _PHASE[name] = _PHASE.get(name, 0.0) + seconds
+
+
+def _report_phases():
+    if _PHASE and os.environ.get("MIRAGE_BUILD_TIMING") == "1":
+        total = sum(_PHASE.values())
+        for k, v in sorted(_PHASE.items(), key=lambda kv: -kv[1]):
+            print(f"[build-timing] {k:22s} {v:8.1f} s  {100.0 * v / total:5.1f}%", flush=True)
+        print(f"[build-timing] {'TOTAL':22s} {total:8.1f} s", flush=True)
+
+
+if os.environ.get("MIRAGE_BUILD_TIMING") == "1":
+    import atexit as _atexit
+    _atexit.register(_report_phases)
+
 def compile_static(pk, schedule_paths: List[str], gpu_tensors: Optional[List[dict]] = None, out_dir: Optional[str] = None,
                    extra_flags: Optional[List[str]] = None, profile: bool = False, device: int = 0, rank: Optional[int] = None,
-                   exchange: Optional[tuple] = None) -> StaticKernel:
+                   exchange: Optional[tuple] = None, defer: bool = False):
     """  1. read the schedule files; write <out_dir>/layer.cu = generate_code
        2. nvcc it into a Python extension (compile_command) and load it
        3. init_func: every GPU's tensors (gpu_tensors[g] = {name: torch tensor on GPU g}) -> static_init -> static_host_init
@@ -1058,42 +1165,24 @@ def compile_static(pk, schedule_paths: List[str], gpu_tensors: Optional[List[dic
             schedules.append(json.load(f))
     cu_path = os.path.join(out_dir, "layer.cu")
     so_path = os.path.join(out_dir, "layer" + sysconfig.get_config_var("EXT_SUFFIX"))
+    import time as _t
+    _tg = _t.perf_counter()
+    _src = generate_code(pk, schedules, profile)
     with open(cu_path, "w") as f:
-        f.write(generate_code(pk, schedules, profile))
+        f.write(_src)
+    _phase("generate_code", _t.perf_counter() - _tg)
 
+    cu_path, so_path = os.path.abspath(cu_path), os.path.abspath(so_path)
     command = compile_command(cu_path, so_path, extra_flags)
-    cache = os.environ.get("MIRAGE_STATIC_BUILD_CACHE")
-    if cache:
-        import fcntl
-        os.makedirs(cache, exist_ok=True)
-        with open(cu_path, "rb") as f:
-            h = hashlib.md5(f.read())
-        h.update(" ".join(command[1:5] + list(extra_flags or [])).encode())   # -O3 .. the arch, the flags
-        h.update(code_tag().encode())
-        cached = os.path.join(cache, h.hexdigest() + sysconfig.get_config_var("EXT_SUFFIX"))
-        with open(cached + ".lock", "w") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)   # another process building the same layer: wait for it
-            if not os.path.exists(cached):
-                print("building the layer:", " ".join(command), flush=True)
-                subprocess.check_call(command)
-                shutil.copy(so_path, cached + ".tmp")
-                os.replace(cached + ".tmp", cached)
-            else:
-                print(f"the layer from the build cache: {cached}", flush=True)
-                shutil.copy(cached, so_path)
-    else:
-        print("building the layer:", " ".join(command), flush=True)
-        subprocess.check_call(command)
-
-    spec = importlib.util.spec_from_file_location("__mirage_static_launcher", so_path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    names = [list(tensors.keys()) for tensors in gpu_tensors]
-    pointers = [[t.data_ptr() for t in tensors.values()] for tensors in gpu_tensors]
-    module.set_device_func(int(device))
-    if rank is None:
-        module.init_func(names, pointers)
-        return StaticKernel(module, num_gpus, cu_path, so_path)
-    module.init_rank_func(int(rank), names[0], pointers[0], int(exchange[0]), int(exchange[1]),
-                          [int(p) for p in exchange[2]] if len(exchange) > 2 else None)
-    return StaticKernel(module, 1, cu_path, so_path)
+    if defer:
+        # queue the nvcc and hand back a handle: the caller builds the whole chain, then finish_static()s it
+        return DeferredStatic(cu_path, so_path, gpu_tensors, device, rank, exchange, num_gpus,
+                              _pool().submit(_build_so, cu_path, so_path, command, extra_flags))
+    import time as _t
+    _t0 = _t.perf_counter()
+    _build_so(cu_path, so_path, command, extra_flags)
+    _t1 = _t.perf_counter()
+    k = _load_static(cu_path, so_path, gpu_tensors, device, rank, exchange, num_gpus)
+    _phase("nvcc", _t1 - _t0)
+    _phase("load", _t.perf_counter() - _t1)
+    return k

@@ -66,7 +66,10 @@ __host__ __device__ constexpr int acc_round(int tick) {
 // stages of the weight ring (6 do not fit in shared memory next to
 // moe_experts' shared tables; T = 32: 4, T = 64: 3, the activation's T x 256 B
 // a stage)
-constexpr int SMAX = T <= 16   ? 5
+#ifndef STATIC_RING_STAGES_T16
+#define STATIC_RING_STAGES_T16 5
+#endif
+constexpr int SMAX = T <= 16   ? STATIC_RING_STAGES_T16
                      : T == 32 ? 4
                                : 3; // static_megakernel.ring_stages
 constexpr int W2QD = 4; // entries in moe_experts' shared-memory copy (loader ->

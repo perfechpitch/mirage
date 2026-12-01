@@ -24,6 +24,20 @@
 
 namespace static_mk {
 
+#ifndef IT_CTAS
+#define IT_CTAS 1
+#endif
+static_assert(IT_CTAS >= 1 && IT_CTAS <= 16, "indexer_topk: IT_CTAS in 1..16");
+__host__ __device__ constexpr int it_cta_scratch_ints(int ktop, int ctas) {
+  return 258 + 3 * ctas + ktop + 4;
+}
+__host__ __device__ constexpr size_t it_cta_scratch_bytes(int tokens, int ktop,
+                                                          int ctas) {
+  // host.cuh ResetList fills with uint4: pad to a multiple of 16 B
+  size_t n = (size_t)tokens * it_cta_scratch_ints(ktop, ctas) * 4;
+  return (n + 15) / 16 * 16;
+}
+
 // timing build: the task's 2 stage stamps at step boundaries IT_STAMP0 and
 // IT_STAMP1 (thread 0, after the barrier ending the step): 1 the scores ready
 // (the wait), 2 the keys in shared memory, 3 the select's first pass, 4 its
@@ -298,6 +312,310 @@ __device__ __forceinline__ void indexer_topk_task(__nv_bfloat16 const *scores,
 // compress_idx ([T][KTOP] int32: the node's output, a graph tensor), with CSRC
 // the candidate blocks ([T][CAP / 8] uint8, a graph tensor)}; the node's
 // counters: one per token
+
+// IT_CTAS > 1: split positions across CTAs; global hist in scratch; CTA 0 releases.
+template <int CAP, int KTOP, int R, bool CSRC, int TOPB, int CTAS>
+__device__ __forceinline__ void
+    indexer_topk_task_n(__nv_bfloat16 const *scores, int const *pos, int *idx,
+                        unsigned char *cand, int *scratch_tok,
+                        uint32_t const *s_cnt, uint32_t s_target, uint32_t *done_cnt,
+                        int t, int c, char *sm, bool warm STAGE_STAMP_PARAM) {
+  int const tid = threadIdx.x;
+  int const p = pos[t], n = min((p + 1) / R, CAP), k = min(KTOP, n);
+  int const chunk = (n + CTAS - 1) / CTAS;
+  int const lo = min(n, c * chunk), hi = min(n, lo + chunk), nloc = hi - lo;
+  int *const hist = scratch_tok;
+  int *const cta_gt = hist + 258;
+  int *const cta_eq = cta_gt + CTAS;
+  int *const cta_pg = cta_eq + CTAS;
+  int *const sel = cta_pg + CTAS;
+  int *const meta = sel + KTOP; // [0]=tk, [1]=gt_or_need, [2]=arrive, [3]=phase
+  uint16_t *const keys = reinterpret_cast<uint16_t *>(sm);
+  int *const red = reinterpret_cast<int *>(keys + ((chunk + 15) / 16 * 16));
+
+  auto barrier = [&]() {
+    __syncthreads();
+    if (tid == 0) {
+      int const ticket = atomicAdd(&meta[2], 1);
+      if (ticket == CTAS - 1) {
+        meta[2] = 0;
+        __threadfence();
+        atomicAdd(&meta[3], 1);
+      } else {
+        int const ph = meta[3];
+        while (((volatile int *)meta)[3] == ph) {
+        }
+      }
+    }
+    __syncthreads();
+  };
+
+  (void)warm;  // no dry pass here: this task always does the real work and releases
+  if (c == 0 && tid == 0) {
+    cnt_wait(s_cnt + t, s_target);
+  }
+  // scratch reset already zeros meta; do not clear meta here — races first barrier tickets
+  if (c == 0 && tid < 258) {
+    hist[tid] = 0;
+  }
+  if (tid == 0) {
+    cta_gt[c] = cta_eq[c] = cta_pg[c] = 0;
+  }
+  barrier();
+
+  unsigned char const *sb =
+      reinterpret_cast<unsigned char const *>(scores + (size_t)t * CAP);
+  for (int i = tid; i < nloc; i += 256) {
+    int const g = lo + i;
+    uint16_t raw = *reinterpret_cast<uint16_t const *>(sb + 2 * g);
+    uint16_t const key = (uint16_t)it_key(raw);
+    keys[i] = key;
+    if (k > 0) {
+      atomicAdd(&hist[key >> 8], 1);
+    }
+  }
+  barrier();
+
+  if (k == 0) {
+    if (c == 0) {
+      int *const out = idx + (size_t)t * KTOP;
+      for (int j = tid; j < KTOP; j += 256) {
+        out[j] = -1;
+      }
+      __syncthreads();
+      if (tid == 0) {
+        cnt_add(done_cnt + t, 1);
+      }
+    }
+    barrier(); // CTAS>1: CTA0 wrote/released; every CTA must leave together
+    return;
+  }
+
+  if (c == 0) {
+    int need = k;
+    int const w = tid >> 5, l = tid & 31;
+    if (w == 0) {
+      int cnt[8], s = 0;
+#pragma unroll
+      for (int j = 0; j < 8; j++) {
+        cnt[j] = hist[255 - 8 * l - j];
+        s += cnt[j];
+      }
+      int incl = s;
+      for (int d = 1; d < 32; d <<= 1) {
+        int const x = __shfl_up_sync(0xffffffffu, incl, d);
+        if (l >= d) {
+          incl += x;
+        }
+      }
+      int above = incl - s;
+      if (above < need && need <= incl) {
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+          if (above + cnt[j] >= need) {
+            hist[256] = 255 - 8 * l - j;
+            hist[257] = above;
+            break;
+          }
+          above += cnt[j];
+        }
+      }
+    }
+    __syncthreads();
+    uint32_t prefix = hist[256];
+    int gt = hist[257];
+    need -= gt;
+    if (tid == 0) {
+      meta[0] = (int)prefix;
+      meta[1] = need;
+    }
+    if (tid < 256) {
+      hist[tid] = 0;
+    }
+    __syncthreads();
+  }
+  barrier();
+
+  {
+    uint32_t const hi = (uint32_t)meta[0];
+    for (int i = tid; i < nloc; i += 256) {
+      uint32_t const key = keys[i];
+      if ((key >> 8) == hi) {
+        atomicAdd(&hist[key & 0xFFu], 1);
+      }
+    }
+  }
+  barrier();
+
+  if (c == 0) {
+    int need = meta[1];
+    uint32_t prefix = (uint32_t)meta[0];
+    int gt0 = k - meta[1];
+    int const w = tid >> 5, l = tid & 31;
+    if (w == 0) {
+      int cnt[8], s = 0;
+#pragma unroll
+      for (int j = 0; j < 8; j++) {
+        cnt[j] = hist[255 - 8 * l - j];
+        s += cnt[j];
+      }
+      int incl = s;
+      for (int d = 1; d < 32; d <<= 1) {
+        int const x = __shfl_up_sync(0xffffffffu, incl, d);
+        if (l >= d) {
+          incl += x;
+        }
+      }
+      int above = incl - s;
+      if (above < need && need <= incl) {
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+          if (above + cnt[j] >= need) {
+            hist[256] = 255 - 8 * l - j;
+            hist[257] = above;
+            break;
+          }
+          above += cnt[j];
+        }
+      }
+    }
+    __syncthreads();
+    prefix = (prefix << 8) | (uint32_t)hist[256];
+    int gt = gt0 + hist[257];
+    if (tid == 0) {
+      meta[0] = (int)prefix;
+      meta[1] = gt;
+    }
+    __syncthreads();
+  }
+  barrier();
+
+  uint32_t const tk = (uint32_t)meta[0];
+  int const gt = meta[1];
+  int const eq = k - gt;
+
+  {
+    int ngt = 0, neq = 0;
+    for (int i = tid; i < nloc; i += 256) {
+      uint32_t const key = keys[i];
+      ngt += key > tk;
+      neq += key == tk;
+    }
+    for (int d = 16; d > 0; d >>= 1) {
+      ngt += __shfl_down_sync(0xffffffffu, ngt, d);
+      neq += __shfl_down_sync(0xffffffffu, neq, d);
+    }
+    if ((tid & 31) == 0) {
+      red[tid >> 5] = ngt;
+      red[8 + (tid >> 5)] = neq;
+    }
+    __syncthreads();
+    if (tid == 0) {
+      int sa = 0, sb = 0;
+      for (int w = 0; w < 8; w++) {
+        sa += red[w];
+        sb += red[8 + w];
+      }
+      cta_gt[c] = sa;
+      cta_eq[c] = sb;
+    }
+  }
+  barrier();
+
+  if (c == 0 && tid == 0) {
+    int run = 0;
+    for (int i = 0; i < CTAS; i++) {
+      cta_pg[i] = run;
+      run += cta_gt[i];
+    }
+    int eq_base = run;
+    run = 0;
+    for (int i = 0; i < CTAS; i++) {
+      hist[i] = eq_base + run;
+      run += cta_eq[i];
+    }
+  }
+  barrier();
+
+  int const gt_total = cta_pg[CTAS - 1] + cta_gt[CTAS - 1];
+  int const my_gt_off = cta_pg[c];
+  int const my_eq_prefix = hist[c] - gt_total;
+  {
+    int const per = (nloc + 255) / 256;
+    int const tlo = min(nloc, (int)tid * per), thi = min(nloc, tlo + per);
+    int lngt = 0, lneq = 0;
+    for (int i = tlo; i < thi; i++) {
+      uint32_t const key = keys[i];
+      lngt += key > tk;
+      lneq += key == tk;
+    }
+    int pg, pe;
+    it_scan2(lngt, lneq, pg, pe, red);
+    int o_gt = my_gt_off + pg;
+    int es = pe;
+    for (int i = tlo; i < thi; i++) {
+      uint32_t const key = keys[i];
+      int const gpos = lo + i;
+      if (key > tk) {
+        sel[o_gt++] = gpos;
+      } else if (key == tk) {
+        int const rank = my_eq_prefix + es;
+        es++;
+        if (rank < eq) {
+          sel[gt_total + rank] = gpos;
+        }
+      }
+    }
+  }
+  barrier();
+
+  if (c == 0) {
+    int *const out = idx + (size_t)t * KTOP;
+    for (int j = tid; j < KTOP; j += 256) {
+      out[j] = j < k ? sel[j] : -1;
+    }
+    __syncthreads();
+    if (tid == 0) {
+      cnt_add(done_cnt + t, 1);
+    }
+    if constexpr (CSRC) {
+        int const nb = (n + 7) / 8, kb = min(TOPB, nb);
+        uint16_t *const bkeys = keys;
+        int *const lhist = red;
+        for (int b = tid; b < nb; b += 256) {
+          uint32_t m = 0;
+          for (int i = 8 * b; i < min(8 * b + 8, n); i++) {
+            uint16_t raw = *reinterpret_cast<uint16_t const *>(sb + 2 * i);
+            m = max(m, it_key(raw));
+          }
+          bkeys[b] = (uint16_t)(b == (n - 1) / 8 ? IT_KEY_PINF : m);
+        }
+        __syncthreads();
+        unsigned char *const cb = cand + (size_t)t * (CAP / 8);
+        for (int b = tid; b < CAP / 8; b += 256) {
+          cb[b] = 0;
+        }
+        __syncthreads();
+        if (kb > 0) {
+          for (int i = tid; i < 258; i += 256) {
+            lhist[i] = 0;
+          }
+          __syncthreads();
+          uint32_t tk2;
+          int gt2;
+          it_select(bkeys, nb, kb, lhist, tk2, gt2);
+          it_compact(bkeys, nb, tk2, kb - gt2, lhist + 260, [&](int b, int) {
+            cb[b] = bkeys[b] != IT_KEY_NINF;
+          });
+        }
+        __syncthreads();
+    }
+  }
+  barrier(); // CTAS>1: CTA0 finished store/release; peers must not exit early
+}
+
+
+
 template <class SELF,
           class PARAMS,
           class BUF_SLOTS,
@@ -312,8 +630,8 @@ __device__ __forceinline__ void run_indexer_topk(Maps const &,
   constexpr int CAP = PARAMS::v[0], KTOP = PARAMS::v[1], R = PARAMS::v[2],
                 TOPB = PARAMS::v[4];
   constexpr bool CSRC = PARAMS::v[3] != 0;
-  static_assert(SELF::x == T && SELF::y == 1 && SELF::z == 1,
-                "indexer_topk: one task per token");
+  static_assert(SELF::x == T && SELF::y == IT_CTAS && SELF::z == 1,
+                "indexer_topk: grid (T, IT_CTAS, 1)");
   static_assert(SELF::buf < 0 && SELF::counter >= 0,
                 "indexer_topk: its output a graph tensor (compress_idx), a "
                 "counter per token");
@@ -325,17 +643,32 @@ __device__ __forceinline__ void run_indexer_topk(Maps const &,
   if constexpr (CSRC) {
     cand = buf_at<unsigned char>(g, slot_at<BUF_SLOTS, 2>());
   }
-  indexer_topk_task<CAP, KTOP, R, CSRC, TOPB>(
-      buf_at<__nv_bfloat16 const>(g, SC::buf),
-      buf_at<int const>(g, slot_at<BUF_SLOTS, 0>()),
-      buf_at<int>(g, slot_at<BUF_SLOTS, 1>()),
-      cand,
-      g.cnt + SC::counter,
-      SC::y,
-      g.cnt + SELF::counter,
-      tk.x,
-      L.sm,
-      warm STAGE_STAMP_ARG(L.stage_stamps));
+  if constexpr (IT_CTAS == 1) {
+    indexer_topk_task<CAP, KTOP, R, CSRC, TOPB>(
+        buf_at<__nv_bfloat16 const>(g, SC::buf),
+        buf_at<int const>(g, slot_at<BUF_SLOTS, 0>()),
+        buf_at<int>(g, slot_at<BUF_SLOTS, 1>()),
+        cand,
+        g.cnt + SC::counter,
+        SC::y,
+        g.cnt + SELF::counter,
+        tk.x,
+        L.sm,
+        warm STAGE_STAMP_ARG(L.stage_stamps));
+  } else {
+    static_assert(sizeof(BUF_SLOTS::v) / sizeof(int) > (CSRC ? 3 : 2) + 1,
+                  "indexer_topk: scratch slot when IT_CTAS > 1");
+    constexpr int SCR = CSRC ? 3 : 2;
+    int *scratch = buf_at<int>(g, slot_at<BUF_SLOTS, SCR>());
+    int *scratch_tok =
+        scratch + (size_t)tk.x * it_cta_scratch_ints(KTOP, IT_CTAS);
+    indexer_topk_task_n<CAP, KTOP, R, CSRC, TOPB, IT_CTAS>(
+        buf_at<__nv_bfloat16 const>(g, SC::buf),
+        buf_at<int const>(g, slot_at<BUF_SLOTS, 0>()),
+        buf_at<int>(g, slot_at<BUF_SLOTS, 1>()),
+        cand, scratch_tok, g.cnt + SC::counter, SC::y, g.cnt + SELF::counter,
+        tk.x, tk.y, L.sm, warm STAGE_STAMP_ARG(L.stage_stamps));
+  }
 }
 
 template <class SELF,
@@ -344,7 +677,12 @@ template <class SELF,
           class MAP_SLOTS,
           class... IN>
 constexpr int smem_indexer_topk() {
-  return it_smem(PARAMS::v[0], PARAMS::v[1]);
+  if constexpr (IT_CTAS == 1) {
+    return it_smem(PARAMS::v[0], PARAMS::v[1]);
+  } else {
+    int const chunk = (PARAMS::v[0] + IT_CTAS - 1) / IT_CTAS;
+    return ((chunk + 15) / 16 * 16) * 2 + (260 + 16) * 4;
+  }
 }
 
 } // namespace static_mk

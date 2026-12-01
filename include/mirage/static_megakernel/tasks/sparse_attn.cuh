@@ -52,10 +52,26 @@ constexpr int SA_HPT = 16;      // heads per task: the MMA's M
 // the heads a task really has: H when TP8 leaves 8 (H < 16), else the tile's 16. The MMA's M stays 16 rows: the rows
 // [SA_HL, 16) are loaded as 0 (q) and their outputs are dropped, which costs nothing at bs = 1 (0.3 TFLOP/s of a 16-row
 // MMA is far below what the window's 128 keys need) and keeps every tile, stride and buffer this header's 16-row layouts.
+// SA_HEAD_TASK: the heads one task covers, at most SA_HPT (16). Below the tile's 16 rows, the rows
+// [SA_HL, 16) are loaded as 0 and their outputs are dropped - the header's own layout, which keeps every
+// stride and buffer. A head's S, softmax and P V are independent of every other head's, so a smaller task
+// covers the same bits for the heads it keeps; it only spreads one node over more CTAs. The node's grid y
+// is H / SA_HL (static_megakernel.py) and its output, o_q and scale writes are already indexed by
+// g * SA_HL + r, guarded by r < SA_HL.
+#ifndef SA_HEAD_TASK
+#define SA_HEAD_TASK 16
+#endif
+static_assert(SA_HEAD_TASK == 16 || SA_HEAD_TASK == 8 || SA_HEAD_TASK == 4 || SA_HEAD_TASK == 2 ||
+                  SA_HEAD_TASK == 1,
+              "sparse_attn: SA_HEAD_TASK a power of two, at most 16");
 template <int H>
-constexpr int SA_HL = H < SA_HPT ? H : SA_HPT;
-static_assert(SA_HL<8> == 8 && SA_HL<16> == 16 && SA_HL<64> == 16 && SA_HL<8> % 8 == 0,
-              "sparse_attn: 8 heads (TP8) or a multiple of 16 (TP1/2/4)");
+constexpr int SA_HL = H < (SA_HEAD_TASK < SA_HPT ? SA_HEAD_TASK : SA_HPT)
+                          ? H
+                          : (SA_HEAD_TASK < SA_HPT ? SA_HEAD_TASK : SA_HPT);
+static_assert(SA_HL<16> == (SA_HEAD_TASK < 16 ? SA_HEAD_TASK : 16) &&
+                  SA_HL<64> == (SA_HEAD_TASK < 16 ? SA_HEAD_TASK : 16),
+              "sparse_attn: 16 or 64 heads: the tile's SA_HEAD_TASK rows");
+static_assert(SA_HPT % SA_HEAD_TASK == 0, "sparse_attn: the tile's rows a multiple of the task's heads");
 constexpr int SA_QLD = 512 + 8; // bf16 row stride of q and K (1040 B: an
                                 // ldmatrix's 8 rows on distinct banks)
 constexpr int SA_PLD = 128 + 8; // P's bf16 row stride
@@ -1512,7 +1528,7 @@ __device__ __forceinline__ void run_sparse_attn(Maps const &,
   constexpr int NS = SELF::z;
   static_assert(SELF::x == T && SELF::y * SA_HL<H> == H &&
                     (NS == 1 || (NC > 0 && NS == 1 + NC / 128)),
-                "sparse_attn: grid (T, H / HL) or (T, H / HL, 1 + NC / 128), HL = min(H, 16)");
+                "sparse_attn: grid (T, H / HL) or (T, H / HL, 1 + NC / 128), HL = min(H, SA_HEAD_TASK, 16)");
   unsigned char const *ccache = nullptr;
   int const *cidx = nullptr, *cpages = nullptr;
   __nv_bfloat16 *kbf = nullptr;

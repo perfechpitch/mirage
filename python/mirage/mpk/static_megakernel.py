@@ -33,10 +33,21 @@ MAX_BUFS, MAX_MAPS, NODE_COUNTER_LINES, RING_STAGES = 24, 32, 16, 5   # RING_STA
 EXCHANGE_GENERATIONS = 3
 
 
+def _flag_int(name: str, default: int, env: str = "DSV41_STATIC_FLAGS") -> int:
+    """-D<name>=<int> in the layer build's flags (DSV41_STATIC_FLAGS, dsv41_static_layer.py), or `default`. The Python
+    mirror of a C++ task constant has to read the value the compile gets, or the grid and the kernel disagree (and
+    the generated static_asserts in the task headers catch it)."""
+    for tok in os.environ.get(env, "").split():
+        if tok.startswith("-D" + name + "="):
+            return int(tok.split("=", 1)[1])
+    return default
+
+
 def ring_stages(tokens: int) -> int:
     """The GEMM weight ring's stages (config.cuh SMAX) at T tokens: 5, 4 at T = 32, 3 at T = 64 (the activation's T x 256 B
-    a stage)."""
-    return 5 if tokens <= 16 else 4 if tokens == 32 else 3
+    a stage). STATIC_RING_STAGES_T16 overrides the T <= 16 depth on the C++ side, so the mirror follows it here."""
+    t16 = int(os.environ.get("STATIC_RING_STAGES_T16", "5"))
+    return t16 if tokens <= 16 else 4 if tokens == 32 else 3
 COMBINE = {"slots": 0, "add": 1, "store": 2, "store_bf16": 3}
 SF_CHUNK = 512   # one MX scale chunk (config.cuh): 128 rows x 4 B
 MAX_SUM_PARTS = 14   # the most K parts sum_send adds (tasks/sum_send.cuh)
@@ -873,7 +884,9 @@ class StaticMegakernel(PersistentKernel):
                      freqs=(freqs, float32), attn_sink=(attn_sink, float32),
                      output=(output, bfloat16 if output_bf16 else uint8))
         D, W, RD = N // H, window_cache.dim(1), 2 * freqs.dim(1)
-        HL = min(H, 16)   # heads per task: the MMA tile's 16 rows, of which H may be 8 (TP8; sparse_attn.cuh SA_HL)
+        # heads per task: the MMA tile's 16 rows, of which H may be 8 (TP8), cut further by SA_HEAD_TASK
+        # (sparse_attn.cuh SA_HL) so one node covers H / HL CTAs.
+        HL = min(H, 16, _flag_int("SA_HEAD_TASK", 16))
         assert q.num_dims == 2 and N == H * D and H % HL == 0 and attn_sink.num_dims == 1
         assert D == 512 and W == 128 and RD == 64   # tasks/sparse_attn.cuh: 8 warps of 64 columns, of 16 window positions
         assert window_cache.num_dims == 3 and (window_cache.dim(0), window_cache.dim(2)) == (T, D + D // 32)
@@ -1169,10 +1182,22 @@ class StaticMegakernel(PersistentKernel):
             self._dtypes("indexer_topk_layer", candidates_out=(candidates_out, uint8))
             assert candidates_out.num_dims == 2 and (candidates_out.dim(0), candidates_out.dim(1)) == (T, CAP // 8)
             slots.append(self._tensor_slot(candidates_out))
-        self._add_node("indexer_topk", (T, 1, 1), block_dim, [scores, positions, output],
+        CTAS = _flag_int("IT_CTAS", 1)
+        if CTAS > 1:
+            # scratch: per-token hist + cta counts + sel (tasks/indexer_topk.cuh it_cta_scratch_bytes)
+            # host.cuh resets are uint4 stores: bytes must be a multiple of 16
+            nbytes = T * (258 + 3 * CTAS + KTOP + 4) * 4
+            nbytes = (nbytes + 15) // 16 * 16
+            slots.append(self._scratch(
+                "indexer_topk.scratch",
+                nbytes,
+                reset=0x00,
+            ))
+        self._add_node("indexer_topk", (T, CTAS, 1), block_dim, [scores, positions, output],
                        [(0, -1, -1), (0, -1, -1), (0, -1, -1)],
                        [CAP, KTOP, ratio, int(candidates_out is not None), top_blocks], counters=T, buf_slots=slots,
-                       dry=True)   # its first task on an SM runs the select and the compaction once on stand-ins first
+                       concurrent_along_axis=(1 if CTAS > 1 else None),
+                       dry=True)   # IT_CTAS>1: hand_plan topk_first co-locates CTAs so dry barrier joins
 
     def compressor_layer(
         self,
@@ -2245,10 +2270,15 @@ class StaticMegakernel(PersistentKernel):
             ([self._tensor_slot(kv)] if ten else []) + \
             ([self._tensor_slot(pre), self._tensor_slot(gamma), self._tensor_slot(x)] if x is not None else [])
         if gen is not None:   # (FINDINGS 12.59.6) the 3-generation kv: the reader's generation, read on the device
-            assert ten and x is None, "engram_gate_layer: gen is the tensor-kv path without NX (params 6/7)"
+            assert ten, "engram_gate_layer: gen needs tensor-kv (TEN)"
             self._dtypes("engram_gate_layer", gen=(gen, int32))
-            # params 6/7 are NX's (flag, norm_eps): the gen flag/slot go to 8/9, with 6/7 zeroed
-            params += [0, 0, 1, len(slots)]
+            # params 6/7 = NX (flag, norm_eps); params 8/9 = gen (flag, slot).
+            # engram_gate.cuh reads both: NX via PARAMS[6/7], gen via PARAMS[8/9].
+            # When NX is absent, pad 6/7 with zeros so gen stays at 8/9.
+            if x is None:
+                params += [0, 0, 1, len(slots)]
+            else:
+                params += [1, len(slots)]
             slots += [self._tensor_slot(gen)]
         self._add_node("engram_gate", (HC, T, 1), block_dim, [kv, streams, weight, output],
                        [(-1, -1, -1), (-1, -1, -1), (-1, -1, -1), (1, 0, -1)],
@@ -2405,14 +2435,16 @@ class StaticMegakernel(PersistentKernel):
 
     # ---- the generated layer (static_schedule.py) ----
     def compile_static(self, schedule_paths, gpu_tensors=None, out_dir=None, extra_flags=None, profile=False, device=0,
-                       rank=None, exchange=None):
+                       rank=None, exchange=None, defer=False):
         """Build the graph as it is now, one schedule.json per GPU (static_schedule.compile_static); profile: the timing build
         (per-task start / end stamps, static_harness.Harness.task_times); device: the CUDA device of GPU 0. rank / exchange:
         GPU `rank` alone in this process with the caller's exchange region (multicast address, local address[, every rank's
-        address]), e.g. one TP rank of a serving framework (exchange_region_bytes)."""
+        address]), e.g. one TP rank of a serving framework (exchange_region_bytes).
+        defer: only write the .cu and queue the nvcc; returns a static_schedule.DeferredStatic that
+        static_schedule.finish_static() turns into the StaticKernel once the whole chain is queued."""
         from .static_schedule import compile_static
         return compile_static(self, schedule_paths, gpu_tensors, out_dir, extra_flags=extra_flags, profile=profile,
-                              device=device, rank=rank, exchange=exchange)
+                              device=device, rank=rank, exchange=exchange, defer=defer)
 
     def exchange_region_bytes(self) -> int:
         """The exchange region a rank-alone build needs from its caller (compile_static rank / exchange): every

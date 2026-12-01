@@ -196,24 +196,30 @@ def build_graph(mpk: StaticMegakernel, w: dict, variant: str, ratio: int, csrc: 
                                candidates_out=a("candidates") if csrc else None)
     if compressed:
         cx = {"compress_cache": a("compress_cache"), "compress_idx": a("compress_idx"), "compress_pages": a("compress_pages")}
-    # wo_a in bf16 (SGLang's path whenever the checkpoint's wo_a scales are not 128 x 128 blocks -- wo_a_fp8_gemm_enabled
-    # dequantizes wo_a to bf16 at load -- so o is NOT act_quant'ed there). Grouped wo_a (G > 1, TP4 and below) still uses
-    # the fp8 node: gemm_tile has no groups.
-    wo_a_bf16 = w["wo_a_weight"].dtype == torch.bfloat16 and G == 1
-    o_q = nt((T, NQ), bfloat16 if wo_a_bf16 else uint8, "o_q")
-    mpk.sparse_attn_layer(q=wq_b_part, window_cache=a("window_cache"), positions=pos, freqs=freqs, attn_sink=a("attn_sink"),
-                          output=o_q, window_rows=a("window_rows"), output_bf16=wo_a_bf16, **cx)   # q from wq_b's K parts (its RoPE done there)
-    wo_a_part = nt((T, G * OL), float32, "wo_a_part")
-    if wo_a_bf16:
-        mpk.gemm_tile_layer(input=o_q, weight=a("wo_a_weight"), output=wo_a_part)
-    else:
-        mpk.gemm_fp8_tile_layer(input=o_q, weight=a("wo_a_weight"), weight_scales=a("wo_a_scales"), output=wo_a_part, groups=G)
+    # DSV41_SA_FLASHMLA=1: stop before sparse_attn. Host runs FlashMLA + mega fused_rope_wo_a
+    # (MXFP8 FlashInfer layout) + mxfp8_ll wo_b; static kernel only keeps projections + hc_coef.
+    # Fused codes/scales are NOT mirage oa_q/zq_bytes — do not feed gemm_fp8_tile (FINDINGS 12.62.95).
+    SA_FLASHMLA_OQ = os.environ.get("DSV41_SA_FLASHMLA_OQ", "0") != "0"
+    SA_FLASHMLA = os.environ.get("DSV41_SA_FLASHMLA", "0") != "0" or SA_FLASHMLA_OQ
     # DSV41_WO_B_LL=1 (B=1, TP8): no static wo_b / in-kernel attn post. Host runs
-    # FlashInfer mxfp8_ll on summed wo_a_part, then AR+mHC (e2e HOP).
-    WO_B_LL = os.environ.get("DSV41_WO_B_LL", "0") != "0"
-    if WO_B_LL:
+    # FlashInfer mxfp8_ll on summed wo_a_part (or SA_FLASHMLA fused MXFP8), then AR+mHC.
+    # SA_FLASHMLA_OQ keeps mirage wo_a/wo_b in attn_tail — do not force WO_B_LL.
+    WO_B_LL = (os.environ.get("DSV41_WO_B_LL", "0") != "0" or SA_FLASHMLA) and not SA_FLASHMLA_OQ
+    if not SA_FLASHMLA:
+        # wo_a dtype follows the loaded weight (checkpoint e4m3 by default; DSV41_WO_A_BF16=1 -> bf16).
+        # bf16: o stays bf16, gemm_tile. e4m3: sparse_attn writes oa-style o_q, gemm_fp8_tile (groups=G).
+        wo_a_bf16 = w["wo_a_weight"].dtype == torch.bfloat16 and G == 1
+        o_q = nt((T, NQ), bfloat16 if wo_a_bf16 else uint8, "o_q")
+        mpk.sparse_attn_layer(q=wq_b_part, window_cache=a("window_cache"), positions=pos, freqs=freqs, attn_sink=a("attn_sink"),
+                              output=o_q, window_rows=a("window_rows"), output_bf16=wo_a_bf16, **cx)   # q from wq_b's K parts (its RoPE done there)
+        wo_a_part = nt((T, G * OL), float32, "wo_a_part")
+        if wo_a_bf16:
+            mpk.gemm_tile_layer(input=o_q, weight=a("wo_a_weight"), output=wo_a_part)
+        else:
+            mpk.gemm_fp8_tile_layer(input=o_q, weight=a("wo_a_weight"), weight_scales=a("wo_a_scales"), output=wo_a_part, groups=G)
+    if WO_B_LL or SA_FLASHMLA_OQ:
         if "streams" not in w or "h_comb" in w:
-            raise ValueError("DSV41_WO_B_LL: needs mHC streams path without h_comb stats-only mode")
+            raise ValueError("DSV41_WO_B_LL/OQ: needs mHC streams path without h_comb stats-only mode")
         mb = getattr(mpk, "max_bufs", 24)
         mpk.max_bufs = 64
         mix = mpk.new_tensor(dims=(T, 128), dtype=float32, name="hc_mix")
@@ -282,6 +288,113 @@ def build_graph(mpk: StaticMegakernel, w: dict, variant: str, ratio: int, csrc: 
         mpk.max_bufs = max(mb, len(mpk._bufs))
 
 
+
+
+
+def build_attn_tail_graph(mpk, w: dict, heads: int):
+    """External o_q (host FlashMLA bf16 [T,H*D]) -> wo_a -> wo_b -> AR+mHC.
+
+    Replaces sparse_attn inside the static attn without FlashInfer MXFP8 (FINDINGS 12.62.105).
+    """
+    from mirage.mpk.static_megakernel import float32, bfloat16, uint8, zq_bytes
+    mpk.poll_ns = int(os.environ.get("DSV41_POLL_NS", "0"))
+    mpk.max_bufs = 64
+    t = {}
+    def a(k):
+        if k in t:
+            return t[k]
+        t[k] = mpk.attach_input(torch_tensor=w[k], name=k)
+        return t[k]
+    nt = lambda dims, dtype, name: mpk.new_tensor(dims=dims, dtype=dtype, name=name)
+    G = heads // 8
+    NQ = heads * D
+    # OL is module const 1024 (o_lora_rank), not HID//G
+    assert "o_q" in w and w["o_q"].dtype == torch.bfloat16
+    o_q = a("o_q")
+    wo_a_part = nt((T, G * OL), float32, "wo_a_part")
+    assert w["wo_a_weight"].dtype == torch.bfloat16 and G == 1
+    mpk.gemm_tile_layer(input=o_q, weight=a("wo_a_weight"), output=wo_a_part)
+    fused = True
+    if fused:
+        oa_q = wo_a_part
+        w.setdefault("oa_q", torch.zeros(zq_bytes(T, G * OL), dtype=torch.uint8, device=w["o_q"].device))
+    else:
+        oa_q = nt((T, G * OL), uint8, "oa_q")
+        mpk.act_quant_layer(input=wo_a_part, output=oa_q)
+    wo_b_part = nt((T, HID), float32, "wo_b_part")
+    mpk.gemm_fp8_tile_layer(input=oa_q, weight=a("wo_b_weight"), weight_scales=a("wo_b_scales"),
+                            output=wo_b_part, tap=a("oa_q") if fused else None)
+    sent = nt((mpk.num_gpus * T, HID), bfloat16, "y_sent")
+    mpk.sum_store_layer(input=wo_b_part, output=None, sent=sent, external=False)
+    mpk.dsv41_mhc_nodes(a, w, sent)
+
+
+def build_attn_tail(ws: list, heads: int, out: str, extra_flags: list = None, device: int = 0,
+                    num_gpus: int = None, rank: int = None, exchange_pool=None, profile: bool = False):
+    """Compile attn_tail megakernel (external o_q -> wo_a -> wo_b -> mHC)."""
+    from mirage.mpk import compiler, plan_gen
+    from mirage.mpk.static_megakernel import ring_stages
+    gpus, w = num_gpus or len(ws), ws[0]
+    sms = torch.cuda.get_device_properties(0).multi_processor_count - int(
+        os.environ.get("STATIC_FREE_SMS_ATTN", 0))
+    mpk = StaticMegakernel(num_gpus=gpus, num_sms=sms)
+    build_attn_tail_graph(mpk, w, heads)
+    nodes = compiler.graph_nodes(mpk)
+    names = {n.graph_idx: (compiler.tname(mpk, n.outputs[0]) if n.outputs else n.name) for n in nodes}
+    G = heads // 8
+    wap = min(4, max(2, heads * D // 2048))
+    wbp = int(os.environ["WO_B_PARTS"]) if os.environ.get("WO_B_PARTS") else min(4, max(2, G * OL // 512))
+    grids = {}
+    for n in nodes:
+        nm = names[n.graph_idx]
+        if n.name == "sum_store":
+            grids[n.graph_idx] = (HID // 128, 1, 1)
+        elif n.name == "hc_coef":
+            grids[n.graph_idx] = (T, 1, 1)
+        elif n.name == "hc_post_combine":
+            grids[n.graph_idx] = (int(os.environ.get("HC_PARTS", 4)), T, 1)
+        elif nm == "wo_a_part":
+            grids[n.graph_idx] = (G * OL // 128, wap, 1)
+        elif nm == "hc_mix":
+            grids[n.graph_idx] = (1, 32, 1)
+        elif nm == "wo_b_part":
+            grids[n.graph_idx] = (HID // 128, wbp, 1)
+        else:
+            grids[n.graph_idx] = tuple(n.grid)
+    p = plan_gen.round_robin_plan(mpk, grids)
+    paths, info = compiler.compile_plan(mpk, p, os.path.join(out, "schedules"))
+    nodes = compiler.graph_nodes(mpk)
+    nb = any("STATIC_NO_START_BARRIER" in f for f in (extra_flags or []))
+
+    def given(n):
+        if n.info["out_buffer"] is None or n.info["exchange"]:
+            return False
+        fill = n.info["out_buffer"](n)
+        if nb and fill[1] >= 0 and not fill[2]:
+            return False
+        return True
+
+    bufs = []
+    for wg in ws:
+        bg = {}
+        for n in nodes:
+            if not n.outputs or n.info.get("out_buffer") is None:
+                continue
+            nm = compiler.tname(mpk, n.outputs[0])
+            if given(n):
+                bg[nm] = torch.zeros(n.info["out_buffer"](n)[0], dtype=torch.uint8,
+                                     device=wg["o_q"].device)
+        bufs.append(bg)
+
+    sk = mpk.compile_static(
+        paths, gpu_tensors=[{**bg, **wg} for wg, bg in zip(ws, bufs)],
+        out_dir=os.path.join(out, "build"), extra_flags=extra_flags, profile=profile,
+        device=device,
+        **({} if rank is None else {"rank": rank,
+                                    "exchange": exchange_pool.take(mpk.exchange_region_bytes())}))
+    for wg in ws:
+        torch.cuda.synchronize(wg["o_q"].device)
+    return sk, bufs, dict(info, paths=paths, mpk=mpk, plan=p)
 
 
 def build_attn_post_graph(mpk, w: dict):
@@ -386,6 +499,8 @@ def hand_grids(heads: int, cap: int, cmp_rows: int = 0) -> dict:
     wap = min(4, max(2, heads * D // 2048))
     # WO_B_PARTS: force K-part count (B26: 1 = full K=1024/task on TP8, fewer critical-SM waves)
     wbp = int(os.environ["WO_B_PARTS"]) if os.environ.get("WO_B_PARTS") else min(4, max(2, G * OL // 512))
+    from mirage.mpk.static_megakernel import _flag_int
+    it_ctas = _flag_int("IT_CTAS", 1)
     return {"x_q": (T, 2, 1), "wq_a_part": (QL // 128, 4, 1), "qr_q": (T, 1, 1), "wq_b_part": (heads * D // 128, 1, 1),
             "wkv_part": (D // 128, wkvp, 1),
             "window_cache": (T, 1, 1), "o_q": (T, max(1, heads // 16), 1),
@@ -393,7 +508,7 @@ def hand_grids(heads: int, cap: int, cmp_rows: int = 0) -> dict:
             "oa_q": (T, max(1, G * OL // 2048), 1),
             "wo_b_part": (HID // 128, wbp, 1), "y": (HID // 128, 1, 1), "y_sent": (HID // 128, 1, 1), "cmp_part": (max(cmp_rows, 128) // 128, 4, 1), "latent": (T, 1, 1),
             "compress_cache": (T, 1, 1), "wk_part": (1, 1, 1), "index_k": (T, 1, 1), "iq_part": (4096 // 128, 1, 1),
-            "q_idx": (T, 1, 1), "wp_part": (1, 4, 1), "compress_idx": (T, 1, 1)}
+            "q_idx": (T, 1, 1), "wp_part": (1, 4, 1), "compress_idx": (T, it_ctas, 1)}
 
 
 # the nodes before sparse_attn, in the order the hand plan deals them (a topological order: the window's kv chain and the
@@ -417,8 +532,13 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
     # DSV41_NO_ATTN_POST: the local-only sum_store has no graph output; it reuses y_sent's grid (same shape).
     names = {n.graph_idx: (compiler.tname(mpk, n.outputs[0]) if n.outputs else "y_sent") for n in nodes}
     grid = hand_grids(heads, cap, cmp_rows)
-    grid["o_q"] = next(n.grid for n in nodes if n.name == "sparse_attn")   # (T, heads / 16, 1 or a task per pair: the layer's)
+    _sa_node = next((n for n in nodes if n.name == "sparse_attn"), None)
+    if _sa_node is not None:
+        grid["o_q"] = _sa_node.grid   # (T, heads / 16, 1 or a task per pair: the layer's)
     grid["scores"] = next((n.grid for n in nodes if n.name == "indexer_score"), None)   # (T, score_chunks: the layer's)
+    _itk = next((n for n in nodes if n.name == "indexer_topk"), None)
+    if _itk is not None:
+        grid["compress_idx"] = _itk.grid   # (T, IT_CTAS, 1)
     grid.update({names[n.graph_idx]: n.grid for n in nodes if n.name in ("hc_coef", "hc_post_combine")})
     grid["hc_mix"] = (1, 32, 1)   # the mixes as a gemm_tile: K 20480 in 32 parts of 5 K tiles
     egn = ("eg_q", "eg_part", "eg_kv")   # (11-20, DSV41_ENGRAM=2) Engram's kv nodes (moe_demo.engram_kv_nodes)
@@ -439,13 +559,16 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
     # T > 8 (11-21): a node whose tasks of one token run at once along x (the post with the next input, the Engram gate)
     # token by token, so that a token's tasks land on different SMs (as moe_demo.hand_plan)
     conc = {n.graph_idx for n in nodes if n.info.get("concurrent_along_axis") == 0} if T > 8 else set()
+    # IT_CTAS>1: indexer_topk CTAs must co-reside (scratch barrier); sort by y so plan deals them as a wave
+    conc |= {n.graph_idx for n in nodes if n.info.get("concurrent_along_axis") == 1}
     tasks = [(idx, (x, y, z)) for idx in sorted(grids) for x in range(grids[idx][0]) for y in range(grids[idx][1])
              for z in range(grids[idx][2])]
     tasks = sorted(tasks, key=lambda tk: (tk[0], tk[1][1], tk[1][0], tk[1][2]) if tk[0] in conc else (tk[0],) + tk[1])
     sa = next((idx for idx, name in names.items() if name == "o_q"), None)
     if sa is None:
-        raise ValueError(f"hand_plan: no sparse_attn node (its output named o_q); the graph's tensors: {sorted(names.values())}; "
-                         f"nodes: {[(n.name, [compiler.tname(mpk, t) for t in n.outputs]) for n in nodes]}")
+        # DSV41_SA_FLASHMLA: no sparse_attn; round-robin the projection + hc_coef graph.
+        from mirage.mpk import plan_gen
+        return plan_gen.round_robin_plan(mpk, grids)
     own = [tk for tk in tasks if tk[0] == sa]
     before = sorted((tk for tk in tasks if tk[0] < sa), key=lambda tk: BEFORE.index(names[tk[0]]))
     mix = [tk for tk in tasks if names[tk[0]] == "hc_mix"]

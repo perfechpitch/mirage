@@ -39,3 +39,12 @@ def wo_b_ll(act_bf16: torch.Tensor, w_q: torch.Tensor, w_s: torch.Tensor,
     mx = _mxfp8()
     a_q, a_s = mx.quantize(act_bf16.contiguous())
     return mx.linear(a_q, a_s, w_q, w_s, out=out)
+
+
+def wo_b_ll_mxfp8(a_q: torch.Tensor, a_s: torch.Tensor, w_q: torch.Tensor, w_s: torch.Tensor,
+                  out: Optional[torch.Tensor] = None) -> torch.Tensor:
+    """Pre-quantized act (fused_rope_wo_a FlashInfer layout) -> bf16 [M,N]."""
+    mx = _mxfp8()
+    if a_q.dtype == torch.float8_e4m3fn:
+        a_q = a_q.view(torch.uint8)
+    return mx.linear(a_q, a_s, w_q, w_s, out=out)

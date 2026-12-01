@@ -39,6 +39,11 @@
 // 0..191), x_q's scale chunks move past the h_q scales (TM_ZQ); the epilogues
 // drain T columns.
 #pragma once
+// SWIGLU_SWITCH_POLL_EARLY: poll the routing pairs concurrently with the phase switch's x_q scale-chunk TMA
+// (they are independent round trips; see phase_switch). 1 = overlap, 0 = the original serial order.
+#ifndef SWIGLU_SWITCH_POLL_EARLY
+#define SWIGLU_SWITCH_POLL_EARLY 0
+#endif
 #include "../core.cuh"
 #include "act_quant.cuh"   // x_q's layout, xq_exponent, bf16r
 #include "moe_experts.cuh" // ExpertSlots, QueueEntry, table_poll, build_table
@@ -284,10 +289,31 @@ __device__ __forceinline__ void run_dynamic(G const &g,
   // 2-tile entries, the last t1 = min(the tiles after the first ~4/5 of the
   // slots, NSM) in 1-tile entries
   int const n_live = s_ints[1], n13 = n_live * MT13, n2 = n_live * OT2;
+#if defined(STATIC_SWIGLU_FINE) && STATIC_SWIGLU_FINE
+  // (DSV41) Every W2 entry carries ONE output tile: the tail's scheduling
+  // quantum drops from 2 tiles (~2 x 19 us) to 1 (~19 us). The set of tiles
+  // and their per-slot order are unchanged, so the result is bit-identical;
+  // only how the queue cuts the claim decides which SM takes which tile.
+  int const n4 = 0, t1 = n2, off1 = 0, n2e = 0;
+#elif defined(STATIC_SWIGLU_COARSE) && STATIC_SWIGLU_COARSE > 2
+  // (DSV41) Fewer, fatter claims: B42 showed 2-tile entries beat 1-tile by
+  // 40 us, so one claim's barrier round trip is expensive. Same tiles, same
+  // per-slot order -> bit-identical; only the queue's granularity changes.
+  constexpr int CB = STATIC_SWIGLU_COARSE;
+  int const nfull = (n2 / CB) * CB, n2e = nfull / CB, off1 = nfull,
+            t1 = n2 - nfull;
+#else
   int const n4 = ((n2 * 4 / 5) / OT2) * OT2,
             t1 = (n2 - n4 < NSM) ? n2 - n4 : NSM, off1 = n2 - t1,
             n2e = (off1 + 1) / 2;
+#endif
   int const nentries = n13 + n2e + t1;
+#if defined(STATIC_SWIGLU_DEBUG) && STATIC_SWIGLU_DEBUG
+  if (threadIdx.x == 0 && blockIdx.x == 0)
+    printf("[swiglu] sm=%d LAT=%d OT2=%d MT13=%d IRP=%d n_live=%d n13=%d n2=%d "
+           "nentries=%d\n", (int)blockIdx.x, LAT, OT2, MT13, IRP, n_live, n13,
+           n2, nentries);
+#endif
   float *acc_s = reinterpret_cast<float *>(rt_sm() + Smem<RES>::OFF_ACC);
   auto entry_of = [&](int idx, QueueEntry &e) {
     if (idx < n13) {
@@ -295,10 +321,18 @@ __device__ __forceinline__ void run_dynamic(G const &g,
       e.a = idx / MT13;
       e.b = idx % MT13;
     } else if (idx < n13 + n2e) {
+#if defined(STATIC_SWIGLU_COARSE) && STATIC_SWIGLU_COARSE > 2
+      constexpr int CB = STATIC_SWIGLU_COARSE;
+      int const i0 = CB * (idx - n13);
+      e.kind = QE_W2;
+      e.a = i0;
+      e.b = (off1 - i0 < CB) ? off1 - i0 : CB;
+#else
       int const i0 = 2 * (idx - n13);
       e.kind = QE_W2;
       e.a = i0;
       e.b = (off1 - i0 < 2) ? off1 - i0 : 2;
+#endif
     } else if (idx < nentries) {
       e.kind = QE_W2;
       e.a = off1 + (idx - n13 - n2e);
@@ -586,6 +620,17 @@ __device__ __forceinline__ void phase_switch(unsigned long long const *pairs,
     mbar_expect(rt.misc0, KT_LAT * SF_CHUNK);
     tma3(&maps.m[RES::ZQ_SF], rt.misc0, base + OFF_ZQ_SF, 0, 0, 0, EVICT_LAST);
   }
+#if SWIGLU_SWITCH_POLL_EARLY
+  // (B60) The routing pairs and x_q's scale chunks are two independent global round trips, and the poll used to
+  // wait behind the TMA's completion. Warps 2..5 do not touch the scale chunks, so they poll while it is in
+  // flight; the poll's results are consumed after this function's closing barrier, so the order is immaterial.
+  // Bit-exact: it moves a wait, it does not change a value.
+  if (warp >= 2 && warp <= 5) {
+    for (int i = threadIdx.x - 64; i < RES::NPAIR; i += 128) {
+      table_poll<RES>(pairs, i);
+    }
+  }
+#endif
   mbar_wait(rt.misc0, 0);
   fence_after();
   if (warp == 1 && lane == 0) {
@@ -594,11 +639,13 @@ __device__ __forceinline__ void phase_switch(unsigned long long const *pairs,
     }
     tc_commit(rt.misc0 + 16);
   }
+#if !SWIGLU_SWITCH_POLL_EARLY
   if (warp >= 2 && warp <= 5) { // one pair per epilogue thread (more: in turn)
     for (int i = threadIdx.x - 64; i < RES::NPAIR; i += 128) {
       table_poll<RES>(pairs, i);
     }
   }
+#endif
   mbar_wait(rt.misc0 + 16, 0);
   fence_after();
   __syncthreads();
@@ -665,6 +712,10 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
                 "swiglu_moe_experts: x_q, act_quant's node buffer");
   using RES = SwigluSlotsOf<SELF, PARAMS, BUF_SLOTS, MAP_SLOTS, XQ, PAIRS>;
   int const sm_id = L.sm_id;
+#if defined(STATIC_SWIGLU_PHASE) && STATIC_SWIGLU_PHASE
+  unsigned long long ph[6] = {0, 0, 0, 0, 0, 0};
+  if (threadIdx.x == 0) ph[0] = gtime(); // entry
+#endif
   __syncthreads(); // every warp is done with the placed tiles
   uint32_t pre_idx = 0;
   if (threadIdx.x == 0) {
@@ -675,6 +726,9 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
   }
   if (threadIdx.x == 0) { // x_q: all act_quant tasks (acquire)
     cnt_wait(g.cnt + XQ::counter, XQ::x * XQ::y * XQ::z);
+#if defined(STATIC_SWIGLU_PHASE) && STATIC_SWIGLU_PHASE
+    ph[1] = gtime(); // x_q ready
+#endif
     // Descriptor cache: W13 + W2 maps before phase_switch / first TMA (was only
     // on the first W2 queue entry, after W13 work had already started).
     prefetch_tmap(&maps.m[RES::W13]);
@@ -715,6 +769,9 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
         L.gi1);
     L.ring_relaid = true;
   }
+#if defined(STATIC_SWIGLU_PHASE) && STATIC_SWIGLU_PHASE
+  if (threadIdx.x == 0) ph[2] = gtime(); // phase switch done
+#endif
 #if defined(STATIC_TIMING_BUILD) && defined(MOE_FRONT_STAMPS)
   // (measurement only, 11-18) this task's 2 stage stamps: the phase switch done
   // (the routing pairs in shared memory) and the table built, instead of the
@@ -724,6 +781,9 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
   }
 #endif
   build_table<RES>();
+#if defined(STATIC_SWIGLU_PHASE) && STATIC_SWIGLU_PHASE
+  if (threadIdx.x == 0) ph[3] = gtime(); // table built
+#endif
 #if defined(STATIC_TIMING_BUILD) && defined(MOE_FRONT_STAMPS)
   if (threadIdx.x == 0 && L.stage_stamps) {
     L.stage_stamps[1] = gtime();
@@ -748,6 +808,16 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
 #undef MOE_RD_STAMPS
   if (threadIdx.x == 0) {
     g.stamps[sm_id * NSTAMP + STAMP_TASK1] = gtime();
+#if defined(STATIC_SWIGLU_PHASE) && STATIC_SWIGLU_PHASE
+    ph[4] = gtime(); // MMA + epilogue done
+    // (B66) STATIC_SWIGLU_PHASE=2: every SM prints, so the per-SM split is available and the work-only
+    // lower bound (sum(run_dynamic)/NSM) can be told apart from the busy figure that also counts wait_xq.
+    // The print happens after ph[] is taken, so the measured values are unaffected.
+    if (STATIC_SWIGLU_PHASE >= 2 || sm_id < 8)
+      printf("[swigluph] sm=%d wait_xq=%llu switch=%llu table=%llu mma=%llu "
+             "total=%llu (ns)\n", sm_id, ph[1] - ph[0], ph[2] - ph[1],
+             ph[3] - ph[2], ph[4] - ph[3], ph[4] - ph[0]);
+#endif
   }
   __syncthreads();
   if (threadIdx.x == 0) {

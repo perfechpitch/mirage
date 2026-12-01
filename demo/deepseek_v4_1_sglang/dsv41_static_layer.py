@@ -175,7 +175,7 @@ def _build_shared(build, *args, **kw):
     key = []
 
     def compile_static(self, schedule_paths, gpu_tensors=None, out_dir=None, extra_flags=None, profile=False, device=0,
-                       rank=None, exchange=None):
+                       rank=None, exchange=None, defer=False):
         schedules = []
         for path in schedule_paths:
             with open(path) as f:
@@ -186,7 +186,7 @@ def _build_shared(build, *args, **kw):
         if key[-1] in _SHARED:
             raise _ShareHit(_SHARED[key[-1]])
         return orig(self, schedule_paths, gpu_tensors, out_dir, extra_flags=extra_flags, profile=profile, device=device,
-                    rank=rank, exchange=exchange)
+                    rank=rank, exchange=exchange, defer=defer)
 
     static_megakernel.StaticMegakernel.compile_static = compile_static
     try:
@@ -235,6 +235,20 @@ class ExchangePool:
 
 def reader(ckpt: str):
     return _readers.setdefault(ckpt, attn_weights.checkpoint_reader(ckpt))
+
+
+class PrefetchedWeights:
+    """One layer's MoE weight tensors, read off the checkpoint before the layer is built.
+
+    StaticMoE's __init__ spends 1.8 s of its 2.0 s in moe_weights.layer_tensors + routed_tensors -- the read, not
+    the build (0.2 s). Passing this as weights_from= reuses the tensors, so the read can run on another thread
+    while the previous layer is being built. Same tensors, same values: only the order of the reads changes."""
+
+    def __init__(self, layer: int, ckpt: str, tp: int, rank: int, dev):
+        read = reader(ckpt)
+        w = moe_weights.layer_tensors(read, layer, tp, rank, dev)
+        w.update(moe_weights.routed_tensors(read, layer, tp, [rank], dev)[0])
+        self.layer, self.w, self.weight_keys = layer, w, list(w)
 
 
 HC = 4   # mHC streams
@@ -370,6 +384,14 @@ XFLAG_ATTN = XFLAG and os.environ.get("DSV41_X_FLAG_ATTN", "0") != "0"
 # for the MoE's grid as before): stage A alone in the binary of stage A + B, for a same-binary arm
 XFLAG_ATTN_BIND = os.environ.get("DSV41_X_FLAG_ATTN_BIND", "1") != "0"
 XFLAG_BIND = os.environ.get("DSV41_X_FLAG_BIND", "1") != "0"
+# stage C (DSV41_XFLAG_XLAYER=1): the same flag protocol between two FUSED layers. A fused layer's intra-layer
+# attention->MoE x stays a graph edge inside the one kernel (see the assert in StaticFusedLayer.__init__), but its
+# *input* x is the previous fused layer's x_out, which today waits for that layer's whole grid. In a captured graph
+# that wait is the implicit node edge, so PDL never applies and each layer exposes its predecessor's collective
+# tail (FINDINGS 12.62.76: hc_post_combine's all-reduce landing is 10-17 us and is the layer's LAST task). With the
+# flag the layer starts and runs every task that does not read x, and waits only where it does. Bit-exact: the same
+# tasks in the same order, only the point of the wait moves.
+XLAYER = os.environ.get("DSV41_XFLAG_XLAYER", "0") != "0"
 _XFLAG = {}   # an attention layer's x_out address -> its 32 flag words' address
 
 
@@ -390,6 +412,28 @@ def _bind_xflag_in(layer):
         if os.environ.get("DSV41_X_FLAG_LOG"):   # (a check: which layers poll a flag)
             print(f"[dsv41_static] H1: {type(layer).__name__} L{layer.layer}: "
                   f"{'polls the flag of the kernel before' if p else 'no flag (the wait for the grid)'}", flush=True)
+
+
+def _xflag_out_fused(layer):
+    """H1/C: this fused layer's 32 flag words, and its x_out -> words entry for the layer after it. Idempotent,
+    and safe before the (possibly deferred) module exists: the tensor and the registry entry are made once, the
+    kernel binding happens as soon as the schedule is loaded."""
+    if getattr(layer, "xflag", None) is None:
+        layer.xflag = torch.zeros(32, dtype=torch.int32, device=layer.w["a.x_out"].device)
+        _XFLAG[layer.w["a.x_out"].data_ptr()] = layer.xflag.data_ptr()
+    if getattr(layer, "sk", None) is not None and layer.binds.get("@xflag_out") != layer.xflag.data_ptr():
+        layer._rb("@xflag_out", layer.xflag.data_ptr())
+
+
+def _bind_xflag_in_fused(layer):
+    """H1/C: a fused layer reading the previous fused layer's x_out in place polls that layer's words; else the
+    classic wait for the grid (0). The fused layer binds its input as "a.x", not "x"."""
+    p = _XFLAG.get(layer.binds.get("a.x"), 0)
+    if layer.binds.get("@xflag_in") != p:
+        layer._rb("@xflag_in", p)
+        if os.environ.get("DSV41_X_FLAG_LOG"):
+            print(f"[dsv41_static] H1C: StaticFusedLayer L{layer.layer}: "
+                  f"{'polls the flag of the layer before' if p else 'no flag (the wait for the grid)'}", flush=True)
 
 
 def _bind_x(layer, x: torch.Tensor):
@@ -797,6 +841,58 @@ def engram_tensors(read, layer: int, tp: int, rank: int, dev, shared: dict = Non
 
 
 
+
+class StaticAttnTail(MhcMixin):
+    """External o_q (FlashMLA) -> wo_a -> wo_b -> AR+mHC. Pair with SA_FLASHMLA_OQ attn_pre."""
+
+    def __init__(self, layer: int, sa_w: dict, rank: int, tp: int, dev, out_root: str, pdl: bool,
+                 exchange_pool: ExchangePool = None, heads: int = 8):
+        from deepseek_v4_1_csa2 import demo as attn_demo
+        self.T = T
+        self.layer, self.pdl, self.steps, self.pool, self.binds = layer, pdl, 0, False, {}
+        NQ = heads * 512
+        w = {
+            "o_q": sa_w.get("o_q", torch.zeros(T, NQ, dtype=torch.bfloat16, device=dev)),
+            "wo_a_weight": sa_w["wo_a_weight"],
+            "wo_b_weight": sa_w["wo_b_weight"],
+            "wo_b_scales": sa_w["wo_b_scales"],
+            "streams": sa_w["streams"],
+            "hc_fn_w": sa_w["hc_fn_w"],
+            "hc_small": sa_w["hc_small"],
+            "h_pre": sa_w["h_pre"],
+            "streams_out": sa_w["streams_out"],
+            "x": sa_w.get("x", torch.zeros(T, HID, dtype=torch.bfloat16, device=dev)),
+        }
+        sa_w["o_q"] = w["o_q"]
+        if "x_out" in sa_w:
+            w["x_out"] = sa_w["x_out"]
+        if "gamma_next" in sa_w:
+            w["gamma_next"] = sa_w["gamma_next"]
+        out = os.path.join(out_root, f"rank{rank}", f"attn_tail{layer}" + (f"_t{T}" if T != 8 else ""))
+        flags = [f"-DSTATIC_PDL_TRIGGER={int(pdl)}"] + os.environ.get("DSV41_STATIC_FLAGS", "").split()
+        if os.environ.get("DSV41_STATIC_SERVING", "1") != "0":
+            flags.insert(0, "-DSTATIC_RESET_IN_KERNEL")
+            tpb_flag(flags, tp, pdl, "the attn_tail build")
+        rk = dict(num_gpus=tp, rank=rank, exchange_pool=exchange_pool) if exchange_pool is not None else {}
+        def _build_tail(ws, out, **kw):
+            return attn_demo.build_attn_tail(ws, heads, out, **kw)
+        self.sk, self.bufs, self.info, self.shared = _build_shared(
+            _build_tail, [w], out, extra_flags=flags, device=dev.index, profile=TIMING, **rk)
+        self.w = w
+        self.out, self.flags = out, flags
+        self.exchange_view = getattr(exchange_pool, "last_view", None)
+
+    def _launch(self):
+        self._own()
+        _launch(self)
+
+    def run(self, R: torch.Tensor = None) -> None:
+        if R is not None:
+            self.bind_streams(R)
+        self._launch()
+        self.steps += 1
+
+
 class StaticAttnPost(MhcMixin):
     """B24: megakernel that only does sum_store(EXTERNAL) + mHC post.
     Caller fills w["wo_b_part"] (fp32 [T,HID]) via mxfp8_ll before run()."""
@@ -846,15 +942,19 @@ class StaticMoE(MhcMixin):
     def __init__(self, layer: int, ckpt: str, rank: int, tp: int, dev, out_root: str, pdl: bool,
                  exchange_pool: ExchangePool = None, mhc: bool = False, norm_next: bool = False, stats: bool = False,
                  engram: bool = False, gamma_name: str = None, engram_kv: torch.Tensor = None, head: bool = False,
-                 weights_from=None, step_gen: torch.Tensor = None):
+                 weights_from=None, step_gen: torch.Tensor = None, prefetched=None):
         """engram (11-20, DSV41_ENGRAM=1, with mHC and no next input): the next layer's Engram in this kernel after the post
         (moe_demo.engram_nodes); SGLang then takes R'' (hc_state) and skips its own (dsv41_static_hook). weights_from (11-21,
         DSV41_STATIC_T): the same layer of another T (StaticMoE of T = 8): its weight tensors (the expert bank too), not read
         again."""
         self.layer, self.pdl, self.steps, self.binds, self.T = layer, pdl, 0, {}, T
+        import time as _t
+        _T0 = _t.perf_counter()
         read = reader(ckpt)
         sw = weights_from.w if weights_from is not None else None
-        if sw is not None:
+        if prefetched is not None:               # (PrefetchedWeights) the same tensors, read on another thread
+            w = dict(prefetched.w)
+        elif sw is not None:
             w = {k: sw[k] for k in weights_from.weight_keys}
         else:
             w = moe_weights.layer_tensors(read, layer, tp, rank, dev)
@@ -904,10 +1004,14 @@ class StaticMoE(MhcMixin):
         if XFLAG:
             assert mhc and "-DSTATIC_NO_START_BARRIER" in flags, "DSV41_X_FLAG: mHC in the kernels, a serving build"
             flags.append("-DSTATIC_X_FLAG")
+        _T1 = _t.perf_counter()
         rk = dict(num_gpus=tp, rank=rank, exchange_pool=exchange_pool) if exchange_pool is not None else {}
         self.sk, self.bufs, self.info, self.shared = _build_shared(moe_demo.build, [w], out, extra_flags=flags, device=dev.index,
                                                                    profile=TIMING, x_flag=XFLAG, x_flag_prefill=XFLAG_PREFILL,
                                                                    **rk)   # (bufs: as StaticAttn)
+        _T2 = _t.perf_counter()
+        if os.environ.get("MIRAGE_BUILD_TIMING") == "1":
+            print(f"[moe-ph] L{layer}: weights {_T1 - _T0:5.2f}s  shared-build {_T2 - _T1:5.2f}s", flush=True)
         self.w, self.out, self.flags, self.dev_index = w, out, flags, dev.index   # (rows_variant builds with these)
         self.build_kw, self.variants = dict(num_gpus=tp, rank=rank), {}
         if SHARE:
@@ -1046,6 +1150,9 @@ BALANCE = os.environ.get("DSV41_FUSE_BALANCE", "0") != "0"
 # Set to "none" for hoist-only (no cross-SM moves). Unset = all movable names (legacy).
 _MOVE_RAW = os.environ.get("DSV41_FUSE_MOVE")
 MOVE = None if _MOVE_RAW is None else tuple(x for x in _MOVE_RAW.split(",") if x and x != "none")
+# DSV41_FUSE_MOVE entries may pin the node's grid: "gemm_fp8_tile@5,5" is the shared expert's gate|up tile, while a
+# bare "gemm_fp8_tile" (or "gemm_fp8_tile@10,4" for the attn wq_a one) is a different node. The critical stack of
+# FINDINGS 12.62.33 holds several gemm_fp8_tile nodes side by side, so a name alone cannot say which one to lift off.
 # DSV41_FUSE_HOIST: within an SM's own list, pull these nodes to the earliest index their dependencies allow (a
 # comma-separated node list). The fused schedule concatenates the attention's and the MoE's lists, so the MoE's first
 # task -- and the 4 hc_post_combine CTAs that unblock it -- can sit behind unrelated attention work even though none of
@@ -1056,6 +1163,72 @@ HOIST = tuple(x for x in os.environ.get("DSV41_FUSE_HOIST", "").split(",") if x)
 # legal SM even when the global max load does not drop. SM-aware costs (12.62.6) made every layer report
 # 0 moves (3.80 ms); the 3.72 ms win came from hc/engram moves that a pure max-drop criterion skipped.
 SPREAD = tuple(x for x in os.environ.get("DSV41_FUSE_SPREAD", "").split(",") if x)
+# DSV41_FUSE_LEXBAL: rank SMs by their whole sorted load vector (lexicographic) instead of only their maximum.
+# The greedy "accept a move only if it lowers the global maximum" cannot act once the max SM's load is dominated
+# by a pinned task - swiglu_moe_experts is one CTA per SM (one_task_per_sm), so no legal move can ever lower that
+# SM and the search stops at 0 moves even when a 39 us movable GEMM sits beside it (FINDINGS 12.62.71/73/74: B53
+# and B54, both 0 moves). Lexicographic accepts a move that fixes the second-heaviest SM first, so the pass makes
+# progress one overload at a time; the moves are the same set and the deadlock checker still arbitrates, so the
+# arithmetic is untouched.
+LEXBAL = os.environ.get("DSV41_FUSE_LEXBAL", "0") != "0"
+LEXK = 16   # how many of the heaviest SMs the lexicographic key compares
+# DSV41_FUSE_GRID: force a node's grid, "name=g0,g1" (comma separated). A slim GEMM whose K is split into
+# too few parts leaves most of the 148 SMs empty (hc_mix: [1,32,1] -> 32 CTAs, ~69 us each, and after the
+# swiglu/wo_b NOP projections that node is 73% of the remaining critical path). Same arithmetic, more CTAs.
+# entry: "name=new" or "name@cur=new" (new = g0:g1:g2). The @cur form targets one grid variant only, so a
+# node name shared by several shapes (gemm_tile: [8,2,1] / [1,32,1] / [3,8,1] in one layer) is not touched
+# wholesale. DSV41_FUSE_GRID="gemm_tile@1:32:1=2:32:1" widens hc_mix (K 20480, N 128) from 32 to 64 CTAs:
+# ROWS 128 -> 64 per task, the K splits (and so hc_coef's fp32 summation order) unchanged.
+FGRID = []   # [(name, cur grid or None, new grid)]
+for _ent in (x for x in os.environ.get("DSV41_FUSE_GRID", "").split(",") if x):
+    _lhs, _, _dims = _ent.partition("=")
+    if not _dims:
+        continue
+    _nm, _, _cur = _lhs.partition("@")
+    FGRID.append((_nm,
+                  tuple(int(v) for v in _cur.split(":")) if _cur else None,
+                  tuple(int(v) for v in _dims.split(":"))))
+
+
+def _fgrid_apply(nodes, merged, log_prefix=""):
+    """(DSV41_FUSE_GRID) override the scheduled grid of the nodes named in FGRID.
+
+    The node list is the layer's own (name + graph_idx); the merged dict maps graph_idx -> grid. Tasks are
+    re-enumerated from the grid by the caller's normal path, so the arithmetic is unchanged -- only how many
+    CTAs cover a slim GEMM's K. Returns how many nodes changed."""
+    changed = 0
+    for n in nodes:
+        want = None
+        for _nm, _cur, _new in FGRID:
+            if n.name != _nm:
+                continue
+            if _cur is not None and tuple(merged.get(n.graph_idx, _cur)) != _cur:
+                continue
+            want = _new
+            break
+        if want is None:
+            continue
+        # a regrid must keep every task's own arithmetic legal: for a gemm_tile (params {mode, K, N, polled})
+        # only the row split may move, so the new x must divide N into 64- or 128-row tasks and the K parts
+        # must be unchanged (split = y). Anything else is a different computation, not a wider launch.
+        _pa = getattr(n, "params", None) or []
+        if n.name == "gemm_tile" and len(_pa) >= 3:
+            _K, _N = int(_pa[1]), int(_pa[2])
+            _old = tuple(merged.get(n.graph_idx, ()))
+            if _old and len(_old) >= 2:
+                if want[1] != _old[1] or _N % want[0] or _N // want[0] not in (64, 128) \
+                        or _K % (128 * _old[1]):
+                    if os.environ.get("DSV41_FUSE_LOG"):
+                        print(f"[fuse] {log_prefix}grid {n.name}#{n.graph_idx}: skipped "
+                              f"({_old} -> {want}, K {_K} N {_N} not a row-split only)", flush=True)
+                    continue
+        if tuple(merged.get(n.graph_idx, ())) != want:
+            merged[n.graph_idx] = want
+            changed += 1
+            if os.environ.get("DSV41_FUSE_LOG"):
+                print(f"[fuse] {log_prefix}grid {n.name}#{n.graph_idx}: "
+                      f"{tuple(getattr(n, 'grid', ()))} -> {want}", flush=True)
+    return changed
 _COSTS = None
 # The profile run's per-node mean task spans (us, TP8, this model at 32K). A GEMM tile's cost also depends on the
 # node's K/N (its grid), which the name does not carry, so these are a starting point, not a model: the ranking of the
@@ -1115,6 +1288,23 @@ def _balance(per_sm: list, tasks: list, nodes: list, groups: list, num_sms: int,
     from mirage.mpk import compiler, static_schedule as _ss
     costs = _load_costs()
     name = {n.graph_idx: n.name for n in nodes}
+    grid = {n.graph_idx: tuple(int(x) for x in n.grid) for n in nodes}
+
+    def _sel_ok(k, allow) -> bool:
+        """(DSV41_FUSE_MOVE) a whitelist entry names a task type, optionally pinned to its grid ("name@g0,g1")."""
+        if allow is None:
+            return True
+        nm, g = name[k[0]], grid.get(k[0], ())
+        for ent in allow:
+            base, _, dims = ent.partition("@")
+            if nm != base:
+                continue
+            if not dims:
+                return True
+            want = tuple(int(x) for x in dims.split(",") if x)
+            if tuple(g[:len(want)]) == want:
+                return True
+        return False
     # HOIST-only path (BALANCE=0, HOIST set): skip cross-SM moves, still run the in-SM hoist below.
     move_allow = MOVE if BALANCE else ()
     pinned = {n.graph_idx for n in nodes if n.info["one_task_per_sm"]}
@@ -1217,18 +1407,24 @@ def _balance(per_sm: list, tasks: list, nodes: list, groups: list, num_sms: int,
         order_hi = sorted(range(num_sms), key=lambda i: -load[i])
         order_lo = sorted(range(num_sms), key=lambda i: load[i])
         best = None
-        for hi in order_hi[:3]:
-            if load[hi] < mx - 0.5:
+        cur_key = tuple(sorted(load, reverse=True)[:LEXK]) if LEXBAL else None
+        hi_n = 10 if LEXBAL else 3
+        lo_n = 16 if LEXBAL else 8
+        for hi in order_hi[:hi_n]:
+            if LEXBAL:
+                if load[hi] <= 0.5:
+                    break
+            elif load[hi] < mx - 0.5:
                 break
             movable = sorted((k for k in lists[hi]
                               if k not in unknown and k[0] not in pinned and c_at(k, hi) > 0
-                              and (move_allow is None or name[k[0]] in move_allow)),
+                              and _sel_ok(k, move_allow)),
                              key=lambda k: -c_at(k, hi))
             for k in movable[:8]:
                 w = c_at(k, hi)
-                if load[hi] - w >= mx - 0.5:          # the source would still be the maximum
+                if not LEXBAL and load[hi] - w >= mx - 0.5:   # the source would still be the maximum
                     continue
-                for lo in order_lo[:8]:
+                for lo in order_lo[:lo_n]:
                     if lo == hi:
                         continue
                     a, b = legal_range(k, lists[lo])
@@ -1238,10 +1434,16 @@ def _balance(per_sm: list, tasks: list, nodes: list, groups: list, num_sms: int,
                     # other (k, lo) so we pick the move that actually lowers the global max. Prefer
                     # the earliest legal index on a tie — earlier start helps polled cross-SM deps.
                     for at in range(a, b + 1):
-                        newmax = max(load[hi] - w, load[lo] + w,
-                                     max(load[j] for j in range(num_sms) if j not in (hi, lo)))
+                        if LEXBAL:   # the whole sorted load vector, so a move that fixes the 2nd SM counts
+                            _nl = list(load)
+                            _nl[hi] -= w
+                            _nl[lo] += w
+                            score = tuple(sorted(_nl, reverse=True)[:LEXK])
+                        else:
+                            score = max(load[hi] - w, load[lo] + w,
+                                        max(load[j] for j in range(num_sms) if j not in (hi, lo)))
                         # Skip checker when this placement cannot beat the incumbent.
-                        if best is not None and (newmax > best[0] or (newmax == best[0] and at >= best[1])):
+                        if best is not None and (score > best[0] or (score == best[0] and at >= best[1])):
                             continue
                         trial = list(lists)
                         trial[lo] = lists[lo][:at] + [k] + lists[lo][at:]
@@ -1249,11 +1451,11 @@ def _balance(per_sm: list, tasks: list, nodes: list, groups: list, num_sms: int,
                         if not ok(trial):
                             rejected += 1
                             continue
-                        best = (newmax, at, hi, lo, w, trial)
+                        best = (score, at, hi, lo, w, trial)
         # unpack: best is (newmax, at, hi, lo, w, trial) when set this round
-        if best is None or best[0] >= mx - 0.5:
+        if best is None or (best[0] >= cur_key if LEXBAL else best[0] >= mx - 0.5):
             break
-        newmax, _at, hi, lo, w, lists = best
+        _score, _at, hi, lo, w, lists = best
         load[hi] -= w
         load[lo] += w
         moved += 1
@@ -1268,7 +1470,7 @@ def _balance(per_sm: list, tasks: list, nodes: list, groups: list, num_sms: int,
             order_lo = sorted(range(num_sms), key=lambda i: load[i])
             for hi in order_hi:
                 cands = [k for k in lists[hi]
-                         if k not in unknown and k[0] not in pinned and name[k[0]] in SPREAD]
+                         if k not in unknown and k[0] not in pinned and _sel_ok(k, SPREAD)]
                 cands.sort(key=lambda k: -c_at(k, hi))
                 for k in cands:
                     w = c_at(k, hi)
@@ -1366,7 +1568,7 @@ class StaticFusedLayer:
     """
 
     def __init__(self, sa: StaticAttn, sm: StaticMoE, exchange_pool: ExchangePool, tp: int, rank: int, dev,
-                 out_root: str = None):
+                 out_root: str = None, defer: bool = False):
         import copy
         import re
         from mirage.mpk import compiler
@@ -1447,6 +1649,9 @@ class StaticFusedLayer:
                 # apply_grids RETURNS the nodes as they are after regrid: the fused build's own default grids are
                 # different (e.g. a 10x4 sublayer tile is 10x1 in the fresh fused graph), so checking the plan against
                 # the pre-regrid node list made 236 of 681 entries unresolvable and every move came back "cyclic".
+                if FGRID:
+                    nodes0 = compiler.graph_nodes(mpk)
+                    _fgrid_apply(nodes0, merged, f"L{self.layer} ")
                 nodes = compiler.apply_grids(mpk, {int(k): v for k, v in merged.items()}, validate=False)
                 # FINDINGS 12.61: after regrid, get_task_info can still report the fused build's
                 # default grid (e.g. 10x1) while the plan/schedule carries the sublayer grid
@@ -1475,6 +1680,8 @@ class StaticFusedLayer:
                                   f"fused{self.layer}")
             except Exception as e:                       # noqa: BLE001 (a bad plan must not kill the demon)
                 import traceback
+                if FGRID:   # (DSV41_FUSE_GRID) the sublayers' own lists describe the OLD grids: no safe fallback
+                    raise
                 print(f"[fuse] L{self.layer}: balance rejected ({e!r}); the two sublayers' own lists", flush=True)
                 if os.environ.get("DSV41_FUSE_LOG"):
                     traceback.print_exc()
@@ -1487,7 +1694,7 @@ class StaticFusedLayer:
             paths, self.info = compiler.compile_plan(mpk, plan, os.path.join(self.out, "schedules"),
                                                      validate_grids=False)
         except ValueError as e:                        # (DSV41_FUSE_BALANCE) a plan the compiler refuses: its own lists
-            if plan["lists"] == plain_lists:
+            if plan["lists"] == plain_lists or FGRID:  # (grid override: the plain lists are for the old grids)
                 raise
             print(f"[fuse] L{self.layer}: the compiler refused the balanced plan ({e}); the two sublayers' own lists",
                   flush=True)
@@ -1510,6 +1717,9 @@ class StaticFusedLayer:
             decl[m.group(2)] = max(decl.get(m.group(2), 0), int(m.group(3)))
             fill[m.group(2)] = max(int(m.group(4)), -1)   # (0xFF where a polled sentinel is expected)
         self.w = {**{f"a.{k}": v for k, v in sa.w.items()}, **{f"m.{k}": v for k, v in sm.w.items()}}
+        self.xflag = None
+        if XLAYER:
+            _xflag_out_fused(self)      # (the words and the x_out entry; the kernel binding below, once sk exists)
         # The two layers' own NODE buffers too, by their own names: the fused kernel must write where the harness reads.
         # e2e's Engram re-derivation (eg_next_x) reads the MoE's hc_coef through sm.bufs -- a node output, not a w
         # tensor -- so a fresh buffer of the fused kernel's own would leave the host reading the two-kernel kernel's
@@ -1551,21 +1761,46 @@ class StaticFusedLayer:
         # run after the mixes' poll (tasks/hc_coef.cuh HC_RES_LATE), and the GEMM in front of it needs the fence the
         # head's build uses (its TMA reads of the post's generic stores)
         flags += ["-DHC_RES_LATE", "-DGEMM_ACT_PROXY_FENCE"]
+        if XLAYER:
+            # C: no start wait (each CTA polls the previous layer's x flag before the first task that reads x) and
+            # no HCP_FAST_END/HCP_FAST_REARM (they #error with STATIC_X_FLAG: the fast end re-arms the ring that
+            # the flag protocol needs intact). Losing the fast re-arm is the price of the flag.
+            flags = [f for f in flags if f not in ("-DHCP_FAST_END", "-DHCP_FAST_REARM")]
+            flags += ["-DSTATIC_X_FLAG", "-DSTATIC_NO_START_BARRIER"]
         self.flags = flags
         self.per_sm = per_sm                  # (task attribution: per SM, the (graph_idx, pos) its list runs)
         self.node_names = {n.graph_idx: n.name for n in nodes}
         _ex = exchange_pool.take(mpk.exchange_region_bytes())
         self.exchange_view = exchange_pool.last_view
-        self.sk = mpk.compile_static(paths, gpu_tensors=[{**self.w, **fresh}], out_dir=os.path.join(self.out, "build"),
-                                     extra_flags=flags, device=dev.index, rank=rank,
-                                     exchange=_ex, profile=TIMING)
+        _d = mpk.compile_static(paths, gpu_tensors=[{**self.w, **fresh}], out_dir=os.path.join(self.out, "build"),
+                                extra_flags=flags, device=dev.index, rank=rank,
+                                exchange=_ex, profile=TIMING, defer=defer)
         compiler.PRODUCER_ALIAS.pop(x_out.guid, None)   # (compiled: the alias was for the compiler's dependency pass)
+        if defer:
+            # the nvcc is queued: load it (and arm @prime) when the chain's caller says so -- the load touches
+            # CUDA and this layer's exchange slot, so it stays on the caller's thread.
+            def _finalize(_handle=_d, _dev=dev):
+                from mirage.mpk.static_schedule import finish_static
+                self.sk = finish_static(_handle)
+                torch.cuda.synchronize(_dev)
+                try:
+                    self.sk.rebind("@prime", 0)
+                    self.primed = True
+                except KeyError:
+                    self.primed = False
+                self.enabled = True
+            self.sk, self._finalize = None, _finalize
+            self.primed, self.enabled = False, False
+            return
+        self.sk = _d
         torch.cuda.synchronize(dev)
         try:
             self.sk.rebind("@prime", 0)        # (the same one-shot re-arm the layers get: before the caches are filled)
             self.primed = True
         except KeyError:
             self.primed = False
+        if XLAYER:
+            _xflag_out_fused(self)
         self.enabled = True
 
     # ---- the launch, the same shape as StaticAttn.run / StaticMoE.run ---------------------------------------------
@@ -1595,6 +1830,9 @@ class StaticFusedLayer:
         if not ok:
             sa.w["x"][:n].copy_(x)
         self._rb("a.x", x.data_ptr() if ok else sa.w["x"].data_ptr())
+        if XLAYER:
+            _xflag_out_fused(self)      # (a deferred build: sk may only now exist)
+            _bind_xflag_in_fused(self)  # (after "a.x": the lookup is by the pointer x is bound to)
         if _ht:
             _t1 = _ht(); HT["x"] += _t1 - _t0; _t0 = _t1
         if positions is not None and not getattr(sa, "tables_shared", False):
@@ -1644,7 +1882,7 @@ class StaticFusedPostMoE:
     Host fills p.wo_b_part (mxfp8_ll) before run(); one launch does AR/post + MoE."""
 
     def __init__(self, post: "StaticAttnPost", sm: "StaticMoE", exchange_pool: ExchangePool, tp: int, rank: int, dev,
-                 out_root: str = None):
+                 out_root: str = None, defer: bool = False):
         import copy
         import re
         from mirage.mpk import compiler
@@ -1724,10 +1962,27 @@ class StaticFusedPostMoE:
         self.flags = flags
         _ex = exchange_pool.take(mpk.exchange_region_bytes())
         self.exchange_view = exchange_pool.last_view
-        self.sk = mpk.compile_static(paths, gpu_tensors=[{**self.w, **fresh}], out_dir=os.path.join(self.out, "build"),
-                                     extra_flags=flags, device=dev.index, rank=rank,
-                                     exchange=_ex, profile=TIMING)
-        compiler.PRODUCER_ALIAS.pop(x_out.guid, None)
+        _d = mpk.compile_static(paths, gpu_tensors=[{**self.w, **fresh}], out_dir=os.path.join(self.out, "build"),
+                                extra_flags=flags, device=dev.index, rank=rank,
+                                exchange=_ex, profile=TIMING, defer=defer)
+        compiler.PRODUCER_ALIAS.pop(x_out.guid, None)   # (compiled: the alias was for the compiler's dependency pass)
+        if defer:
+            # the nvcc is queued: load it (and arm @prime) when the chain's caller says so -- the load touches
+            # CUDA and this layer's exchange slot, so it stays on the caller's thread.
+            def _finalize(_handle=_d, _dev=dev):
+                from mirage.mpk.static_schedule import finish_static
+                self.sk = finish_static(_handle)
+                torch.cuda.synchronize(_dev)
+                try:
+                    self.sk.rebind("@prime", 0)
+                    self.primed = True
+                except KeyError:
+                    self.primed = False
+                self.enabled = True
+            self.sk, self._finalize = None, _finalize
+            self.primed, self.enabled = False, False
+            return
+        self.sk = _d
         torch.cuda.synchronize(dev)
         try:
             self.sk.rebind("@prime", 0)

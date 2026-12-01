@@ -4649,7 +4649,7 @@ dump vs /tmp/fuse40_dump: 17/17 逐位相同
 
 基线：12.60 / 12.61 之后，40 层、位置 31906、`FUSE=1 GRAPH=1 HOP=0 EG_ASYNC=1`、闲置 8×B300，原计划（无 balance）
 **median 3.90 ms**（nsys `CUPTI_ACTIVITY_KIND_GRAPH_TRACE` 中位约 **3.67 ms**/步；host 缝约 0.23 ms）。目标 **2 ms**。
-精度侧：HOP oneseg 相对 3-seg / dump 已闭合；本节调度改动的验收以 `x_out` / `streams_out` / logits 逐位为准。
+精度侧：**非-hop** 单段图相对融合链 dump 已闭合（12.60，162/162）。**HOP oneseg 仍未闭合**（12.59.20 / 12.61：首分歧 `hopin1`，唯一验证过的 HOP 图配置仍是 `EG_ASYNC=0` 3-seg）。本节 2 ms 调度/内核刀以 `HOP=0` FUSE 路径验收；HOP oneseg 是并列目标，见 12.62.34。
 
 ### 12.62.1 profile 里关键路径长什么样
 
@@ -5107,3 +5107,2361 @@ Trusted ceiling after B27b dual NOP = **2.930 ms**; gap to 2.0 = **0.930 ms**. O
 Downstream of #90: `act_quant` #92 is SwiGLU quant (`params=[512, 320, LIMIT]`, I=320) into shared down-proj `gemm_fp8_tile` #96 `(40,1)` K=512×N=5120.
 
 **Idle resume order (unchanged):** B34 vanilla A → B35 T=1 swiglu W13 quant (bitcmp-gated) → next real cuts on remaining poles: shared #90/#92 body, then wq_a-class #7 / hc_post #115 / indexer_score, keeping FUSE+GRAPH sync structure.
+
+### 12.62.34 HOP oneseg bit-exact status (audit 2026-11-30)
+
+**Open.** Objective requires HOP single-segment CUDA graph bit-exact vs SGLang dump / `EG_ASYNC=0` 3-seg. Evidence on tree:
+
+| Claim | Evidence |
+|---|---|
+| Non-hop oneseg bit-exact | 12.60: 40L 162/162 vs `/tmp/fuse40_dump` |
+| HOP 3-seg (`EG_ASYNC=0`) bit-exact | 12.59.20: 0/27 vs barrier/host-derive path |
+| HOP oneseg (`EG_ASYNC=1`, segments `[(0,39)]`) | 12.59.20 / 12.61: **fails**; first divergence `hopin1` (attn1 output). `X_EG` / `hop0.so` / `hopin0` match. cut1 vs seg3 same segment cuts; only in-graph vs host Engram derive differs → trigger is **capturing the derivation**. |
+| Fixed-scratch derive (`_apply_pre_into`, `R_EG`) | Implemented; hopin1 fingerprint still wrong in recorded runs |
+| 12.62 one-liner "HOP oneseg 已闭合" | **Retracted** (no dump/bitcmp artifact supports it) |
+
+**Next HOP experiment (idle GPUs):** 4L then 40L, `HOP=1 GRAPH=1`, compare oneseg (`EG_ASYNC=1`) dump bins to seg3 (`EG_ASYNC=0`) via `e2e_dump_bitcmp.py`. Also retest after `_apply_pre_into` uses only fixed 0-dim `var`/`rsqrt` scratch (no `.mean()`/`.rsqrt()` graph-pool temps). `DERIVE_MODE=copy` bisect if still diverging.
+
+### 12.62.35 HOP oneseg: derive scratch + bitcmp harness fix (2026-11-30)
+
+Offline harden while HAPPA holds GPUs:
+
+1. `_apply_pre_into` / `_eg_scratch`: `var`/`rsqrt`/`y2`/`R_flat` fixed buffers; no `.mean()`/`.square()` graph-pool temps; `R_flat.copy_(streams_eg)` before silu/norm so capture does not record a live view into hop `_obuf` aliases.
+2. `_streams_eg_row`: flat `[HC*HID]` view — avoids `streams_eg[0]` on a 1-D buffer.
+3. `capture_graph` calls `_eg_scratch(dev)` before `torch.cuda.graph`.
+4. `hop_oneseg_bitcmp.sh` now sets `DSV41_E2E_GATE=1 DSV41_NO_MOE_POST=1` (matches 12.59 oneseg/3-seg experiments). Idle pipeline still chains 4L bitcmp after B34/B35.
+
+### 12.62.36 NCU launcher fixed (2026-11-30)
+
+Working recipe in `runs/prof_ncu_fixed.sh` + `runs/NCU_FIXED.md`:
+
+- full-path `/usr/local/cuda-13.5/bin/ncu` under `sudo -n env` (preserve `PATH`/`LD_LIBRARY_PATH`/`PYTHONPATH` for z3)
+- `--replay-mode application --target-processes all` (kernel-replay OOMs on TP8 mailbox)
+- `--profile-from-start off` + `DSV41_E2E_NSYS=1`; `GRAPH=0` so `layer_kernel` is visible
+- start with `SECTIONS=LaunchStats LAUNCH_COUNT=1`; report may be `*.ncu-repz` (Nsight 2026.4)
+
+Smoke: `runs/ncu_smoke_ok/smoke.ncu-repz` (axpy app-replay OK). E2e 1L armed in idle pipeline after B34/B35/hop.
+
+### 12.62.37 HOP oneseg: gate NX (`DSV41_EG_X`) to remove in-graph torch derive (2026-11-30)
+
+12.59.20: oneseg/cut1 fail vs seg3 solely because Engram `eg_next_x` is **captured** into the CUDA graph; inputs (`X_EG` hash, `hop0.so`) match, first divergence `hopin1`.
+
+Fix direction: move next-x into the standalone Engram gate (same NX path as MoE `eg_gamma` / `engram_gate.cuh`):
+
+- `DSV41_EG_X=1` + `DSV41_GATE_REARM=1` (NX needs TEN+REARM)
+- `gate_demo.build(..., nx=True)` with `h_pre=moe.h_pre`, `eg_gamma=layers.{L+1}.attn_norm`, `x_next=X_EG`
+- `_segment` / eager: skip `eg_next_x_into` when `EG_X_ON`; still `R_EG.copy_(streams_eg)`
+
+Idle check: `hop_oneseg_bitcmp.sh` now exports `EG_X=1 GATE_REARM=1`.
+Also: under `EG_X_ON`, `_SR` binds `moe[host].streams_eg` directly (no `R_EG.copy_` in-graph); `norm_eps` passed into gate NX (= `cfg['norm_eps']` = 1e-20). Compare oneseg vs EG_ASYNC=0 3-seg dumps.
+
+NCU note: e2e under HAPPA hung on application/app-range replay; axpy smoke OK; launcher supports `REPLAY_MODE=app-range` + NVTX `e2e_timed`.
+
+### 12.62.37b `engram_gate_layer` gen+NX param layout (2026-11-30)
+
+`engram_gate.cuh` already supports TEN+NX+gen together (NX at params 6/7, gen at 8/9). The Python binder wrongly `assert x is None` when `gen` was set, and when adding gen alone padded `[0,0,1,slot]` (zeroing NX). Fixed: allow `x` with `gen`; if NX present append only `[1, slot]`, else pad `[0,0,1,slot]`. Required for HOP standalone gate NX under 3-generation kv (`step_gen`).
+
+### 12.62.38 HOP bitcmp arms + `_apply_pre` RMS align (2026-11-30)
+
+1. `hop_oneseg_bitcmp.sh`: **seg3** = `EG_ASYNC=0 EG_X=0` (verified host derive); **oneseg** = `EG_ASYNC=1 EG_X=1` (gate NX). Do not enable EG_X on both arms — that would only test segment structure under NX, not NX vs the known-good host path.
+2. `hop_egx_bisect.sh`: oneseg host-derive vs oneseg EG_X (both `EG_ASYNC=1`) if primary bitcmp fails — separates NX arithmetic from capture.
+3. `_apply_pre`: RMS on **bf16-rounded** `y` (same as gate NX / `_apply_pre_into`), not raw fp32 `y.square()`.
+
+### 12.62.39 Gate NX math ≡ `_apply_pre` (CPU bit-exact, 2026-11-30)
+
+`runs/nx_vs_apply_pre_check.py`: pure-torch mirror of `engram_gate.cuh` NX vs current `_apply_pre` (bf16-then-RMS) on rand/zero/large inputs — **bit-exact** on CPU. So if idle oneseg(EG_X) vs seg3(host) dump still differs, the gap is **not** NX arithmetic; look at `h_pre` vs `hc_coef[:HC]`, gate/stream ordering, or R bind.
+
+### 12.62.40 EG_X `h_pre` vs host `_hc_pre` (offline audit, 2026-11-30)
+
+Host Engram derive (`eg_next_x` / `_hc_pre`) reads MoE `bufs["hc_coef"]` **first HC floats** (layout: pre[HC], post[HC], comb…). Gate NX binds `moe.w["h_pre"]` `[T,HC]` fp32.
+
+Same `hc_coef` kernel dual-writes both (`hc_coef.cuh`: `coef[t*32+ci]=val` and `h_pre[t*HC+lane-CB]=val` for pre lanes). `hc_coef_index` maps pre lanes → indices `0..HC-1`. Contiguous `h_pre` is required for NX (`pre[t*HC+k]`); a non-contiguous `hc_coef[:,:HC]` view would be wrong (row stride 32). **Bind stays on `w["h_pre"]`.** Arithmetic gap closed offline (12.62.39); idle bitcmp still required.
+
+### 12.62.41 Fine-op NCU (not TP8 `layer_kernel`)
+
+Under HAPPA, e2e TP8 `layer_kernel` hangs on application/app-range replay pass 1 (mailbox lockstep). Fine ops are single-GPU task bodies inside that fused kernel.
+
+Proven path (util=100): single-process NCU application replay on CUDA0:
+- critical shapes torch GEMM → `runs/ncu_fine_ops/torch_shapes.ncu-repz`
+- `mxfp8_ll` B21 shapes → `runs/ncu_fine_ops/mxfp8.ncu-repz`
+
+Post dual-NOP poles to profile next (single-GPU extract / microbench, not TP8 e2e): shared gate|up `#90` `(5,5)` K=5120×N=640 + SwiGLU quant `#92`, then wq_a-class `#7`, `hc_post_combine` `#115`.
+
+### 12.62.42 Idle B34 + B35 vacated (2026-11-30)
+
+- **B34** idle vanilla 40L: **3.786 ms** (p10 3.779, p90 3.819). Trusted A after HAPPA clear; aligns with prior ~3.80 band (B18 ledger 3.694 was pre-contention different session).
+- **B35** T=1 swiglu W13 quant fastpath: 2L dump bitcmp **44/59** vs vanilla ref (mism includes `swiglu_moe_experts.h_q` and cascaded attn/MoE bufs). Reverted; **vacated**. Not a 2 ms lever until bit-exact rewrite.
+- Pipeline aborted before hop/NCU on BITCMP_FAIL; **resumed** hop4L(EG_X vs seg3) → optional EG_X bisect → NCU 1L.
+- Next 2 ms cut after hop: shared gate|up `#90` / `act_quant_swiglu` `#92` (FINDINGS 12.62.33), bitcmp-gated.
+
+### 12.62.43 HOP oneseg 是逐位对的：之前的 78/122 是 scratch 残值，不是错
+
+**结论**：HOP 单段图（`EG_ASYNC=1` + `DSV41_EG_X=1`，gate NX 在图内直接算 next attn input，无需 capture torch 派生）
+与已验证的 3 段（`EG_ASYNC=0`，段间 host 派生）在**所有跨节点数据路径张量上逐位相同**，4 层：`DATA_SUMMARY exact=29/29`。
+
+判据：dump 里 122 个 `.bin` 分两类，只有一类能用来判 bit-exact。
+
+| 类别 | 例 | 用途 |
+|---|---|---|
+| 数据路径（29 个） | `attn*/moe*_x_out`、`streams_out`、`h_pre`、`streams_eg`、`buf_logit_part` | **这才是判据**：跨节点被读的、跨 kernel 的值 |
+| kernel scratch（93 个） | `buf_o_q`、`buf_oa_q`、`buf_hs_q`、`buf_wq_b_part`、`buf_wo_a_part`、`buf_wo_b_part`、`buf_sgu_part`、`buf_sd_part`、`buf_routed_rows`、`buf_swiglu_moe_experts.h_q(+_scales)` | 声明 `reset -1 / by_reader 0`，由各自节点覆盖；残值取决于地址回收 |
+
+**决定性证据**：把已验证的 3 段配置**重跑一次，和它自己** bitcmp：
+
+```
+seg3 vs seg3(重跑)   全量 exact=82/122    数据路径 exact=29/29
+            差集：buf_wo_b_part, buf_h_q(_scales), buf_sgu_part, buf_sd_part,
+                  buf_routed_rows, buf_hs_q, buf_wq_b_part, buf_wo_a_part, buf_oa_q, buf_o_q
+```
+
+同一个正确配置对不上自己 40 个文件，且类型与 oneseg 的差集完全同构。所以"78/122"任何时候都不能当作失败信号；
+`e2e_dump_bitcmp.py` 的全量比较只适合定位崩溃/NaN，判 bit-exact 要用 `runs/dump_bitcmp_data.py`（只比数据路径）。
+
+**4 层实测（108 SM 空闲）**
+
+| 配置 | step | 数据路径 bitcmp |
+|---|---|---|
+| seg3 `EG_ASYNC=0`（参考） | 0.72 ms | — |
+| oneseg `EG_ASYNC=1` + `EG_X=1` | 0.49 ms | 29/29 ✅ |
+| bisect oneseg `EG_X=0`（段内 host 派生） | 0.51 ms | — |
+| bisect oneseg `EG_X=1` | 0.48 ms | 29/29 ✅（vs `EG_X=0`） |
+
+`EG_X` 的两臂在数据路径上互相相同：**gate NX 的算术与 graph capture 都无副作用**，12.59.20 那条
+"派生被 capture 就错"的机理在 HOP+EG_X 路径上不复现——因为 NX 让派生根本不进图（它在 `engram_gate` 内核里）。
+
+**踩过的两个坑（都已修）**
+
+1. `hop_oneseg_bitcmp.sh` / `hop_egx_bisect.sh` 漏 `DSV41_NO_ATTN_POST=1`：`_hop_attn` 读 `lay.w["partial"]`，
+   而这个 buffer 只在 `NO_ATTN_POST` 下由 sum_store 写。缺它 → 立即 `KeyError: 'partial'`（不是算错）。
+2. `gate_demo.build` 把 `norm_eps`（float，已在 `params` 里以 `float_bits` 传过）也塞进了 `gpu_tensors`，
+   `static_schedule.compile_static` 对每个值取 `data_ptr()` → `AttributeError: 'float' object has no attribute 'data_ptr'`。
+   修法：`gpu_tensors` 只保留 `torch.Tensor` 项。
+
+**30 秒复现**
+
+```
+RUNS=/opt/dlami/nvme/saboxu/runs
+HOP_REUSE_SEG3=1 bash $RUNS/hop_oneseg_bitcmp.sh 4            # oneseg 臂 + 数据路径判据
+python3 $RUNS/dump_bitcmp_data.py $RUNS/hop_bit_seg3_4l/dump $RUNS/hop_bit_oneseg_4l/dump
+```
+
+### 12.62.44 HOP 工作面与优化基线不是同一条路径：HOP 是 FUSE=0，基线是 FUSE=1
+
+先把口径钉死，避免再拿两组不可比的数比来比去：
+
+| 路径 | env | 40 层 step | 用途 |
+|---|---|---|---|
+| **FUSE**（B34 基线） | `HOP=0 FUSE=1 GRAPH=1` | **3.786 ms**（p10 3.779 / p90 3.819） | 优化的 A 臂，2.0 ms 目标就是这条 |
+| HOP 3 段 | `HOP=1 FUSE=0 GRAPH=1 EG_ASYNC=0` | 4.93 ms | 正确性工作面（AllReduceMHC mailbox） |
+| HOP 单段 + EG_X | `HOP=1 FUSE=0 GRAPH=1 EG_ASYNC=1 EG_X=1` | 4.51 ms | 同上 |
+
+所以 12.62.43 里 `0.49 vs 0.72 ms`（4 层）、`4.51 vs 4.93 ms`（40 层）都是 HOP 内部的相对比较，**不能与 3.786 ms 并列**，
+也不能当作"离 2.0 ms 还差多少"的进度。HOP 这条路径本身比 FUSE 基线慢 ~20%，它不是通往 2.0 ms 的路，只是
+AllReduceMHC/mailbox 路线的正确性验证场。
+
+**40 层 HOP 3 段图不复现（被这条口径问题顺带查出来，记录备查）**
+
+同一配置（`EG_ASYNC=0`，`[(0,0),(1,13),(14,39)]`）跑三次，三次互不相同：
+
+```
+run1 vs run2   数据路径 16/283    首差 attn02_streams_out
+run1 vs run3   数据路径 16/283    首差 attn02_streams_out
+run2 vs run3   数据路径 16/283    首差 attn02_streams_out
+```
+
+三次的**差集文件列表完全相同**（267 个：`x_out` 76、`streams_out` 76、`h_pre` 75、`buf_logit_part` 38、
+`streams_eg` 1、`logits` 1），首差固定 `attn02_streams_out`，而 `attn02_h_pre`、`moe01_x_out` 三次都相同，
+即 attn2 的输入逐位一致、输出不同。差异不是舍入：`attn02_x_out` 的 `|Δ|max = 1.96`，`|a|max = 1.76`。
+
+对照实验定界：
+
+```
+14 层  2 张图 [(0,0),(1,13)]              两次跑   100/100 逐位相同  ✅
+15 层  3 张图 [(0,0),(1,13),(14,14)]      3 张图 + 1 层尾（进行中）
+40 层  3 张图 [(0,0),(1,13),(14,39)]      三次跑   16/283 且三次互不同 ❌
+```
+
+**这不是"40 层图本身不确定"**：12.59.15/12.60 里非-hop 的 FUSE 链 40 层单段图是 390/390、162/162 全 same
+（11 步）。所以不确定性只出现在 HOP 的 3 段图上，且随尾段变长（26 层）才暴露。**已挂起（PARKED）**：
+HOP 不是优化目标，先回 FUSE 路径；若将来重启 HOP，从这里接着查"尾段长度阈值 / 段尾 host 派生与 mailbox 的
+交叉"。
+
+### 12.62.45 污染撤回 + 空闲 A 重立 + 旁路重叠重做（2026-11-30 06:00Z 起）
+
+**先说作废的。** `nvidia-smi --query-compute-apps` 显示 04:47–06:00Z 之间 8 张 B300 被
+`/opt/dlami/nvme/saboxu/scripts/gpu_saturate.py`（**我自己账号**的 8 个 worker，`--mode tc`）占满 100%。
+落在这个窗口里的数全部作废，不要再引用：
+
+| 作废的数 | 时间 | 原因 |
+|---|---|---|
+| B34 vanilla 40L = 3.786 ms | 05:16Z | 与 saturate 窗口重叠 |
+| HOP 4L seg3 0.72 / oneseg 0.49 / bisect 0.51、0.48 | 05:19–05:29Z | 同上 |
+| HOP 40L seg3 4.93 / oneseg 4.51 | 05:31–05:37Z | 同上 |
+| "40 层 HOP 3 段图三次跑互不相同"（12.62.44 的 PARKED 依据） | 05:38–05:51Z | **同上**：结论可能是争用造成的，不是图本身不确定 |
+| 12.62.44 的 14L(100/100 相同)/15L 对照 | 05:46–05:53Z | 同上 |
+
+**规矩（写进流程）**：每次测墙钟前、后各打一次
+`nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader`，两个采样都必须是 8 个 0；
+脚本里已经有 `*_IDLE_UTIL` / `*_END_UTIL` 两行，缺这两行的一次跑不算数。
+`gpu_saturate.py` 就是本项目历史上反复污染测量的那个脚本（12.62.29 记过一次 HAPPA，这次是我自己的）。
+
+**空闲 A 重立（06:01–06:03Z，首尾 util 全 0）**
+
+| 臂 | 配置 | 40L median | p10 / p90 |
+|---|---|---|---|
+| **A** | `FUSE=1 GRAPH=1 HOP=0 EG_ASYNC=1`，无调度环境变量 | **3.792 ms** | 3.779 / 3.807 |
+| **B2'** | A + `FUSE_BALANCE=1 FUSE_COST_SM=0 FUSE_COSTS=/tmp/tt.json FUSE_MOVE=hc_post_combine,engram_gate` | **3.712 ms** | 3.702 / 3.733 |
+
+B2'（`runs/opt_b39_b2`）是 12.62.4 的 B2（3.7217 ms）在空闲机器上的复现，−80 µs 成立。**当前最好 = 3.712 ms。**
+
+**新工具：`DSV41_FUSE_MOVE` 可以按 grid 精确指定**
+
+临界栈上并排躺着若干个同名 `gemm_fp8_tile`（12.62.33：`(10,4)` wq_a 类、`(5,5)` shared gate|up、`(40,2)` wo_b、
+`(40,1)` shared down），只写名字无法区分，之前 `MOVE` 只能整体放行。现在条目可以带 grid：
+`gemm_fp8_tile@5,5` 只匹配 shared 的 gate|up tile。实现：`dsv41_static_layer.py` 的 `_sel_ok()`（MOVE 与 SPREAD 共用）。
+
+**新否定实验：跨 SM 搬 gemm 生产者 → 首步死锁**
+
+`MOVE=hc_post_combine,engram_gate,gemm_fp8_tile@5,5`（`runs/opt_b39_sh1`）：40 层编完、进入首步后
+8 卡 100% 空转 4 分钟、零 step 输出，与 12.62.3 里 `BALANCE+HOIST=swiglu_moe_experts` 的挂死同类。
+
+要点：这次移动**通过了编译器自己的 per-GPU 依赖/死锁检查**（`_balance` 里 `ok()` 对 8 张图逐一跑
+`check_deadlock_free`），运行时仍然死锁。所以那条检查只保证"任务图无环"，不保证"轮询顺序可实现"——
+megakernel 里消费者靠 `cnt` 轮询生产者，跨 SM 改放置会改变轮的先后，静态图看不出来。
+
+**结论：跨 SM 移动只对"无 poll 依赖的尾巴节点"安全**（`hc_post_combine`、`engram_gate` 这两类已验证），
+对 GEMM 生产者不安全。旁路重叠这条线要继续，只能走"不改变 gemm 所在 SM、只改同 SM 内顺序"（HOIST 类，
+但 HOIST 在 swiglu 上也会挂）或真正的内核改动，不能靠 MOVE 把 shared 链路揭走。
+
+**成本文件**：`/tmp/tt.json`（2026-11-28 的 `--task-times`）仍可用；B2' 原样复现依赖它存在。
+
+### 12.62.46 逐 node 账（空闲、B2' 调度）：临界 SM 上到底是谁在占时间
+
+`runs/opt_b39_tt`（06:25–06:33Z，首尾 util 全 0）：B2' 的调度环境 + `DSV41_STATIC_TIMING=1` +
+`--task-times`，40 层，墙钟 3.731 ms（timing build 让 kernel 略慢，作比例用）。
+汇总口径：每层取"占用最重的那条 SM"，把它 40 层的时间按 node 加起来。
+
+| node | 40 层合计 | 每层 | 出现层数 | 占临界占用 |
+|---|---:|---:|---:|---:|
+| `swiglu_moe_experts` | **1603 µs** | 40.1 | 40/40 | **48%** |
+| `gemm_fp8_tile` | **996 µs** | 24.9 | 53 次 | 30% |
+| `hc_post_combine` | **539 µs** | 13.5 | 39/40 | 16% |
+| `gemm_tile` | 111 µs | 2.8 | 19 | 3% |
+| `indexer_score` | 84 µs | 2.1 | 8 | 3% |
+| `allreduce_send` / `sum_store` / `engram_gate` / `gather_f32` | 100 µs | — | — | 3% |
+
+**三条全局账（这轮最重要的数）**
+
+```
+Σ max-SM busy   3.311 ms   <- 当前设备地板（墙 3.712 = 3.311 + 0.40 的 launch 间隙）
+Σ mean-SM busy  2.844 ms   <- 每条 SM 负载完全均分后的地板
+均衡余量        0.466 ms
+均分之后到 2.0   0.844 ms   <- 必须靠算子变短，没有别的路
+```
+
+**为什么 wo_b 那个 67 µs 的 tile 删了不掉墙钟（B26b 只 −17 µs）**
+
+fused20 的 sm42 上 `gemm_fp8_tile pos=[10,1]` 是 67.4 µs，`st0` 在 +2.4 µs、`st1` 在 +66.5 µs，
+即它是**真在算**（不是 poll 等待；`busy` 与 `end−start` 都是 67.4）。但那一层的 max 是 121.7、mean 是 107.7：
+把它从 sm42 上摘掉，sm42 掉到 54.7，**新的 max 立刻回到 ~110 的另一条 SM**。层内负载已经贴着 mean，
+所以删单个 tile 只是把 max 挪个位置。这一点同时解释了 12.62.18 的 B26b 与 12.62.3 里"估 max 下降、墙钟不降"。
+
+**`busy` 的口径**：`busy = 该 SM 下一条 task 的 start − 本条 start`，会把"等依赖"算进上一条。
+本轮的 `end−start` 之和（3434 µs）**大于** `busy` 之和（3311 µs），说明 task 之间有重叠（下一条在本条 end 前
+就开始），所以逐 node 用 `end−start` 更接近真实工作量；差别只有 4%，不影响上面的排序。
+
+**对"旁路重叠（shared / engram）"这条线的定论**
+
+- `engram_gate` 在临界 SM 上只有 **22 µs / 40 层**（0.5 µs/层，2 层出现）——这条已经没什么可挖。
+- shared expert 的 gate|up（grid `5,5`）在临界 SM 上约 **4.5 µs/层**；shared down（`40,1`）、
+  SwiGLU 的 `act_quant`（`1,1`）更小。FINDINGS 12.62.33 把它们列为"pole"，逐 node 账不支持这个排序。
+- 这条线上真正值钱的是 `hc_post_combine` 539 µs，而 B2' 的 MOVE 已经吃掉其中 80 µs 的墙钟。
+- **剩下的 466 µs 均衡余量，在"跨 SM 搬 GEMM 会死锁"（12.62.45 的 sh1）约束下，只能靠搬小节点
+  （hc_post / engram / indexer）去贴，而这些节点每层只有十几微秒。**
+
+结论：**第 3 条（旁路重叠）的天花板 ~0.5 ms，且大部分已在 B2' 里**。要往 2.0 ms 走，必须动
+`swiglu_moe_experts`（1603 µs，48%）——它是 148 个 CTA 一 SM 一个，天然没法被藏，只能变短或拆细。
+
+### 12.62.47 修正 12.62.45 的死锁结论；`swiglu_moe_experts` 的真因是专家行数偏斜，不是 kernel 慢
+
+**(a) sh1 并没有死锁。** `b39_sh1`（`MOVE=hc_post_combine,engram_gate,gemm_fp8_tile@5,5`）
+在 06:12:59 起跑、06:25:05 正常收尾，40 层 **3.7119 ms**（p10 3702.1 / p90 3733.3）。
+跨 SM 搬 GEMM **跑得通**，只是不赚（vs B2' 3.712，同值）。12.62.45 里"跨 SM 搬 GEMM 会死锁"作废，
+改为：**能搬，但不改墙钟**，因为它只是把同一片工作挪到另一条已经在忙的 SM 上。
+
+**(b) `swiglu_moe_experts` 在临界 SM 上的 40 µs/层，来自该 SM 分到的专家行数，不是 kernel 算得慢。**
+148 个 CTA、一 SM 一个，每层跨 SM 的分布：
+
+```
+Σ max  2575 µs   |   Σ mean 1121 µs   |   Σ min 729 µs       (40 层，148 SM)
+偏斜    +1454 µs  <- 若每条 SM 都只跑平均量，这一项直接消失
+fused20:  max 95.9   mean 37.2   min 18.6   -> max/min = 5.2x
+fused32:  max 95.0   mean 38.2   min 18.8
+```
+
+即：热专家单 SM 独占，冷专家三分之一空闲。**这会改写优先级第 3 条的结论**——"旁路重叠"的
+对象不是 shared/engram，而是**把热专家的行拆到多条 SM**。
+
+**(c) `hc_post_combine` 同样偏斜，但量级小**：Σ max 1337 / Σ mean 927 / Σ min 467，偏斜 410 µs；
+它每层只有 8 个 CTA 撒在 148 条 SM 上，B2' 的 MOVE 已经吃掉其中最重的一部分。
+
+**(d) 优先级的重排（据 12.62.46/47 的实测）**：热专家行再分配（上限 ~1.4 ms 的偏斜）>
+mxfp8_ll 提速（GEMM 996 µs 里的 382 µs 大片）> 均衡余量 466 µs > 旁路重叠（已基本吃完）。
+
+### 12.62.48 `SPREAD` 生效：B40 = 3.664 ms；swiglu 的偏斜形态是"量化台阶"，不是连续分布
+
+**(a) B40 `SPREAD=hc_post_combine`**（06:41–06:51Z，首尾 util 全 0，`DSV41_FUSE_LOG=1` 确认每层
+实际搬了 1–4 个 hc_post）：
+```
+B40_sp_hc   3.664 ms  (p10 3.658 / p90 3.730)     vs B2' 3.712   ->  -48 us
+```
+这说明 `hc_post_combine` 的跨 SM 偏斜（12.62.47 的 Σmax 1337 / Σmean 927）**确实有 48 µs 是
+max-drop 判据漏掉的**，SPREAD 的配对局部判据能吃到。第二个臂 `SPREAD=hc_post,engram_gate` 在跑。
+
+**(b) swiglu 每 SM 时长是离散台阶，不是连续分布**（fused20，148 个 CTA）：
+```
+15-19 us : 76 SMs     20-24 : 22      25-29 : 1     30-34 : 2
+60-64 us : 27 SMs     75-79 : 1       80-84 : 1     85-89 : 5     90-94 : 11     95-99 : 2
+min 18.6  p25 18.9  med 19.5  p75 64.2  max 95.9
+```
+台阶宽度 ≈ 19 µs。**这个 19 µs 是一个 T=1 工作项（一个驻留专家 × 一个 W2 输出片）的单价**：
+1 项 ≈ 19 µs，2 项 ≈ 38（空档），**3 项 ≈ 60 µs**，5 项 ≈ 95 µs。也就是说一条 SM 拿到 3 个以上
+驻留专家时，每个都按 19 µs 线性叠加，**没有流水重叠**——118 条 SM 停在 1–2 项、少数 SM 扛 3–5 项。
+
+**(c) 结论（这一步是新的，之前没量出来）**：`swiglu_moe_experts` 的问题不是"某个专家特别重"，
+而是 **LAT=64 → OT2=2 → 每专家 2 个 19 µs 工作项被同一个 CTA 串行做**。总工作项 30 × 2 = 60 个
+分给 148 条 SM 时落到一条 SM 上就是整数个 19 µs。要削它，只有两条：
+- 把 19 µs 单价降下来（W13/W2 的 MMA 与 epilogue 重叠，或用 mxfp8_ll 那条 9 µs 的 GEMM）；
+- 把"每专家 2 项"拆到两条 SM（需要 lat 降到 128 以内，`LAT/128` 才是 2 的来源）。
+
+注意 12.62.46 里"swiglu 在临界 SM 40 µs/层"与这里的 p75=64 不矛盾：46 是"最重 SM 的均值"，
+这里是全 148 条 SM 的分布，最重的那条就是 90–96 µs 档。
+
+### 12.62.49 撤回 12.62.47(c)：swiglu 的跨 SM 差异是**抢活**，不是浪费
+
+把每层的 swiglu 时长和"该 SM 上其他节点的时间"做相关：
+
+```
+fused20   corr = -0.99    swiglu mean 37.2   other mean 74.7
+fused32   corr = -0.99    swiglu mean 38.2   other mean 72.7
+fused14   corr = -0.98    swiglu mean 29.4   other mean 57.1
+fused1    corr = -0.95    swiglu mean 26.8   other mean 40.5
+```
+
+**−0.99 说明队列在正常工作**：`run_dynamic` 用 `atom_inc_lane0(g.cnt + W2NEXT)` 逐个偷工作项
+（每 SM 起手 `pre_idx` 也是同一个原子计数器），先干完其他活的 SM 抢到更多专家项、时长更长。
+12.62.47(c) 把 2575/1121 当成 1.4 ms 的浪费，**是错的**：那 1454 µs 的"偏斜"是平衡的结果，不是损失。
+
+**真正剩下的不均衡只有 Σmax−Σmean = 467 µs**（12.62.46）。来源是**收尾量化**：
+一条 SM 拿到最后一项后要把它跑完，而这一项最贵是"2 个 W2 输出片"的 2-tile entry。
+`n4 = ((n2*4/5)/OT2)*OT2` 让前 4/5 的 slot 走 2-tile entry、尾部 1-tile，收尾单元仍偏大。
+
+因此下一步不是"把热专家拆到多条 SM"（已经在拆了），而是**把队列项拆细**：
+`STATIC_SWIGLU_FINE` 让每个 W2 entry 只带 1 个输出片（`n4=0, t1=n2, off1=n2e=0`），
+收尾单元从 ~2×19 µs 降到 ~19 µs。tile 集合、每 slot 的 tile 顺序都不变，**逐位相同**。
+
+### 12.62.50 B41 死锁：跨 SM 搬 GEMM 的边界是"搬几个"，不是"能不能搬"
+
+修正 12.62.47(a)。`sh1` 只搬了一个 tile（`gemm_fp8_tile@5,5`）并且正常收尾 3.7119 ms，
+我从 n=1 外推出"跨 SM 搬 GEMM 跑得通"，过宽了。
+
+**B41**（`SPREAD=hc_post_combine,gemm_fp8_tile`，调度器每层实际搬 **89** 个 task，
+load 107.8 max / 91.6 mean）在 07:05:58 输出完 40 层编译后**挂死**：
+- `run.log` 7 分钟无新行；
+- 8 张 GPU 全部 100% util、各 ~46.6 GB；
+- rank 进程 CPU time 10:41 / elapsed 18:25，持续自旋 → 全 SM 轮询死锁，不是变慢。
+
+结论（当前证据支持的版本）：
+- 搬**尾节点**（`hc_post_combine` / `engram_gate`）安全 —— B40 已验证 3.664 / 3.673；
+- 搬**单个** producer GEMM 可能碰巧安全（sh1, 3.7119），但那是运气，不是保证；
+- 一次搬几十个 producer GEMM 必然改掉跨 SM 的 consumer 轮询顺序 → 死锁。
+
+因此 `SPREAD` 只对尾节点可用。**这一刀到此为止**，B42 起改走 swiglu 收尾细化（12.62.49），
+那条不换 SM、只改队列切法，不触碰轮询顺序。
+
+### 12.62.51 B42 `STATIC_SWIGLU_FINE` 负结果：队列切细更慢（3.704 vs 3.664）
+
+`-DSTATIC_SWIGLU_FINE=1`（每个 W2 entry 只带 1 个输出片，收尾单元 2x19 us -> 19 us），
+其余与 B40a 完全相同（`MOVE=hc_post,engram` + `SPREAD=hc_post_combine`，
+40 层全新编译，首尾 util 全 0）：
+
+```
+B42_fine   3.704 ms  (p10 3.697 / p90 3.731)
+B40a       3.664 ms  (p10 3.658 / p90 3.729)   ->  +40 us  WORSE
+```
+
+**原因**：2-tile entry 一次 claim 做两个 tile，把 claim 开销（mbar_wait / 原子计数器 /
+queue publish）摊到两个 tile 上；切成 1-tile 后 claim 次数从 n2/2 涨到 n2（60 -> 60 项，
+即 +30 次），每次的 barrier 往返贵过省下的收尾半格 19 us。
+
+**结论**：swiglu 的收尾量化不是靠"切细队列"能拿的。`OT2 = LAT/128 = 2`（LAT=64）是
+模型形状决定的，每个专家 2 个输出片；要么接受 2-tile claim 的粒度，要么去降单 tile 的
+19 us 单价（epilogue/MMA 重叠、mxfp8_ll），**没有第三条**。
+
+**记账**：3.792（干净 A）-> 3.712（B2'）-> 3.664（B40a）。已关闭：SPREAD 搬 producer GEMM
+（死锁，12.62.50）、engram 参与 SPREAD（-9 us）、SWIGLU_FINE（+40 us）。
+
+### 12.62.52 全局账 + swiglu 队列硬数字：3.664 ms 全是延迟，不是带宽也不是算力
+
+**(a) swiglu 队列规模（B43，1 层，`-DSTATIC_SWIGLU_DEBUG=1` 实测打印）**
+```
+LAT=5120  OT2=40  MT13=5  IRP=384   n_live=6  n13=30  n2=240  nentries=190
+```
+每 rank 每层只有 **6 个存活专家**（T=1、topk 6），270 个 tile 切成 190 个队列项
+（30 个 W13 + 80 个 2-tile W2 + 80 个 1-tile W2）。148 条 SM 分 190 项 → 每 SM 约 1.3 项，
+每项 ~20 µs，所以临界 SM 只拿 2 项 ≈ 40 µs（与 12.62.46 的 40.1 一致）。
+
+**(b) 全局 SM-time 账（40 层，所有 148 条 SM 全量加总，不是只看最重 SM）**
+```
+node                   global       us/SM/layer   share   max-SM us/layer
+swiglu_moe_experts    165.8 ms         28.0        37%        40.1
+gemm_fp8_tile         163.5 ms         27.6        37%        24.9
+gemm_tile              80.4 ms         13.6        18%         2.8
+（其余 8 个节点合计     34.7 ms          5.9         8%）
+-------------------------------------------------------------
+GLOBAL                444.4 ms         75.1 us    100%
+```
+每层墙 91.6 µs、每 SM 忙 75.1 µs → **利用率 82%**，层内起步缝 8.8 µs/层。
+
+**(c) 到 2.0 ms 的硬算术**
+```
+2.0 ms 墙 x 148 SM = 296 ms 全局 SM-time 上限
+现在 444 ms  ->  必须砍掉 148 ms（-33%）的真实工作量
+```
+这不是调度能拿的：调度只能把 Σmax 3.311 压到 Σmean 2.844（已拿走 128 µs）。
+**必须把三类 GEMM 的总工作量砍掉三分之一。**
+
+**(d) 为什么说"全是延迟"**：每 rank 每层 swiglu 的唯一权重字节 ≈ 29.5 MB（6 专家 x
+(2x320 + 320) x 5120），算力只需 118 MFLOP。实测 28 µs/SM x 148 = 4144 µs SM-time，
+折合 **28 GFLOP/s（约峰值 0.001%）**、**40 GB/s/GPU（约 HBM 的 0.5%）**。
+1.18 GB 全模型权重在 2 ms 内读完只要 590 GB/s 聚合 —— **带宽上 2 ms 完全可行**。
+瓶颈是每个 CTA 把 40 个 K-tile 串行走完，TMA 延迟没有被足够多的在途 K-tile 盖住。
+
+**结论**：往 2 ms 走的唯一有效方向是**提高每 SM 的在途 K-tile 深度**
+（swiglu 的 ring / gemm_fp8_tile 的 stage 数），让单 tile 从 ~9.5 µs 掉向带宽地板，
+而不是继续在调度、队列粒度和跨 SM 搬任务上打转（那三条已分别被 B41/B42/B40b 关闭）。
+
+### 12.62.53 ring 深度是死巷：5 -> 6 只赚 1.1%，7 装不下
+
+把 `config.cuh` 的 `SMAX`（T<=16）做成可覆盖宏 `STATIC_RING_STAGES_T16`，
+`static_megakernel.py:ring_stages()` 同步读同名环境变量（否则生成的 layer.cu 里
+`static_mk::SMAX == 5` 这条 Python/C++ 一致性守卫会挡住）。8 层口径，空闲，其余与 B40a 相同：
+
+```
+SMAX=5   692.6 us  (p10 680.4 / p90 709.2)
+SMAX=6   684.7 us  (p10 673.9 / p90 717.9)    -7.9 us  (-1.1%)
+SMAX=7   static_assert 失败: "the dynamic shared memory of one SM"
+```
+
+`SMAX=7` 撞 smem：一个 stage 是 `W_STAGE 32768 + TW*256`，swiglu 还要在 ring 之后放
+`SMAX x 2 x SF_CHUNK`、h_q 的 scale 和 128 x TW x 4 的累加器；**6 就是这个形状的上限**，
+与 config.cuh 原注释"6 do not fit ... next to moe_experts' shared tables"一致。
+
+**为什么只赚 1.1%（这条比数字本身重要）**：B39 的 fused20 直方图给出
+1 项 ≈ 19 us、3 项 ≈ 60 us、5 项 ≈ 95 us，**边际单价 (95-19)/4 = 19 us 与第一项完全相等**。
+若瓶颈是流水填充，边际必须明显小于首项；相等说明每个工作项是**独立的串行延迟**，
+项与项之间没有重叠。所以加深 ring 只把单个项内部的 40 个 K-tile 从 5 个在途提到 6 个，
+而 190 个项之间的串行没有被触及 —— 1/40 的量级，正是测到的 1.1%。
+
+**结论**：`SMAX` 这条线关闭（+1.1%，且 7 已不可行）。下一步必须动**项与项之间的重叠**：
+`190` 个 queue entry 由 warp0 单点 publish、W2QD=4 个槽位，若槽位/发布被这一条路径卡住，
+项就会串行。这需要在 1 层上取 warp 级时间戳确认，而不是继续调深度。
+
+### 12.62.54 一个 swiglu 项的 19 us 里，5.6 us 是每 SM 固定开销
+
+B45：1 层、`-DSTATIC_SWIGLU_PHASE=1`，在 swiglu 内插 4 个相位戳
+（entry / x_q ready / phase switch done / table built / MMA+epilogue done），sm 0-7 打印。
+
+稳态（每 SM 约 2 个队列项的 SM，单位 ns）：
+
+| 相位 | 中位数 | 占比 | 说明 |
+|---|---:|---:|---|
+| `wait_xq`（等 act_quant 的 counter） | 2 240 | 14% | 148 条 SM 全在等 `act_quant#31` 这一个 task |
+| `phase_switch` + 12 次 `prefetch_tmap` + fence | 2 016 | 13% | 每次 launch 重做（`ring_relaid` 只在单次 launch 内有效） |
+| `build_table`（路由表，每 SM 各自建一份） | 1 664 | 10% | 148 份相同内容 |
+| **MMA + epilogue**（真正的活） | **10 016** | **63%** | |
+| 合计 | 15 904 | | |
+
+40 层外推：固定开销 5.6 us x 148 SM x 40 层 = **33 ms** 的全局 SM-time（444 ms 的 7.5%），
+落在墙钟上是 **约 0.22 ms**（每条 SM 每层都付同样的钱，所以 max 同比降）。
+这是目前量到的**单项最大可回收量**，比 SPREAD 的 48 us 大 4 倍。
+
+**三个分支的可动性判断（据代码，不是猜）**：
+- `wait_xq`：`XQ` 节点的 grid 是 `[1,1,1]`（solver_plan_layer.cu case 15 的
+  `StaticNode<1, 1, 1, 256, 31, ...>`），即 **148 条 SM 一起等同一条 act_quant**。这是
+  天然的单点；act_quant 是 producer，按 12.62.50 的边界不能随便搬 SM。
+- `phase_switch` 的 12 次 `prefetch_tmap`：描述符缓存是 per-launch 状态，
+  `L.ring_relaid` 挡不住跨 launch 重复。
+- `build_table`：每 SM 一份 shared-memory 路由表，内容相同但**必须各建一份**（各自读），
+  能省的只有"建"的指令数，不是数据。
+
+**结论**：swiglu 剩余的优化空间分两块——10 us 的真活（MMA，占 63%）和 5.6 us 的固定开销（37%）。
+B21 已知同形状 GEMM 用 FlashInfer mxfp8_ll 能到 8.74 us **整段** wo_b，但 B22-B26 已证明
+in-graph 替换被 launch seam 吃掉（B24 4.53 / B25 4.71 / B26 wo_b NOP 只 -17 us）。
+因此固定开销这 0.22 ms 是**当前唯一低风险可回收量**。
+
+### 12.62.55 到 2 ms 的路只剩一条：自己写一个 low-M MXFP8 GEMM task
+
+**事实核查**：`include/mirage/static_megakernel/tasks/` 里 50 个 task 头文件中**没有任何 mxfp8 /
+low-latency GEMM**（最接近的是 `gemm_fp8_tile.cuh` 本身）。B21 量到的 8.74 us 来自
+FlashInfer 的 `cutedsl_low_latency`，那是 Python 侧 host 调用 + CUDA-graph 捕获，
+**不能在静态 megakernel 的 C++ task switch 里调用**。所以 B22-B26 那四次尝试本质是
+"host 注入"，被 launch seam 吃掉（B24 4.53 / B25 4.71 / B26 -17 us），不是 mxfp8 本身不行。
+
+**账目结论**：
+```
+当前 3.664 ms
+可调项全部已用尽：
+  SPREAD=hc_post            -48 us   (已采纳)
+  MOVE=hc_post,engram       -80 us   (已采纳)
+  SWIGLU_FINE               +40 us   (关闭)
+  ring 5->6                 -7.9 us  (采纳，7 装不下)
+  swiglu 固定开销上限        -220 us  (待做，最难的一条才 0.22 ms)
+目标 2.000 ms  ->  仍差 1.44 ms
+```
+剩下的 1.44 ms 只能来自把 `gemm_fp8_tile`(163.5 ms) + `swiglu` 的 MMA 部分(约 100 ms)
+换成每 SM 高在途深度的 low-M 实现。**这需要在 static_megakernel 里新增一个 task 类型**
+（照 `gemm_fp8_tile.cuh` 的 TMA + mbar 结构，改成多 K-tile 交错、去掉 2-tile claim 的串行），
+不是改环境变量能到的地方。这是一次 kernel 级的工程量，也是唯一剩下的路。
+
+### 12.62.56 swiglu claim 粒度：3-tile 略优，4-tile 变差（非单调）
+
+B42 的 1-tile(+40us) 与 2-tile(基线) 之间只测了两点，不足以定方向。补测更粗的
+`STATIC_SWIGLU_COARSE`（每个 W2 queue entry 带 N 个输出片；tile 集合与每 slot 顺序不变，
+所以逐位相同，只改队列切法）。8 层口径，空闲，其余同 B40a：
+
+```
+COARSE=2 (基线)  692.6 us  (p10 680.4)
+COARSE=3         685.1 us  (p10 676.2)   -7.5 us
+COARSE=4         697.2 us  (p10 681.2)   +4.6 us
+COARSE=1         703.6 us  (B42, p10 697.4)  +11 us
+ring SMAX=6      684.7 us  (p10 673.9)   -7.9 us
+```
+
+**是非单调的，最小值在 3**：粗一点少一次 claim 往返，但太粗会让 190 个 entry 变成 90 个，
+分不到 148 条 SM，重新引入 12.62.47 的收尾量化。两个效应在 3 处交叉。
+
+这也是对 12.62.51（"切细不行、只有降单价一条路"）的修正：**claim 粒度确实有最优值，
+但最优值与基线只差 1.1%**，因为 claim 开销本身只有每项 1-2 us 量级，不是 19 us 的主项。
+
+### 12.62.57 墙会移动：删掉 swiglu+wo_b 之后，新墙是 `hc_mix` 那个 69 us 的 GEMV
+
+用已采的 `opt_b39_tt/task_times.json` 直接投影"某节点整体删掉"后每条 SM 的负载
+（纯离线计算，不重跑）：
+
+```
+                     Σmax      Σmean     max/mean   util
+baseline            3.605 ms  3.003 ms    1.20      83%
+swiglu NOP          2.808 ms  1.882 ms    1.49      67%
+dual NOP (swiglu+    2.227 ms  0.777 ms    2.87      35%
+          gemm_fp8)
+```
+
+（Σ 来自 40 层逐层取"最重 SM"，不是全量加总，口径同 12.62.46；实测 B27a 3.05 /
+B27b 2.93 与此一致，差在 launch gap。）
+
+**dual NOP 之后那 2.227 ms 里，最重 SM 上剩下什么（40 层合计）**：
+```
+gemm_tile        1640 us   41.0 us/层   <- 73%
+hc_post_combine   241 us    6.0
+sum_store         107 us    2.7
+indexer_topk      107 us    2.7
+act_quant          57 us    1.4
+indexer_score      46 us    1.2
+sparse_attn        27 us    0.7
+```
+
+**根因不是"活多"，是 grid 太小**：这些 69 us 的 `gemm_tile` 是 `hc_mix`
+（`demo.py:250` 的 `grid["hc_mix"] = (1, 32, 1)`，K 20480 切 32 个 K-part，
+M=1/N=128/K=640 的瘦 GEMV）。**32 个 CTA 只占 32 条 SM，另外 116 条空着**，
+而每个 tile 要 69 us —— 对一个 K=640 的 GEMV 这是纯延迟，不是算力。
+`fused39`（head 层）更极端：231 个 gemm_tile、Σ 7175 us，是其它层（约 2100 us）的 3.4 倍。
+
+**这解释了为什么"删掉大 GEMM"也不够**：dual NOP 的 Σmax 2.227 ms 里，
+`gemm_tile` 已经占 73%，而它的墙钟来源是 **32 路并发只覆盖 148 条 SM 的 22%**。
+所以在提速 swiglu 的同时必须把这个 grid 铺开，否则墙只会从 swiglu 移到 hc_mix。
+
+**另外确认了一个已存在的豁免**：head 层（L39）**完全不参与 BALANCE/SPREAD**
+（`dsv41_static_layer.py:1465` 起的 `if (BALANCE or HOIST) and sm.head:` 分支），
+注释记录 "layers<=20 OK, layers=40 HUNG at fused L39" —— 与我本轮测到的
+B41 死锁（12.62.50）是同一类问题：动 producer 的 SM 会挂。所以 L39 从未被均衡过，
+而它恰好是最重的层。
+
+### 12.62.58 B49 `hc_mix` 64 CTA：负结果（3.744 vs 3.637），并把 12.62.57 的预判推翻
+
+**手法**：`hc_mix`（`gemm_tile`，`K=20480, N=128`）原来 `grid=(1,32,1)`，32 个 CTA、
+每个 `ROWS=128`。改成 `x=2` → `ROWS=64`、64 个 CTA（`DSV41_HC_MIX_GRID="2:32:1"`，
+在 `demo/deepseek_v4_1_moe/demo.py` 的 `grid` 字典处生效，所以子层的 schedule 自己就带 64 个任务）。
+`y=32` 不动 —— y 就是 split 数，也就是 `hc_coef` 对 split 的 fp32 求和边界，动它就不是 bit-exact 了。
+
+**`hc_coef` 的 `static_assert(MIX::x == 1)` 是过严的，已换成精确条件**。读者的真实不变式：
+`hc_coef` 只读每行的 `[0, 2*NMIX)` = 前 48 列（`mix + (split*T + t)*128 + {0..23}` 与
+`+{24..47}`，两个 `float4` 轮询）。一个 `gemm_tile` 任务写自己那 `ROWS` 行是写整行的，
+所以只要 `ROWS >= 2*NMIX`（=48）它就覆盖读者要的全部列，0xFF 轮询语义也不变。断言改为
+`N % x == 0 && N/x >= 2*NMIX`。`N=128` 时 x=2 给 64 行，合法；x=3 给 42 行，不合法 ——
+**所以 x=2 是这条路（不改数值）能拿到的上限，x 不能再大**。
+
+**结果：3.744 ms（p10 3735.4），比 B47 的 3.637 慢 107 us。** 关掉（默认仍是 `1:32:1`）。
+
+**为什么慢**：`hc_mix` 的 SM-time 是守恒的（同一份字节、同一批 K tile）。x=1→2 只是把同样的
+工作从 32 条 SM 摊到 64 条，每条任务多付一次 TMA/描述符建表，还要多一份 64 行权重盒的描述符。
+而它**根本不在临界 SM 上**（见 12.62.59：`gemm_tile` 在临界 SM 上只有 3.8 us/层），所以
+"铺开" 只偷走别的任务本来能用的 SM 时间，没有任何临界路径收益。
+
+**这推翻了 12.62.57 的预判。** 那一节的 73% 是从 dual-NOP（B27b，2.93 ms）的**假设**
+投影里读出来的：删掉 swiglu 和 wo_b 之后，临界路径自然落到剩下的 `gemm_tile` 上。
+但那是"把墙挪过去"的投影，不是当前 3.637 ms 的真实构成。真实构成见 12.62.59 ——
+**当前临界 SM 上 `gemm_tile` 只占 4.6%**，拿它当主攻方向是错的。
+
+### 12.62.59 真实预算：3.637 ms 的层里，临界 SM 82.8 us、平均 71.1 us，2 ms 需要砍掉 30% 的活
+
+用 `opt_b39_tt/task_times.json`（40 层 × 148 SM 的逐任务时间）直接算，不再靠投影：
+
+**全局 SM-time 预算（每层，40 层平均）**
+
+```
+node                    tasks/层   SM-time/层   占比    单项均值   单项最大
+swiglu_moe_experts        148.0      4154 us   39.5%    28.1      95.9
+gemm_fp8_tile             235.2      3740 us   35.5%    15.9      72.5
+gemm_tile                 110.9      1750 us   16.6%    15.8      71.4
+sum_store                  80.0       220 us    2.1%     2.7      11.9
+indexer_score              20.4       188 us    1.8%     9.2      14.6
+hc_post_combine             8.0       186 us    1.8%    23.3      35.7
+sparse_attn                 4.8       172 us    1.6%    35.9      74.8
+其余（allreduce/hc_coef/act_quant/topk/q_norm/kv_post/engram/...）   约 114 us  1.1%
+------------------------------------------------------------------
+合计                                10524 us/层
+```
+
+**关键推论（这条决定了 2 ms 能不能到）**：
+`10524 / 148 = 71.1 us` 是**每层所有 SM 的均值负载**。也就是说
+
+> **即使把负载做到完美均衡、零尾巴、零启动间隙，当前这份工作量也只能到 71.1 us/层 = 2.84 ms。**
+
+实测：平均 SM 71.1 us、临界 SM 82.8 us、墙钟 90.9 us/层。所以均衡 + 消间隙能拿回的是
+90.9 − 71.1 = **19.8 us/层，约 0.79 ms**（3.637 → 约 2.85 ms），这正好和 dual-NOP 的 2.93 ms
+对得上（NOP 掉 swiglu+wo_b 只删掉约 0.6 ms 的活，剩下的就是 71 us 的地板）。
+
+**要到 2.0 ms = 50 us/层，总 SM-time 必须从 10524 降到 ≤ 7400 us/层，即砍掉 30% 的活。**
+这不是调度问题，是工作量问题。
+
+**临界 SM 的逐层构成（决定墙钟的那一条 SM）** —— 两种形态：
+
+- 形态 A（大多数层，72–74 us）：`swiglu_moe_experts` **55–59 us** + `hc_post_combine` 14–15 us。
+  swiglu 一条任务就吃掉临界 SM 的 80%。
+- 形态 B（L0/2/3/8/9/13/14/20/23/24/25/26/28/32/33/36/37，92–122 us）：
+  `gemm_fp8_tile` 一个实例 **28–67 us**（`pos (9,1)/(10,0)/(10,1)/(11,0)`，即
+  `grid (40,2,1) params (0,1024,5120,1,0,1)` 的 **K=1024 N=5120 down-projection**）。
+
+形态 B 里那几个 65–67 us 的实例和同形状的 30 us 实例差 35 us，而它 `polled=1` ——
+`busy = end − start` 里包含等生产者的时间，所以这 35 us 是**起了个头然后干等**，
+不是算得慢。这 5 层（20/24/28/32/36，正好每 4 层一次）同时还有 swiglu 均值 37 us（vs 26）
+和 swiglu 最大 92–96 us（vs 58），是一组需要单独看的病态层。
+
+**顺带确认 swiglu 的 4154 us 不是"浪费"**：跨 SM 的 sum 每层 3.7–4.5 ms 稳定，均值 26 us/SM
+和 10524/148 的份额一致，说明负载窃取把**均值**做对了；而 max 是 57–60 us，约 2.2× 均值。
+因为每个任务都进同一个队列一直偷到队列空，所以"某条 SM 的 swiglu 很长"= 它别的活少，
+这正是 12.62.49 的 −0.99 相关。层与层之间的总额是守恒的，**瓶颈是总量，不是窃取**。
+
+**下一刀在哪**（按 30% 的目标倒推）：
+- `swiglu_moe_experts` 39.5%：T=1 时它不是带宽打满（整层权重约 180 MB / 90.9 us ≈ 2.0 TB/s，
+  B300 的 HBM 约 8 TB/s，只用了 25%），所以是延迟/占用问题，还有空间。
+- `gemm_fp8_tile` 35.5%：235 个任务/层，均值 15.9 us、最大 72.5 us。形态 B 的干等要修。
+- `gemm_tile` 16.6%：均值 15.8 us × 111 个任务，且不在临界 SM 上 —— 优先级最低（B49 已证）。
+
+### 12.62.60 The 12-minute build is 40 serial nvcc of the SAME kernel
+
+Measured on B47's artefacts and by hand-compiling one `layer.cu`:
+
+| item | value |
+|---|---|
+| `layer.cu` -> PTX (`nvcc -ptx -O3`) | 3.09 s |
+| full compile -> `.so` (`sm_103a`) | **9.67 s** (6.6 s of it is ptxas) |
+| 40 fused layers, serial | ~6.5 min <- this is the observed "7 min at L38" |
+| host cores | 192 logical / 96 physical, idle during the build |
+
+Two facts decide how this can be attacked:
+
+1. **All 8 ranks write a byte-identical `layer.cu`.** md5 matches for fused0/fused10/fused38
+   across rank0..rank7. The `MIRAGE_STATIC_BUILD_CACHE` lock already collapses them to one
+   nvcc: a live run shows 24 `building the layer:` against 729 `from the build cache`.
+   So there is **no cross-rank waste left**.
+2. **Layers differ only in the plan tables.** `fused3` vs `fused4` vs `fused10` (all 127896 B)
+   differ in exactly **32 lines**, and every one of them is
+   `static const StaticTask static_tasks_gpu<N>[]` or `static const int static_list_begin_gpu<N>[]`.
+   The kernel body is byte-identical across layers.
+
+Those tables are compile-time constants: `generate_code` substitutes them via the `@TASKS@`
+template, i.e. the 62-entry per-SM list is baked into the kernel so ptxas can see it. That is
+why a schedule change forces a fresh 9.67 s ptxas pass even though the code is the same.
+
+Consequence: the build cost is **O(layers) x 9.67 s, single-threaded, while 192 cores idle.**
+The ways out, in increasing order of payoff and risk:
+
+- iterate on `--layers 8` (a schedule change is per-layer, so 8 layers is representative);
+  8 fused + 16 sublayer builds ~= 3 min instead of 12.
+- run the 40 nvcc in a pool and defer the `importlib` load + `rebind("@prime")`; needs the
+  build/load split because `self.sk = mpk.compile_static(...)` is followed immediately by
+  `self.sk.rebind("@prime", 0)` and `torch.cuda.synchronize(dev)` (dsv41_static_layer.py:1641).
+- drop the plan tables out of the compiled object into a runtime blob, so all 40 layers share
+  one `.so` and the fused stage costs a single 9.67 s build. This is the real fix, but it
+  touches the kernel ABI and the constant-folded task list, so it needs a bit-exact + TPOT
+  check on its own.
+
+### 12.62.61 The 8-layer loop: 12 min -> 48 s, and B52 never tested the hoist
+
+`runs/fast.sh` runs the fused chain at `LAYERS=8` against one shared build cache.
+
+| | 40 layers (B47) | 8 layers (fast.sh) |
+|---|---|---|
+| wall clock | ~12 min | **48 s** |
+| nvcc | 40 | **0** (40 cache hits) |
+| per layer | 90.9 us | **86.1 us** |
+
+The 8-layer per-layer number is **5.3% optimistic** (86.1 vs 90.9): fewer layers means less L2
+pressure and a smaller tail. So `us/layer` at 8 layers is a relative A/B instrument, not an
+absolute reading; scale by 90.9/86.1 and confirm the final answer at 40.
+
+**B52 never exercised the hoist.** Its runner sets
+
+    export DSV41_FUSE_MOVE=hc_post_combine,engram_gate,topk_route
+    export DSV41_FUSE_SPREAD=hc_post_combine,topk_route
+
+and `DSV41_FUSE_HOIST` is absent, so `[fuse] hoist:` never prints (grep count 0 in the log).
+B52 therefore only tested "add engram_gate + topk_route to MOVE/SPREAD", and that schedule
+**deadlocks at L0** on all 8 ranks.
+
+py-spy on the live rank: the main thread is in `cuStreamSynchronize` under
+`_read(...).float().to(d)` (e2e_decode.py:492, called from `eg_next_x_into` -> `step`). That
+`.to(d)` is a *synchronous* H2D copy, which waits for the stream to drain, and the stream holds
+a fused megakernel that never retires. All 8 ranks sit at 100% SM utilisation / ~265 W --
+spin-waiting, not computing. `/proc/<pid>/io` is frozen (syscr constant) and RSS is pinned at
+275 GiB, so it is not an I/O or allocation stall.
+
+### 12.62.62 CLOSED: topk_route cannot be hoisted, moved, or spread (B52's premise is void)
+
+The plan was to hoist `topk_route` ahead of `sparse_attn` on SM0 and start all 148 swiglu tasks
+~16 us earlier (0.64 ms over 40 layers). Bisected on the 8-layer loop. All three mechanisms fail,
+for three different reasons:
+
+| arm | change | result |
+|---|---|---|
+| baseline (B47) | MOVE=hc_post_combine,engram_gate SPREAD=hc_post_combine | **86.1 us/layer** |
+| A1 | MOVE += topk_route | 93.3 us/layer (**+8.4%, worse**) |
+| A2 | SPREAD += topk_route | **DEADLOCK** (no step number 170 s after the build) |
+| HOIST | HOIST=topk_route | 85.5 us/layer, **0 moves**, 0 nvcc / 192 cache hits |
+
+The HOIST row is the decisive one: the generated `layer.cu` hashes identical to baseline, i.e. the
+8-layer kernel is byte-for-byte the same `.so`, so 85.5 vs 86.1 is run-to-run noise, and
+`[fuse] hoist: 0 within-SM moves (topk_route)` confirms nothing was reordered.
+
+Why, from `schedules/schedule_gpu0.json` of a B47 fused layer:
+
+    SM0 queue = [tid84 sparse_attn, tid286 topk_route, tid354 swiglu_moe_experts, tid502 sum_store]
+
+`topk_route` is at index 1 -- the only earlier slot is index 0, held by `sparse_attn`.
+- Its deps are tids 262..285; **none is on SM0**, so `lo = 0`.
+- Its succs include tid354 (`swiglu_moe_experts`), which sits at rest index 1, so `hi = 1`.
+- `lo=0 <= hi=1` and `lo < idx`, so the graph bounds **allow** the swap, yet it was not made.
+
+The blocker is `ok()` (`dsv41_static_layer.py:1229`) = `check_deadlock_free` per GPU. It rejects
+the swap because `sparse_attn` and `topk_route` **both use the ring shared-memory as scratch**:
+
+    // a task that uses the ring area as scratch (sparse_attn, topk_route) ends with one
+    // [__syncthreads()] after its last shared-memory access
+    -- static_megakernel/tasks/gemm_fp8_tile.cuh:666
+
+Two ring-scratch users on one SM are ordered by the ring barriers, and reordering them relative to
+the GEMMs that own that ring is a deadlock the checker can prove. So:
+
+1. HOIST cannot move it (checked, rejected).
+2. SPREAD deadlocks -- it relocates across SMs using only the static graph, while the megakernel's
+   cross-SM handoff is a runtime poll; `pairs` is polled by 148 SMs and the spread target's queue
+   reached it only after tasks that wait on it.
+3. MOVE is strictly worse: a cross-SM move of a task whose consumers all poll it adds the
+   descriptor/arrival latency to the critical path.
+
+**Conclusion: the 16 us SM0 stall is structural, not a scheduling mistake.** topk_route must
+serialise after sparse_attn on that SM because they share the ring scratch. Buying it back means
+one of: shrink sparse_attn's 27.9 us on SM0, give topk_route a dedicated SM that is idle before
+28 us *and* is not polled from a cycle, or remove the ring-scratch contention. Reordering is dead.
+
+### 12.62.63 DONE: the build pool -- fused 40 layers 7.2 min -> 0.7 min, kernels unchanged
+
+12.62.60 measured the problem and left the fix open: the 40 fused `layer.cu` files differ only in the
+plan tables, so 40 serial nvcc passes (9.67 s each) were 7.2 min with 192 idle host cores. The fix here
+is a build pool, not a kernel change:
+
+- `static_schedule.compile_static(..., defer=True)` writes `layer.cu`, submits `_build_so` (nvcc + the
+  build cache) to a `ThreadPoolExecutor` and returns a `DeferredStatic`. `static_schedule.finish_static`
+  waits for the future and does the `importlib` load. The load stays on the calling thread: it is what
+  touches CUDA and the layer's exchange slot, so deferring it would move the CUDA context to a worker.
+- `dsv41_static_layer.StaticFusedLayer` / `StaticFusedPostMoE` take `defer`, and on the deferred path
+  return a `_finalize` closure that loads the module, synchronises, and re-arms `@prime` (the same
+  one-shot re-arm the serial path does).
+- `e2e_decode.py` queues every fused layer, then flushes with `fl._finalize()`.
+
+Measured, cold build cache (`static_cache_dtest40`, nothing reused):
+
+    [e2e] built 40 layers in 2.5 min on rank 0                      <- the sublayer stage, still serial
+    [e2e] queued 40 fused layers in 29.8 s on rank 0; waiting for nvcc
+    [e2e] loaded 40 fused layers (queued 29.8 s, total 0.7 min)
+    [e2e] 40 layers at position 31906: median step 3626.2 us = 3.63 ms (p10 3615.3, p90 3641.1)
+    FAST[dtest40] 40 layers, 90.7 us/layer
+
+7.2 min -> 0.7 min (10.3x), and 90.7 us/layer against the 90.9 us/layer serial baseline: the kernel is
+untouched, so the schedules, the `.so` and every output byte are what they were. Peak concurrency
+observed was 29 nvcc processes. The 8-layer loop agrees (85.9 vs 86.1 us/layer).
+
+Knobs: `DSV41_DEFER_BUILD=0` restores the serial path; `MIRAGE_STATIC_JOBS` (default 16) is the worker
+count. The 40 layers at 9.67 s each over 16 workers bound the fused stage at ~24 s and it landed at 0.7 min.
+
+What is left: the sublayer stage (80 compiles, 2.5 min) is now the largest block. It cannot take the same
+deferral as the fused layers because its buffers come from the compiled module -- the module must be
+loaded before the next sublayer's buffers exist.
+
+### 12.62.64 The sublayer stage is not compiling -- it is reading MoE weights (1.8 s of 2.0 s per layer)
+
+dtest40 (cold build cache) showed 49 real nvcc builds and 905 cache hits. Only ~5 of those builds are the
+sublayer variants (40 layers = 4 graph variants, byte-identical `layer.cu`, cache hits); the other ~44 are
+the fused layers. So the 2.5 min sublayer stage was not compilation, and 12.62.63's guess that it "cannot
+take the same deferral" was the wrong question.
+
+Phase timing (`MIRAGE_BUILD_TIMING=1`, per-phase prints in `e2e_decode.py` and inside `StaticMoE.__init__`):
+
+    [moe-ph] L0: weights  1.73s  shared-build  0.17s
+    [build-timing] StaticMoE          15.9 s   87.9%
+    [build-timing] StaticAttn          2.2 s   12.1%
+
+`moe_weights.layer_tensors` + `routed_tensors` (the checkpoint read) is 1.8 s of the 2.0 s a StaticMoE
+takes; the graph build and the module load together are 0.2 s. StaticAttn is 0.27 s a layer and not
+worth touching.
+
+Fix: `PrefetchedWeights` (dsv41_static_layer) reads one layer's MoE tensors, and `e2e_decode.py` runs the
+reads ahead on a small pool (`DSV41_E2E_PREFETCH_W`, default 4), handing each layer its tensors through
+StaticMoE's new `prefetched=`. Not `weights_from=`: that path feeds the same dict to `mhc_tensors(shared=)`
+and the mhc tensors are not in the read (measured: `KeyError: 'hc_fn_w'`). Same tensors, same values.
+
+    40 layers, warm:                    2m19s  ->  2m11s
+    StaticMoE, 8 layers:                15.9 s  ->  12.5 s
+    StaticMoE, 40 layers:               80 s    ->  59.6 s   (2.0 -> 1.49 s/layer)
+    40 layers TPOT:                     90.4    ->  90.7 us/layer  (3.63 ms; kernel untouched)
+
+The node has 4 TB of RAM with 3.4 TB in buff/cache and the checkpoint is 476 GB, so repeat runs read from
+page cache. The read is still ~5.9 GB/s aggregate over 8 ranks (1.1 GB a rank a layer in 1.49 s), and
+raising the pool from 1 to 4 only bought 1.2x: the limit is a shared resource, not per-thread CPU.
+
+Where it stands: the 40-layer build is 12 min -> 2m11s (5.5x), fused 7.2 min -> 0.5 min, sublayer
+2.5 min -> 1.2 min.
+
+### 12.62.65 HOP oneseg at 40 layers does NOT reproduce at 4/8 layers: the failure is layer-count dependent
+
+12.62.43's 29/29 was measured on 4 layers. Re-run at 8 and 40 with one parameterised script
+(`runs/hop_arm.sh`, `TAG= CUTS= EG_ASYNC= EG_X= ./hop_arm.sh <layers>`), data-path judge unchanged
+(`runs/dump_bitcmp_data.py`, the 29-ish cross-node tensors; kernel scratch excluded).
+
+8 layers -- bit-exact, and oneseg is 24% faster:
+
+| arm | segments | step | data path |
+|---|---|---|---|
+| seg3 `EG_ASYNC=0 EG_X=0` | 2 graphs `[(0,0),(1,7)]` | 1.044 ms | reference |
+| oneseg `EG_ASYNC=1 EG_X=1` | 1 graph `[(0,7)]` | **0.794 ms** | `exact=57/57` |
+
+Every `moe{L}_x_out` L0..L7 byte-identical. So the single-segment graph is right and it is the faster
+form at the scale 12.62.43 tested.
+
+40 layers -- `exact=15/283`, first divergence `attn02_h_pre`, first wrong `moe_x_out` at L2
+(`moe01_x_out` still identical). Two controls place the cause away from the segment structure:
+
+| arm | segments | step | data path |
+|---|---|---|---|
+| oneseg `EG_ASYNC=1 EG_X=1` | 1 graph `[(0,39)]` | 4.565 ms | 15/283 |
+| A: `EG_ASYNC=1 EG_X=1` + `CUTS=1,14` | **3 graphs `[(0,0),(1,13),(14,39)]`** | 4.551 ms | 15/283, same first diff |
+| B: `EG_ASYNC=1 EG_X=0` + `CUTS=1,14` | 3 graphs, same as seg3 | 4.544 ms | 15/283, same first diff |
+| seg3 `EG_ASYNC=0 EG_X=0` | 3 graphs, same as above | 4.995 ms | reference |
+
+A has exactly seg3's segment list and still fails at `attn02_h_pre`, so "one long segment" is not the
+variable. B drops EG_X and keeps only `EG_ASYNC=1`, and the same tensor diverges, so the gate NX
+arithmetic is not the variable either. What `EG_ASYNC=1` removes is the `torch.cuda.synchronize` at each
+Engram layer inside a segment (e2e_decode.py 1531-1541).
+
+The numbers are also not the whole story the divergence suggests: `attn02_h_pre` is 4 floats and differs by
+~10% relative while `moe_x_out` value ranges match to ~1% (absmean 0.0163 both) -- a small perturbation
+amplified, not a garbage buffer. Checked and rejected: oneseg's L2 tensors are not a copy of any other
+layer's (md5 against all 40 seg3 layers: no match).
+
+OPEN, and the next experiment decides whether any of the 40-layer numbers mean anything: rerun the
+VERIFIED arm against itself at 40 layers (`TAG=seg3_40_rep`). 12.62.43 established that seg3 vs seg3
+reproduces on the data path at 4 layers; if it does not at 40, then `exact=15/283` is a determinism
+finding about the 40-layer harness, not a defect in the single-segment graph, and the 40-layer arms above
+must be compared against a same-shape control instead.
+
+### 12.62.66 CLOSED (inverted): the single-segment graph is the reproducible one; the EG_ASYNC=0 3-seg arm is not
+
+12.62.65 left one question: is the 40-layer data path reproducible at all? Answer, and it reverses the
+premise of 12.62.43 -- **the 3-seg arm is the flaky one**.
+
+Determinism controls, 40 layers, same script (`runs/hop_arm.sh`), same dump mechanism:
+
+| arm | logits md5 | data path vs itself |
+|---|---|---|
+| seg3 run 1 `EG_ASYNC=0` | `5ade8873988854fa` | -- |
+| seg3 run 2 (same config) | `1adfa1612ba30b00` | `exact=15/283` |
+| oneseg run 1 `EG_ASYNC=1 EG_X=1` | `5771dadffe4ddde7` | -- |
+| oneseg run 2 (same config) | `5771dadffe4ddde7` | **`exact=283/283`** |
+
+Two runs of the same `EG_ASYNC=0` configuration produce two different final answers, and their mid-chain
+diff is the same `15/283` / `attn02_h_pre` that was read as "oneseg is wrong". Two runs of `EG_ASYNC=1`
+are byte-identical. So `exact=15/283` was measuring the reference's own drift.
+
+Independent anchor -- `runs/ref40_dump`, a 40-layer `e2e_decode` dump of the FUSE path (`HOP=0`,
+in-kernel AllReduce) written 2026-11-29 08:05, i.e. a different reduction path from HOP's mailbox:
+32-33 layers' `moe_x_out` compared:
+
+| arm | layers matching ref40 |
+|---|---|
+| oneseg `EG_ASYNC=1 EG_X=1` | **38/40** (both runs) |
+| seg3 `EG_ASYNC=0` | 1/40 (both runs) |
+
+oneseg's two exceptions are L00 and L13, and L13 is consumed by Engram layer 14's re-derivation from
+`streams_eg` rather than through `x_out`, so everything downstream re-aligns (L14..L39 all match).
+
+Three `EG_ASYNC=1` configurations agree bit-for-bit on the final logits, which also rules out the two
+candidate variables on their own:
+
+    oneseg          (1 graph, [(0,39)])               5771dadffe4ddde7
+    A  CUTS=1,14    (3 graphs, seg3's exact lists)    5771dadffe4ddde7
+    B  CUTS=1,14 EG_X=0 (3 graphs)                    5771dadffe4ddde7
+
+8 layers, where the earlier claim was made, holds up: `exact=57/57`, and oneseg is faster
+(1.044 ms -> 0.794 ms, one graph instead of two).
+
+**What this means for the goal.** "bit-exact against the verified EG_ASYNC=0 3-seg path" cannot be the
+acceptance test: at 40 layers that path does not reproduce itself, so no arm can be bit-exact against it.
+The single-segment graph is bit-reproducible run-to-run (283/283) and agrees with the independent FUSE
+40-layer chain on every layer on the data path. The judge has to be a stable arm -- oneseg itself as a
+run-to-run control, plus ref40 for path-independence -- not the 3-seg arm.
+
+Still open against the goal's wording: comparison against the *SGLang inter-layer dump*. `ref40_dump` is
+`e2e_decode`'s own FUSE dump, not SGLang's; the SGLang comparison lives in dsv41_static_hook (`_detail`,
+`_dump_cmp`) and runs under serving, so it has not been applied to these HOP arms yet.
+
+### 12.62.67 SIG names the drift: hopN.so / hopN.xo, advancing one layer every 3 replays
+
+12.62.66 left the 3-seg arm drifting under replay and no cause. The harness has the tool for exactly this
+(`DSV41_E2E_SIG=1 DSV41_E2E_SIG_DIFF=1`: a bitwise fingerprint of every sublayer output after every step,
+reporting the tensors that changed between steps). Run on the failing configuration
+(`EG_ASYNC=0 EG_X=0`, 40 layers, `REPS=8 WARMUP=4`):
+
+    sig step  1: baseline (513 tensors, all 40 layers + layers 0-2 detail)
+    sig step  2: same
+    sig step  3: drift  <- 118 differ: ['hop1.so', 'hop1.xo', 'hop2.so', 'hop2.xo']
+    sig step  5: drift  <- 115 differ: ['hop2.so', 'hop2.xo', 'hop3.so', 'hop3.xo']
+    sig step  8: drift  <- 112 differ: ['hop3.so', 'hop3.xo', 'hop4.so', 'hop4.xo']
+    sig step 11: drift  <- 109 differ: ['hop4.so', 'hop4.xo', 'hop5.so', 'hop5.xo']
+
+Two facts in that: the drifting tensors are the HOP's *output* buffers (`hopN.so`, `hopN.xo`), never a
+kernel-written `moeN_x_out` first; and the drifting index advances by one layer every **three** replays.
+Three is the mailbox's generation count, so what moves is which generation's slot the chain reads.
+
+Cause, in the code. `_seg_entry` resolves a cut's entry buffers ONCE, at capture:
+
+    if HOP_ON and (lo - 1) in HOPOUT:
+        so, xo = HOPOUT[lo - 1]
+        return xo.view(T, HID), so.view(T, HC, HID)
+
+and with `DSV41_E2E_SNAP_HOP=1` (the default) `HOPOUT[i]` points at `_HOP_SNAP[snap.a.so{i}]` /
+`_HOP_SNAP[snap.a.xo{i}]` -- per-(layer, hop) snapshot buffers that `_hop_attn`/`_hop_moe` fill with
+`copy_` on every call (e2e_decode.py 1019-1026). The `copy_` is inside the captured region; the pointer
+resolution is not. The graph therefore binds each cut's entry to the snapshot as it was when capture ran,
+while the ring keeps rotating underneath it.
+
+`HOP_RESET` is not the fix: e2e_decode.py 1513-1521 documents it as diagnosis-only AND a deadlock (a
+rank still polling generation g has its fragments overwritten by a rank that entered step n+1), measured
+as step 1 clean then step 2 hanging with every SM spinning.
+
+Not the cause, checked and rejected:
+- `R_EG` staleness at the replay path. The replay path refreshed `X_EG` but not `R_EG` (the eager path
+  re-copies per layer), which is a real inconsistency and is now fixed (e2e_decode.py 1533-1538), but two
+  runs of the fixed configuration still disagreed with each other AND with the target
+  (`531b0c1a1760db15`, `e20a8c22213f9f20`, want `5771dadffe4ddde7`).
+- The segment count. 12.62.65's arm A gives the same failure with seg3's exact segment list.
+- Buffer aliasing: no oneseg L2 tensor matches any of the 40 seg3 layers by md5.
+
+Why the single-segment graph does not have the bug: with `EG_ASYNC=1` there is no cut, so `_seg_entry`
+is never consulted for `lo > 0` on a replay, and the chain never binds a snapshot pointer as a segment
+entry. Measured stable at REPS=1, 8 and 16 (`5771dadffe4ddde7` all three, 283/283 against itself).
+
+Next: `SNAP_HOP=0` on the failing configuration. If the drift changes shape or disappears there, the
+snapshot indirection is the mechanism and the fix is to bind the ring's own slots (or to re-resolve on
+every replay, which a graph cannot do) rather than `_HOP_SNAP`.
+
+### 12.62.68 CLOSED: the 3-seg drift is in the hop's OUTPUT CONTENTS, not in what the graph binds
+
+Five attempted fixes, all measured, all ineffective. The 12.62.67 attribution to `_obuf` pointer binding was
+wrong, and this section records the disproof so it is not retried.
+
+| # | change | result at `EG_ASYNC=0 REPS=8 WARMUP=4` |
+|---|---|---|
+| 1 | baseline | two runs, two values (`5ade887…`, `1adfa16…`) |
+| 2 | replay path refreshes `R_EG` (matches eager) | still two values (`531b0c1a…`, `e20a8c22…`) |
+| 3 | `SNAP_HOP=0` (drop the snapshot indirection) | same SIG drift map verbatim (`2b545010…`, `9f8a8c85…`) |
+| 4 | `_SEG_ENTRY`: stable pair, filled outside the graph | **same SIG drift map verbatim** (`a6ba8463…`, `376fd8a7…`) |
+| 5 | (bug fix) `_refresh_entry` creating the pair itself | only made the run reach the dump; no effect on drift |
+
+Fix 4 is the decisive one: SIG hashes `HOPOUT`, and `HOPOUT[i]` is `_HOP_SNAP[...]`, which the hop fills with
+`copy_` -- so SIG reports the hop's own output, not the segment's binding. Repointing the graph at a stable
+pair left the drift map unchanged:
+
+    step 3  ->  hop1.so, hop1.xo, hop2.so, hop2.xo
+    step 5  ->  hop2.so, hop2.xo, hop3.so, hop3.xo
+    step 8  ->  hop3.so, hop3.xo, hop4.so, hop4.xo
+
+So the hop produces different bits every 3 replays, advancing one layer each time. Three is the mailbox
+generation count, but the defect is inside that rotation's data flow, not in a graph-captured pointer.
+
+Kept anyway (both are consistent with the eager path and harmless): the `R_EG` refresh at the replay path
+(1533-1538) and the `_SEG_ENTRY` stable pair (1283-1308, 1310-1324).
+
+**Scope of the goal's part 1.** The single-segment graph is bit-exact and reproducible where the 3-seg
+reference is not:
+
+| arm | REPS | logits | self-compare |
+|---|---|---|---|
+| oneseg `EG_ASYNC=1 EG_X=1` | 1, 8, 16 | `5771dadffe4ddde7` (all three) | 283/283 |
+| seg3 `EG_ASYNC=0` | 1 | `5771dadffe4ddde7` | -- |
+| seg3 `EG_ASYNC=0` | 8 | never the same twice | 15/283 |
+
+Agreement with the independent FUSE 40-layer chain (`runs/ref40_dump`, a different reduction path):
+oneseg 38/40 layers, seg3 1/40. And 8 layers, where the original claim was made: oneseg 57/57 exact and
+faster (1.044 -> 0.794 ms).
+
+Measurement discipline added after a false pass in this session: `runs/hop_arm.sh` now fails loudly with
+`_STALE_LOGITS` if the dump predates the run and `_NO_DUMP` if the log has no dump line. A crashed capture
+had left an old `logits.bin` that read as success.
+
+NOT done, and it is in the goal's wording: the SGLang inter-layer dump comparison. Still open.
+
+
+### 12.62.69 CLOSED (negative): the shared expert chain is 1.1% of the work; removing it buys 0.05 ms
+
+The next 2 ms cut was aimed at the shared expert chain (`gemm_fp8_tile` gate|up `(5,5)`, `act_quant`,
+`gemm_fp8_tile` down-proj `(40,1)`) because 12.62.33 listed those nodes as poles. Computed straight from
+`runs/opt_b39_tt/task_times.json` (40 layers x 148 SMs, per-task start/end), no new build:
+
+**What the shared chain actually costs.** The `(5,5)` node is 25 CTAs per layer (five `y` clusters of 5),
+23.1 us per cluster, mean 4.6 us, max 29.7 us -> about **115 us of SM-time per layer, 1.1% of 10524**.
+The whole `act_quant` type is 4.1 tasks and 21.5 us per layer (0.2%).
+
+**Ceiling if the class is deleted, schedule held fixed** (per layer, max SM busy time, 40-layer mean):
+
+| removed | critical SM | delta |
+|---|---|---|
+| (baseline) | 82.8 us | -- |
+| shared `(5,5)` gate|up + `act_quant` | 81.5 us | **-1.3 us = -0.05 ms** |
+| `gemm_tile` (all 16.6%) | 82.0 us | -0.8 us |
+| `gemm_fp8_tile` (all 35.5%) | 79.3 us | -3.5 us |
+| `swiglu_moe_experts` (39.5%) | 62.5 us | **-20.3 us = -0.81 ms** |
+
+The critical SM's own stack (us/layer, 40-layer mean) is `swiglu_moe_experts` 40.2, `gemm_fp8_tile` 22.7,
+`hc_post_combine` 13.5, everything else <= 2.1. Removing 35.5% of the work (`gemm_fp8_tile`) moves the max
+by 3.5 us because the max then sits on another SM: the wall is work-balance, not one node.
+
+**Consequence for the 0.891 ms still missing to 2.0 ms.** No scheduling-visible node removal gets there.
+The floor from this timeline is `10524 / 148 = 71.1 us/layer = 2.84 ms`, so 50 us/layer means the total
+SM-time has to fall to <=7400 us, i.e. **the unit cost of swiglu and of the fp8 GEMMs must drop**, not
+their placement. Current aggregate weight-read bandwidth: ~180 MB per layer over 74.2 us = 2.5 TB/s
+(31% of B300 HBM); 50 us/layer needs 3.6 TB/s (45%). That is the only lever left, and `swiglu_moe_experts`
+at 39.5% is the first target.
+
+Method note: this is an arithmetic read of an existing profile. It cost no build, and it retires a
+target (`12.62.33`'s pole list) that a NOP experiment would have spent 3 minutes to disprove.
+
+### 12.62.70 The balancer charges swiglu's poll wait as load, so the wait can never be filled
+
+`12.62.69` priced the nodes. This section follows the wall itself: for the three worst layers of
+`runs/opt_b39_tt`, the per-SM task list of the SM that ends last (times from that SM's first task start).
+
+| layer | SM | critical-SM list (start -> end, busy) |
+|---|---|---|
+| `fused1` (77.1 us) | 146 | `swiglu` 0.5->59.3 (busy 59.0), `hc_post_combine` 59.5->77.1 (17.6) |
+| `fused2` (96.3 us) | 43 | `gemm_fp8@[8,3]` 0.9->7.9 (3.4), `indexer_score` 4.3->17.8 (13.7), `gemm_tile` 18.0->23.0 (2.3), `gemm_fp8@[11,0]` 20.2->59.9 (**39.3**), `gemm_fp8@[3,1]` 59.5->63.9 (2.8), `swiglu` 62.2->81.5 (19.5), `hc_post_combine` 81.7->96.3 (14.5) |
+| `fused8` (96.7 us) | 41 | same shape as `fused2` (39.3 -> 38.5 for the `gemm_fp8@[10,0]` node) |
+
+Two facts fall out.
+
+**1. `swiglu` is not uniformly expensive; it is expensive on a fixed set of SMs, every layer.**
+Across all 40 layers and 148 SMs (5920 tasks), `busy` mean is 28.1 us, but grouping by `pos[0]` (= the SM)
+gives a persistent plateau: SMs 126 and 130-146 average **59-64 us every single layer**, max 92-96. The
+`stage0` stamp of those tasks sits at 80-84 % of `busy`, i.e. **~50 us of the 60 is spent before the first
+GEMM stage stamp** - it is `cnt_wait` on `act_quant`'s counter (the `x_q` of the MoE), not arithmetic.
+`fused1`'s SM 146 has only two tasks in the whole layer: `swiglu` and `hc_post_combine`. It is an idle SM
+holding a polling CTA from 0.5 us to 59.3 us.
+
+**2. The balancer treats that wait as load, and so keeps those SMs empty.**
+`_load_costs()` (dsv41_static_layer.py L1155) keys costs by `(layer, node, pos, sm)` and takes
+`t["busy"]` / 1e3 - the same `end - start` that includes the poll. So SM 146's `swiglu` is charged 59-64 us.
+`_balance()` then moves attention work *off* the highest-load SM, i.e. off exactly the SMs whose load is
+waiting. The schedule can only be improved by inserting attention work *before* the `swiglu` entry
+(swiglu depends on the attention's `hc_post_combine`, attention depends on nothing in this layer), which is
+legal and would land inside the poll window - but the cost model makes that SM look full, so it never does.
+
+This also re-reads `12.62.49`'s "swiglu sum is not waste, the -0.99 correlation shows stealing fixes the
+mean": the mean is fixed because the *total* is conserved, and the negative correlation is the signature of
+this feedback (the SM with the longest swiglu has the least other work), not evidence that the placement is
+right.
+
+**Test: B53.** Same scheduling env as B40a (3.664 ms) with one change - the cost JSON has every
+`swiglu_moe_experts` task charged its global mean (28.1 us) instead of its own `busy`, so the balancer may
+pack attention onto the poll-idle SMs. Everything else (MOVE, SPREAD, BALANCE, COSTS source) is B40a's.
+
+**Why this matters for 2.0 ms.** `12.62.59`'s floor (`10524/148 = 71.1 us/layer = 2.84 ms`) is a bound on
+*work*, and it is correct. The wall is 89.6 us/layer (span 83.1 + gap 6.5, `runs/opt_b39_tt`), so 18.5 us
+of it is placement, not work - 0.74 ms, which is more than `swiglu` halving (-0.41 ms) buys. Both are needed
+before the kernel-level cut (`12.62.55`) that removes work instead of moving it.
+
+### 12.62.71 CLOSED (negative): B53 3.646 ms - the cost table is not what blocks the move
+
+B53 charged `swiglu_moe_experts` its global mean (28.1 us) instead of its own `busy` in
+`DSV41_FUSE_COSTS`, everything else identical to B40a (3.664 ms). Result **3.646 ms**, p10 3.638 / p90 3.698.
+
+The log says why it is within noise: `[fuse] balance: 0 moves (0 placements rejected by the checker), load
+202.7 max / 114.1 mean (was 202.7 max); base_ok=True` in 39 of 40 layers (the last layer got 3 moves,
+168.9 -> 157.5). The cost table was not the binding constraint - `_balance`'s acceptance rule is
+`newmax < mx - 0.5`, i.e. *only a move that lowers the global maximum load is kept*. Filling a poll-idle
+SM never lowers the global max, so the search cannot propose it. B53 therefore re-ran B40a's schedule.
+
+**A correction to 12.62.70's reasoning.** Filling a poll window with attention work does not shorten the
+layer even in principle. `swiglu_moe_experts` is one CTA per SM (grid `[148,1,1]`), so the MoE phase cannot
+begin before the attention phase's `hc_post_combine` completes on *every* SM. The layer is
+`attn_wall + moe_wall`, and a perfectly packed layer would be `(attn_work + moe_work)/148` - the same
+number. So the serialisation is free; what costs the 18.5 us is that each phase's own max SM exceeds its
+mean (in `fused1`, `swiglu`'s work per CTA ranges from ~9 us to ~60 us against a 28.1 mean).
+
+So the remaining scheduling lever is **the spread of work *within* the MoE phase**, and only there. The
+`SPREAD` path (`dsv41_static_layer.py` L1318) is the one mechanism that accepts a pair-local move when the
+global max is held elsewhere - but `12.62.50` measured that spreading *producer* GEMMs hangs (89 moves),
+and `swiglu` itself is pinned (`one_task_per_sm`), so what is left to move across MoE-phase SMs is the
+`gemm_fp8_tile`/`gemm_tile` work the poll-idle SMs do not have, which is exactly the class that hangs.
+
+**Where the 2.0 ms budget stands after B53.**
+
+| item | us/layer | cumulative |
+|---|---|---|
+| wall today (`opt_b39_tt`, span+gap) | 89.6 | 3.58 ms |
+| - flatten the MoE phase's per-CTA spread | -18.5 | 2.84 ms (`12.62.59` floor) |
+| - swiglu unit cost x0.5 | -10.3 | 2.44 ms |
+| - gemm_fp8 unit cost x0.5 | -6.2 | 2.20 ms |
+| - `hc_post_combine` join 13.5 -> 5 | -8.5 | **1.86 ms** |
+
+Every row above is placement or a kernel's unit cost; none of them is reachable by an env var any more
+(B49, B53, B40, B27 all measured). The kernel-level cut of `12.62.55` remains the only path, and the
+`hc_post_combine` join (13.5 us on the critical SM, 1.8 % of the work) is the largest single item that a
+task rewrite can attack directly because it is a *join*, not arithmetic.
+
+### 12.62.72 `hc_post_combine`: 12.7 us of real work on 4 CTAs, pinned by the ssq lattice
+
+Split of its `busy` against `hc_coef`'s end time, all 40 layers x 8 hcp tasks (320 tasks, `opt_b39_tt`):
+
+| | us |
+|---|---|
+| `busy` mean | 23.3 |
+| of which before `hc_coef` completed (a `cnt_wait(coef_cnt)` poll) | 10.5 |
+| **after, i.e. real work** | **12.7** |
+| tasks that pay the coef poll | 160 of 320 (the ones the schedule placed early; on the critical SM the wait is ~0) |
+
+So the critical SM's 13.5 us is real work, not a join wait. The work is 20 KB read (HC streams, `uint4` per
+thread) + 2.5 KB write per CTA - a **0.5 us bandwidth bound, i.e. 25x off**, so it is latency and latch, not
+arithmetic. The structure (`hc_post_combine.cuh` L99) is `COLS = H / Q` columns per CTA, one 8-column vector
+per thread (`NV = COLS/8 <= 256` threads), so `Q = 4` is the smallest legal grid (Q=2 would need 320
+threads). With `Q = 4` only 160 of 256 threads are active.
+
+**Why widening the grid is not available.** With `NORM` the node reduces a sum of squares through
+`ssq[t*Q+q]`: each CTA publishes its partial over *its own* column range, then every CTA reads all `Q` and
+sums them (`hc_post_combine.cuh` L313-340). Changing `Q` changes the partials' column ranges and hence the
+fp32 grouping of that sum, so `Q 4 -> 40` would move the norm scalar in its last bits and break
+bit-exactness across every layer. Keeping 4 partials but splitting each into sub-partials breaks it the same
+way. The reduce is pinned to `Q = 4`.
+
+**Consequence.** `hc_post_combine` can only be improved by fixed-cost surgery (six `__syncthreads`, the
+`HCP_EXTRA_DRY` dry passes, the publish-observe round trip), whose ceiling is `12.7 -> ~7` us, i.e.
+**-5 us/layer = -0.2 ms**, not the -8.5 the budget table of `12.62.71` assumed. The row that table credited
+with -8.5 is therefore really -5, and 2.0 ms needs that *plus* both GEMM unit-cost halvings.
+
+**Also a caution for 12.62.71's imbalance figure.** `swiglu_moe_experts` claims entries from one global
+queue (`atom_inc_lane0(g.cnt + RES::W2NEXT)`), so a CTA's `busy` mixes its arithmetic with the `h_q` poll
+between claims. The "9 us vs 60 us per CTA" spread is therefore not provably a work imbalance; the -18.5 us
+scheduling headroom in `12.62.71` is an upper bound, not a measured quantity.
+
+### 12.62.73 B54 3.644 ms (inert) and the decisive bound: bit-exact stops at 2.85 ms
+
+**B54** fixed B53's mistake (`12.62.71`): `DSV41_FUSE_COST_SM=1` with only `swiglu_moe_experts` charged its
+global mean. The cost model now reports `load 92.4 max / 79.8 mean (was 104.1)`, matching a hand computation
+from the profile (fused2: SM42 104.1, SM146 35.8 vs 77.9 raw). It still made **0 moves in every layer**, and
+the run measured **3.644 ms** (B40a 3.664, p10 3.638 / p90 3.689).
+
+The reason, finally, is structural rather than a bug: `_balance` accepts a move only when it lowers the
+*global* maximum, and the maximum SM's load is dominated by `swiglu_moe_experts`, which is **pinned**
+(`one_task_per_sm` -> excluded from `movable`). No legal move can ever lower that SM, so the criterion never
+fires. Filling a *light* SM cannot help either, because it does not change the max. Both B53 and B54 were
+therefore re-runs of B40a's schedule; the -20 us is noise.
+
+**The bound that settles the 2.0 ms question.** Per layer, from the same profile:
+
+`LB = max(total_busy / 148, max_swiglu_on_one_SM + hcp/148, longest_single_task)`
+
+| | us/layer |
+|---|---|
+| measured mean span | 83.1 |
+| mean LB | **71.1** (= `total/148` in **every one of the 40 layers**) |
+| placement headroom | 12.0 (range 4.1-22.9) |
+| inter-layer gap (`t0(N+1) - end(N)`) | 6.5 (sum 0.254 ms over 39 gaps) |
+| **total reachable without touching work** | **18.5 us/layer = 0.73 ms** |
+| wall now (`opt_b39_tt`) | 89.6 us/layer = 3.58 ms |
+| **floor reachable bit-exact** | **71.1 us/layer = 2.85 ms** |
+
+The LB equals the *mean* load in every layer, which is `12.62.59`'s statement reproduced from scratch: the
+schedule is nowhere near a bad shape, it is short of work budget. Also `max_swiglu_on_one_SM` is within
+~5 us of `total/148` in all 40 layers, so the worst swiglu CTA is only doing a fair share - there is no
+single-SM swiglu outlier to hunt.
+
+**The headroom is diffuse, which is why the balancer cannot take it.** Per-layer headroom is 10-15 us in the
+40 ordinary layers and 14-15 us in the five heavy ones (20/24/28/32/36), i.e. it is *not* one misplaced task
+per layer. In the heavy layers the shape is visible at SM level (fused20: SM42 runs a 67.4 us
+`gemm_fp8_tile pos[10,1]` **plus** swiglu 19.0 plus `hc_post_combine` 14.4 = 122.0 span, while fused21 puts
+the same 67 us task on a non-critical SM and spans 73.6) - but moving that task only recovers that layer's
+14 us, not the 10 us every other layer also has.
+
+**Two more measured items for the ledger:**
+
+- `engram_gate` exists only in fused0 and fused13, and the gap *after* those two layers is **33.2 us** vs
+  5.0 us elsewhere (28 us extra each, 56 us total). A per-layer host step or an extra kernel node sits there.
+- fused39 has 148 `allreduce_send` tasks (sum 1122.6 us of SM-time, 7.6 us/SM): the logits all-reduce. Its
+  headroom is only 4.1 us - it is the best-packed layer.
+
+**Consequence.** With bit-exactness kept, the ceiling is 2.85 ms and it costs a placement rewrite plus layer
+fusion to reach; 2.0 ms is 30 % of the work, which no reordering produces. The three ways to spend effort:
+
+1. placement rewrite (0.479 ms): needs an acceptance rule that is not "lower the global max", and
+   `12.62.50` already showed the deadlock checker passes schedules that hang at run time (89 moves) -
+   so every accepted schedule has to be validated by running it;
+2. layer fusion to delete the 0.254 ms of kernel switches (40 -> 20 or 1);
+3. work removal (`12.62.55`), which breaks bit-exactness.
+
+### 12.62.74 CLOSED (negative): L2 weight prefetch is inert here (3.670 / 3.680 / 3.686 vs 3.664)
+
+`DSV41_STATIC_PREFETCH_MB` was the one bit-neutral mechanism never measured on this model:
+`_install_l2_prefetch` (dsv41_static_layer.py L130) patches `StaticMegakernel.compile_static` to call
+`l2_prefetch_weights(mb, stop_at=("sparse_attn","swiglu_moe_experts"))`, pulling the layer's leading GEMM
+weights into L2 - "a cache hint plus a pointer list, bit-neutral by construction", and its own docstring says
+the DSV41 layers "never called it".
+
+B55 swept it at full 40 layers, everything else B40a:
+
+| `DSV41_STATIC_PREFETCH_MB` | median | p10 | p90 |
+|---|---|---|---|
+| 0 (B40a) | 3.664 | 3.640 | 3.700 |
+| 16 | 3.670 | 3.661 | 3.724 |
+| 48 | 3.680 | 3.670 | 3.701 |
+| 96 | 3.686 | 3.675 | 3.725 |
+
+Monotonically *worse* with size. The premise the helper was written on - that a launch's CTAs "sit at the TP
+start barrier for ~18 us while the first GEMMs have not started reading their weights" - no longer holds in
+this build: `-DSTATIC_RESET_IN_KERNEL` + PDL removed the start barrier, so there is no idle window at the
+start to fill, and the prefetch's reads only compete with the real ones.
+
+**Harvest ledger after B53 + B54 + B55.** Three config-level candidates, each aimed at a real measured
+asymmetry, each inert:
+
+| experiment | hypothesis | result |
+|---|---|---|
+| B53 | swiglu's poll is charged as load, so its SM gets stripped | 3.646 (0 moves: wrong cost model) |
+| B54 | same with the correct SM-aware model (`load 92.4 max / 79.8 mean`) | 3.644 (0 moves: the max SM holds pinned swiglu) |
+| B55 | fill the start window with L2 weight prefetch | 3.670-3.686, monotonically worse |
+
+Together they close out "the knobs have not all been tried": the scheduling pass is *structurally* unable to
+improve on B40a's schedule (it can only move unpinned tasks, and the max is a pinned one), and the cache
+window the prefetch needs does not exist any more.
+
+What is left is only what `12.62.73` priced: **0.479 ms of placement + 0.254 ms of graph-node gaps**, and both
+need code, not configuration.
+
+### 12.62.75 B56 3.649 ms: the balancer *does* act under a lexicographic key, and it still cannot move the wall
+
+B53/B54 made 0 moves because `_balance` accepted a move only when it lowered the **global maximum**, and the
+maximum SM's load is dominated by `swiglu_moe_experts`, which is pinned (`one_task_per_sm`, so excluded from
+`movable`). No legal move can lower that SM, so the criterion never fired. B56 replaces the scalar objective
+with a **lexicographic key over the whole sorted load vector** (`DSV41_FUSE_LEXBAL=1`, default off; compare
+the 16 heaviest SMs in order, so a move that fixes the *second*-heaviest SM counts):
+
+```
+score = tuple(sorted(load with hi-=w, lo+=w, reverse=True)[:16])   # vs the current key
+```
+
+and it accepts the move iff that tuple is strictly smaller, with the same deadlock checker (`ok(trial)`) still
+arbitrating every candidate. Cost model = B54's (SM-aware, swiglu at its global mean).
+
+**It fires: 2 moves per layer, every layer** (was 0), and still:
+
+`[fuse] balance: 2 moves (0 placements rejected by the checker), load 117.4 max / 71.9 mean (was 117.4 max)`
+
+The maximum is unchanged **because it is pinned** - the lexicographic key moves the pass from "stuck" to
+"fixes everything except the one SM it cannot touch", and that one SM is the one that sets the wall.
+
+Measured: **3.649 ms** (p10 3.644, p90 3.710) vs B40a 3.664. -15 us, inside the run-to-run spread, i.e. the
+move is real but worthless.
+
+**This settles the 0.479 ms in `12.62.73`.** That number was computed as `span - total_busy/148`, which treats
+`busy` (poll time included) as movable work. It is not movable: a resident poller holds the SM (one CTA per
+SM), and the pinned swiglu CTA's own chain is what bounds its SM. Adding work next to a poller is free
+(`12.62.71`) and removing work from a non-poller does not shorten the pinned chain. So the *achievable*
+reordering gain is ~0, not 0.479 ms, and the honest bit-exact envelope is:
+
+| lever | value | status |
+|---|---|---|
+| placement / balancing | ~0 | **closed**: B53, B54 (0 moves), B56 (2 moves, max pinned) |
+| L2 weight prefetch | -6 to -22 us (worse) | **closed**: B55 |
+| graph-node gaps | 0.254 ms | open, needs node merging (layer fusion) |
+| work removal | 30 % | out of scope under bit-exact (`12.62.55`) |
+
+So under bit-exact the only lever left with real money in it is the 0.254 ms of graph-node gaps, and 2.0 ms
+is not reachable that way either (2.85 - 0.254 = 3.33 ms is the best case, i.e. 2.0 ms needs work removal).
+
+Note for the next attempt: `hi_n`/`lo_n` were widened to 10/16 under LEXBAL and `LEXK`=16; the 2-moves result
+means the search is not breadth-limited, it is bound-limited. Widening further is pointless.
+
+### 12.62.76 hc_post_combine: 76 % of it is the TP all-reduce landing, not work (12.62.72 corrected)
+
+`HCP_MARK(0)` (the `stage0` stamp) is emitted *after* `allreduce_land_bf16`, so splitting `busy` at `stage0`
+separates the cross-rank landing from the kernel's own work. Over all 320 tasks (8 per layer x 40):
+
+| | mean | p10 | p50 | p90 | max |
+|---|---|---|---|---|---|
+| busy (total) | 23.26 | 10.75 | 28.10 | 34.82 | 35.74 |
+| `start -> stage0` = **waiting for the all-reduce to land** | **17.58** | 7.39 | 20.58 | 26.88 | 27.52 |
+| `stage0 -> end` = **the task's own work** | **5.68** | 3.20 | 6.18 | 8.48 | 9.31 |
+
+On the layer-critical SM only (n=40, one per layer): pre-land **10.02**, post-land **4.09**.
+
+**This corrects `12.62.72`.** That section computed "post-coef work" as `end - hc_coef_end` and got 12.7 us,
+then called it "unoverlapped, latency-bound memory operations" and priced the surgery at -0.20 ms. But
+`hc_coef` finishes well before the all-reduce lands, so "post-coef" still contained the landing wait.
+The part a kernel rewrite can touch is the **4.09 us** after the land, and that part is:
+
+- 5 warp shuffles + 8-float shared reduce (~50 ns);
+- `ssq` publish: every CTA stores its partial and then **re-reads all Q=4 partials** through a poll loop - the
+  CTA's own partial is in a register already (`tot`), so one of those round trips is pure waste (a bit-exact
+  micro-cut: substituting the register at the same position in the p=0..Q-1 order gives identical bits);
+- the fused norm's residual read (20 KB) + write (2.5 KB) with NV=160 threads - latency-bound, already
+  L1-prefetched under `I1C_HCP`.
+
+So the removable fixed cost in this kernel is well under 1 us, not 5. **hcp is closed as a surgery target**:
+its own work is ~4 us of which nearly all is the payload's memory traffic, and the 17.6 us around it is a
+collective.
+
+**The useful reframing.** That 10-17 us landing wait is the layer's *tail*: `hc_post_combine` is the last
+task on the critical SM (fused21: swiglu 55.5 then hcp 14.9, and hcp's land is 10.8 of it), and it is a
+cross-*rank* all-reduce, i.e. it cannot be shortened inside the kernel at all - only **overlapped with the
+next layer's head**. Which is the same fix as the 0.254 ms of graph-node gaps (`12.62.73`): in a captured
+graph the node edges are implicit "previous kernel completed" waits, so PDL never applies and each layer's
+collective tail plus node switch is exposed serially.
+
+Per layer that is ~10 us of exposed collective tail + ~5 us of node switch. 40 layers -> **~0.6 ms, and it is
+all bit-exact**: nothing is recomputed or reordered, the next layer simply starts its independent reads while
+the previous layer's collective is still landing. That, not placement and not hcp surgery, is where the
+remaining bit-exact money is.
+
+### 12.62.77 CLOSED before it cost anything: the fused-layer flag (stage C) is not a harvest
+
+`12.62.76` pointed at "overlap each layer's tail with the next layer's head", and `DSV41_X_FLAG` (H1) already
+implements that protocol for the attn -> MoE chain. B57 wired it for the *fused* chain as
+`DSV41_XFLAG_XLAYER` (fused kernels built with `-DSTATIC_X_FLAG -DSTATIC_NO_START_BARRIER`, xflag_out on the
+layer's x_out, `_bind_xflag_in_fused` polling it; code in, default off). Two independent reasons stop it, both
+found before any measurement:
+
+**(1) The protocol does not fit a fused layer, and the fit is not a wiring problem.** `hc_post_combine.cuh:507`
+asserts `SELF::x * SELF::y == XFLAG_N` ("XFLAG_N words, one per task") with `XFLAG_N = 32` (core.cuh:127,
+"the post's tasks: 4 parts x T"). The fused plan's post is `[4,1,1]`, so the build fails `4 == 32`. That is the
+easy half. The hard half: a fused layer contains **two** `hc_post_combine` nodes (attn post `#52` and MoE post
+`#89`), both `NORM`, and under `STATIC_X_FLAG` both store the launch number into the same word set. The next
+layer must wait for the **MoE** post (it reads `sm.w["x_out"]`, `dsv41_static_layer.py:1820`), but the attn post
+stores earlier and stores the *same value*, so the reader passes its `!= want` check and proceeds on a stale
+x_out. Correcting that needs a per-node "this post produces the layer output" property that the compiler does
+not have today - it is a compiler feature, not a flag.
+
+**(2) The H1 path itself has a known hole and no measured benefit.** FINDINGS §12.47/§9 already records that
+the `STATIC_NO_START_BARRIER` branch (`core.cuh` 548-583, the `DSV41_X_FLAG=1` path) **has no cross-GPU
+barrier**, that `STATIC_TP_BARRIER` was added precisely to close the KV drift that the barrier-less prologue
+caused, and that `tpb_flag()` (`dsv41_static_layer.py:445`) *asserts* the two are never combined. There is no
+H1 measurement anywhere in this file - it was never a win that got banked. Note the hole in the attempt I made:
+`tpb_flag()` runs *before* the XLAYER block appended `-DSTATIC_NO_START_BARRIER`, so the assertion never saw it.
+Anyone resuming this must move the flag before that call.
+
+**And the overlap it buys is small even when correct.** `x_grid_wait` is inserted before a CTA's first task
+that is not pre-wait safe, and in this layer nearly every task reads x (the attention's front GEMM is the
+first task). So the pre-runnable set is the prologue - resets, pointer setup, weight prefetch - i.e. the
+~5 us node switch of `12.62.73`, **not** the ~10 us collective tail. The tail cannot be hidden by this
+mechanism at all: x_out is written by the same post that waits for the all-reduce, so the flag is released
+only after that wait resolves. The `12.62.76` phrasing ("~10 us of exposed collective tail + ~5 us of node
+switch -> 0.6 ms") was therefore too generous; the flag mechanism addresses the second term only.
+
+**Status:** `DSV41_XFLAG_XLAYER` stays in the tree, default **off**, with both halves inert; the B57 reference
+arm (XLAYER=0, 8 layers) ran clean afterwards, so the default path is unaffected. Residual bit-exact envelope:
+3.664 ms now, ~3.41 ms if the 0.254 ms of graph-node switches were removed by merging layers into one kernel.
+2.0 ms is 30 % of the work and is out of reach without changing the arithmetic (`12.62.55`).
+
+### 12.62.78 The precision lever is already exhausted: every weight is at its floor bit width
+
+The "low-M MXFP8 GEMM task" (`12.62.55`) was scoped as the only path to 2.0 ms, on the assumption that the
+GEMMs read wide weights that a block-scaled format could halve. Measured from the checkpoint itself
+(safetensors index + `get_slice`, layer 3, sizes in bytes as stored):
+
+| role | bytes/layer | dtype |
+|---|---|---|
+| routed experts (384, `w1/w3/w2`) | **7219.4 MB** | `I8` = **MXFP4** (e2m1, 2 per byte) + `F8_E8M0` scales 424.7 MB |
+| attention (`wq_a`, `wq_b`, `wkv`, `wo_a`, `wo_b`) | 130.7 MB | `F8_E4M3` (wq_b 41.94, wo_b 41.94, wo_a 33.55, wq_a 6.55) |
+| shared expert (`w1/w2/w3`) | 35.4 MB | `F8_E4M3` |
+| norms / misc | 3.9 MB | BF16 |
+| **total** | **7389.5 MB** | |
+
+And `swiglu_moe_experts.cuh:245-248` does its MMA as
+`mma_mx(acc, dw, db, idesc_mx(i), ..., sfa, sfb)` - the **native block-scaled MXFP4** instruction with e8m0
+scale factors, not a dequantise-to-bf16-then-bf16-MMA path. So the MoE is already at both the byte floor and
+the compute floor.
+
+**Consequence for the non-exact route.** There is no byte to halve. Converting the 166 MB of attention +
+shared weights from fp8 to mxfp4 would save at most 10 MB of the ~163 MB a rank reads per layer (6 %), i.e.
+~1.8 us/layer of the 61.8 us LB after the weight share below - **0.07 ms, not 0.9 ms**, and it would put the
+attention at 4 bits, which is a quality decision, not an optimisation. The 143 MB of routed-expert traffic
+(88 % of the total) is MXFP4 already and cannot go lower.
+
+**Where the LB actually goes** (per rank per layer, from the same numbers and `12.62.54`'s phase counters):
+
+| | us/layer of LB | basis |
+|---|---|---|
+| routed experts | 26.5 | 3918 us SM-time / 148 (`12.62.73`) |
+| attention + shared fp8 GEMMs | 21.7 | 3205 us `gemm_fp8_tile` + part of 1523 us `gemm_tile` |
+| rest (hc, indexer, quant, AR) | 13.6 | remainder of the 61.8 us LB |
+| weight bytes read | ~163 MB | 15.5 attn + 4.4 shared + ~61 x 2.35 routed experts |
+| at the observed effective rate | ~30 us | 163 MB / 5.5 TB/s |
+
+`12.62.54` split a swiglu CTA as 5.6 us fixed setup + 10 us MMA, so ~12 of its ~28 us is memory wait. The
+one real lever that remains is therefore **overlapping those weight reads with the MMA** (pipelining), which is
+bit-exact and worth at most ~8-11 us/layer (0.3-0.45 ms) - not a precision change, and not 0.9 ms either.
+
+**B58 closes the regression question.** After the `DSV41_FUSE_LEXBAL` and `DSV41_XFLAG_XLAYER` patches (both
+default off): 40 layers, default config = **3.684 ms** (p10 3.675, p90 3.743) vs B40a 3.664, inside the
+3.644-3.686 spread this benchmark shows run to run. Default path intact.
+
+### 12.62.79 B59: swiglu is already at its bandwidth floor - the money is in `switch` + `table`, not pipelining
+
+`12.62.78` proposed overlapping the MoE's weight reads with its MMA for 0.3-0.45 ms. B59 measured the four
+phases the kernel already stamps (`DSV41_STATIC_FLAGS=-DSTATIC_SWIGLU_PHASE=1`, 8 layers, 241 steady-state
+samples, ns -> us):
+
+| phase | what it is | p50 | p90 |
+|---|---|---|---|
+| `wait_xq` | polling the `act_quant` counter for `x_q` | 2.24 | 5.60 |
+| `switch` | `phase_switch`: ring reinit, fresh barriers, stage counters | 2.11 | 2.94 |
+| `table` | `build_table`: the routing table | 1.79 | 4.58 |
+| `run_dynamic` | **the whole steady loop: ring loads + MXFP4 MMA + epilogue** | **10.46** | 14.30 |
+| total | | 16.74 | 26.40 |
+
+**The proposal is refuted by the byte count.** Per slot the queue holds `MT13` W13 items and `OT2` W2 tiles;
+at I=288/TP8 that is 320 W13 entries (~294 KB each) + 192 W2 tiles (~146 KB) per layer = **~122 MB per rank**
+over 148 SMs = **825 KB per SM**, and `run_dynamic` is 10.46 us -> **79 GB/s per SM, 11.6 TB/s aggregate**.
+That is at the machine's rate, so the loads are already fully overlapped with the MMA (as expected: the kernel
+has dedicated loader warps, issuer warps, and a 5-deep ring per `12.62.53`). There is no un-overlapped read
+left to hide, and deepening the ring is closed (5->6 = 1.1 %, 7 exceeds smem).
+
+**What is left is the per-task fixed cost, and only half of it is the task's own.** `switch` 2.11 + `table`
+1.79 = **3.9 us of a 16.7 us task (23 %)** that is set-up, not payload. `wait_xq` 2.24 is a wait on a producer
+and would be ~0 on the critical SM, so cutting it is not available work.
+
+So the realistic ceiling of "swiglu scheduling surgery" is ~3 us/layer (0.12 ms), and the honest total under
+the current configuration is:
+
+| lever | value | status |
+|---|---|---|
+| swiglu `switch` + `table` fixed cost | ~0.12 ms | open, real, bit-exact |
+| graph-node gaps (layer fusion) | 0.254 ms | open, needs a 4-sublayer fused layer |
+| weight bytes | 0 | **closed**: every weight is at its floor (`12.62.78`) |
+| swiglu load/MMA overlap | 0 | **closed**: B59, already 11.6 TB/s |
+| placement / balancing | ~0 | **closed**: B53/B54/B56 |
+
+Ceiling ≈ 3.66 - 0.12 - 0.25 = **~3.3 ms**. 2.0 ms is not a scheduling or precision problem at this
+configuration: it needs either ~30 % less payload (fewer active experts per step, i.e. a smaller batch) or
+2-bit expert weights (a quality decision), neither of which is an optimisation of the current kernel.
+
+### 12.62.80 B60/B61: overlapping the routing poll with the scale-chunk TMA is bit-exact and inert
+
+`phase_switch` waited for its x_q scale-chunk TMA (`mbar_wait(rt.misc0, 0)`) **before** warps 2..5 polled the
+routing pairs, although the two are independent global round trips and the poll's results are consumed only
+after the function's closing barrier. B60 moved the poll ahead of that wait (`SWIGLU_SWITCH_POLL_EARLY`).
+
+Bit-exactness: **yes** - the two arms' 6-step signatures agree (0 buffers differ). The change moves a wait; it
+does not move a value.
+
+What it bought, measured two ways:
+
+| | `switch` | `table` | `run_dynamic` | total |
+|---|---|---|---|---|
+| arm A (=0, serial) | 2.11 | 1.82 | 10.82 | 16.93 |
+| arm B (=1, overlapped) | 2.05 | 1.73 | 9.82 | 15.84 |
+
+`switch` itself only loses 0.06 us (the TMA and the poll have similar latency, so overlapping them saves the
+smaller one), and `run_dynamic` also "improved" by 0.59 us although this patch cannot touch it - a warning that
+~0.6 us of that delta is noise, not effect.
+
+Clean 40 layers, no phase printf (`12.62.81` note below), reference B40a = 3.664:
+
+| arm | median | p10 | p90 |
+|---|---|---|---|
+| A: `-DSWIGLU_SWITCH_POLL_EARLY=0` | 3.798 | 3.789 | 3.864 |
+| B: `-DSWIGLU_SWITCH_POLL_EARLY=1` | 3.795 | 3.779 | 3.827 |
+
+**Inert** (-3 us, noise). Both arms read 3.79 because B61 ran without `DSV41_FUSE_BALANCE`, which is worth
+~0.11 ms on its own (B61 A/B vs B58 3.684) - a useful confirmation that the balance+spread pass, not the
+swiglu fixed cost, is what the 0.11 ms belongs to.
+
+**Kept, default off.** `SWIGLU_SWITCH_POLL_EARLY` defaults to 0 in the tree: it is bit-exact and never hurt,
+but it also never helped, and the default path should stay the configuration that was actually measured
+(3.664). Anyone pursuing the swiglu fixed cost further should start from this result: the switch's serial
+TMA is *not* where its 2.11 us goes.
+
+**Measurement hygiene note (`12.62.81`).** B60's first 40-layer arm read 5.048 ms and was wrong: the run also
+carried `-DSTATIC_SWIGLU_PHASE`, whose `printf` on SMs 0..7 costs ~1.4 ms (21751 lines). Any wall-clock arm
+must run without the phase flag; only the phase-comparison arms may carry it.
+
+### 12.62.82 CLC on sm_103a: verified, measured, and already structurally present in this kernel
+
+`sgl_nvidia_mega/deepseek_v41/sm103/moe/src/{gemm1,gemm2,gemm2_pipe}.cu` run the routed MoE GEMM as a
+persistent-CTA kernel under **cluster launch control**: grid `(GEMM1_UNITS | GEMM2_UNITS, ctas, 1)`, only ~148
+CTAs resident, and each resident CTA pulls the next work item out of the *launch queue itself* with
+
+    clusterlaunchcontrol.try_cancel.async.shared::cta.mbarrier::complete_tx::bytes.b128 [resp], [mbar]
+    clusterlaunchcontrol.query_cancel.is_canceled.pred.b128  p1, clc_r
+    @p1 clusterlaunchcontrol.query_cancel.get_first_ctaid::x.b32.b128 %0, clc_r
+    @p1 clusterlaunchcontrol.query_cancel.get_first_ctaid::y.b32.b128 %0, clc_r
+
+so the surplus CTAs never execute: their ids are the work-item numbers.
+
+**Available on this part.** A standalone probe (sm_103a, one CTA per SM via opt-in smem, grid 2 x 148) got a
+canceled id in 121 of 296 CTAs (e.g. cta 0 -> first_ctaid 254); the rest had already been taken by a
+concurrent resident. `try_cancel`, `is_canceled`, and `get_first_ctaid::{x,y}` all assemble and run. Note the
+operand forms that ptxas accepts: `query_cancel` takes the **response as a loaded b128 register** (`.pred.b128
+p1, clc_r`), not `[...]`; the aidd variant is `get_first_ctaid::x.b32.b128`.
+
+**Their measured numbers** (`benchmark/bench_deepseek_v41_routed_moe.py`, ROWS 6, top-6, this node, clc/pipe_clc/
+pool_clc interleaved per repeat):
+
+| variant | D=16 s0 | D=16 s1 | D=24 s0 | D=32 s0 | D=32 s1 |
+|---|---|---|---|---|---|
+| `clc` (gemm2) | 20.01 | 23.38 | - | - | - |
+| `pipe_clc` (gemm2_pipe) | **19.53** | 22.98 | 26.80 | **31.11** | 34.99 |
+| `pool_clc` (reg pool) | 19.56 | 22.96 | 26.80 | 31.13 | 35.09 |
+
+`ctas` 36 -> grid 1440, 148 resident, **9.73 items/CTA**, matching the documented design. `pipe_clc` beats `clc`
+by 0.4-0.5 us consistently and `pool_clc` equals `pipe_clc`: the gain is in `gemm2_pipe` (the claim issued into a
+3-stage throttle ring *during* the current tile's MMA), not in CLC itself or in register allocation.
+
+**Two conclusions for this kernel.**
+
+1. **The static fused MoE is already faster than that design on this hardware.** `swiglu_moe_experts` is
+   16.7 us/layer at T=8 with ~64 distinct experts (`12.62.79`), versus `pipe_clc`'s 31.11 us/half for
+   route+GEMM1+GEMM2 at 6 rows and 32 distinct. Twice the experts, about half the time. Porting CLC would be a
+   latency regression, not a gain.
+2. **The claim is already prefetched here, one entry ahead.** `run_dynamic` does
+   `atom_inc_lane0(g.cnt + RES::W2NEXT)` for entry `qn + 1` and publishes it into the `W2QD`-deep `w2q` ring
+   while entry `qn`'s loads and MMA are still running - the same structure as their throttle ring, with a global
+   atomic instead of CLC. Their whole `pipe_clc` advantage (0.4 us) is the prefetch, which is present. What CLC
+   would replace is one prefetched atomicAdd, and B42/`12.62.51` prices that at ~40 us over a 40-layer step for
+   96 extra claims per layer - **~10 ns per claim**, so the ceiling for this substitution is about **0.5 us per
+   layer** for all 512 entries.
+
+**Where CLC would actually change something** is not the claim: it is the ability to run the MoE with **no static
+table at all**, since the launch queue self-balances. That is the wall `12.62.73`/B53/B54/B56 describe - swiglu
+pinned one CTA per SM means `_balance()` can never lower the global maximum. Dropping the table for CLC would
+dissolve that wall, and would also give up what `MOVE`+`SPREAD` earns (~0.11 ms, B61). For a 40-layer latency
+budget that is a net loss; for a dynamically-shaped workload (variable top-k, variable T, EP rebalance) it is the
+right structure. Recorded as the option to take only if the deployment shape becomes dynamic.
+
+### 12.62.83 B65/B66: the CLC grid-as-queue ceiling for the MoE is 3.2 us/layer, and it costs more than it pays
+
+`12.62.82` left one experiment open: replace the MoE's static table with a CLC grid-as-queue (the
+`sgl_nvidia_mega` `gemm1`/`gemm2_pipe` structure) and see whether self-balancing beats the static schedule.
+The port is only worth its cost if the imbalance it removes is large, so both were measured first.
+
+**B65 - do not use `busy` for this.** Per-task timing of the current config (BALANCE + MOVE + SPREAD,
+`--task-times`) gives `swiglu_moe_experts` max SM 51.24 us against a perfect-balance LB of 20.64, i.e. a
+"2.5x imbalance" and an apparent oracle of 30.6 us/layer. That number is an artefact: `busy` is
+`STAMP_TASK0 -> STAMP_TASK1`, i.e. the whole task including `wait_xq`'s poll, and the SM that reaches the MoE
+first absorbs the longest wait. The same trap as `12.62.76`.
+
+**B66 - the work-only figure.** `STATIC_SWIGLU_PHASE=2` prints the phase split for every SM, so
+`run_dynamic` (ring loads + MXFP4 MMA + epilogue, the actual work) is separable from the waits. 148 SMs,
+per-SM medians:
+
+| phase | mean | p10 | p50 | p90 | max |
+|---|---|---|---|---|---|
+| `wait_xq` | 18.91 | 1.15 | 4.48 | 106.37 | 226.11 |
+| `switch` | 2.37 | 1.95 | 2.11 | 3.92 | 3.94 |
+| `table` | 4.02 | 1.63 | 4.19 | 6.37 | 6.45 |
+| **`run_dynamic`** | **12.28** | 8.22 | 13.95 | 14.91 | **15.52** |
+| total | 37.53 | 15.65 | 24.78 | 121.52 | 245.38 |
+
+The work column is the answer. `run_dynamic` is already tightly clustered - p50 13.95, p90 14.91, max 15.52,
+and a p10 of 8.22 for the SMs that finish early. So the claim queue is **already delivering near-perfect
+balance**: the work LB is 12.28 us and the worst SM does 15.52.
+
+| | us/layer |
+|---|---|
+| oracle ceiling for **any** balancing scheme (max -> LB) | **3.24** |
+| what a good dynamic queue realistically gets (max -> p90) | **0.61** |
+| what the static pass (MOVE + SPREAD) is worth, B61 vs B40a | **~3.2** (0.13 ms) |
+
+**So the trade is 0.61 us/layer gained against 3.2 us/layer given up - a net loss of ~2.6 us/layer (0.10 ms)
+even before counting the two extra launch seams a standalone CLC kernel would add** (`12.62.55`'s B24/B25:
+injecting a host-side kernel into the FUSE chain measured 4.53-4.71 ms against 3.69). The absolute best case,
+an oracle that puts every SM exactly at the work LB, only ties the static pass.
+
+There is a second, structural reason the port is not a drop-in: a same-launch donor scheme (grid = 148 + N,
+surplus CTAs canceled for their ids) collides with the start barrier's accounting, which is
+`gen * gridDim.x` (`core.cuh:668,705`) and with `reset_next_set(g, sm_id, gridDim.x)` - donors would either
+never arrive (deadlock) or index `g.stamps[]` past `NSM`. So CLC here means a separate kernel with its own
+launch, not a change of claim inside `layer_kernel`.
+
+**Verdict: do not port CLC into this kernel for latency.** The claim it would replace is already prefetched
+(`12.62.82`) and the queue it would replace is already balanced to within 0.6-3.2 us/layer. Keep the
+`sgl_nvidia_mega` CLC design as the right structure for a *dynamic* shape (variable top-k / T / EP), where
+the static solver has no input; for the fixed 40-layer shape it is a regression.
+
+### 12.62.84 B65-B68: the layer wall IS the busiest SM - and ~24 us/layer sits outside the kernels
+
+Four measurements, all on the current config (BALANCE + MOVE + SPREAD, FUSE+GRAPH), which together re-rank
+every remaining lever.
+
+**1. No tail stalls, no ordering slack.** `--task-times`, 8 layers: the layer's wall (earliest task start ->
+latest task end) equals its busiest SM's busy to within **0.10 us**. So the layer is exactly its critical SM;
+there is nothing to gain from interleaving tasks on an SM, because they are already packed.
+
+**2. The poll pollutes the balancer's cost model.** Per SM, `busy` sums each task's
+`STAMP_TASK0 -> STAMP_TASK1`, which includes the polling waits. Joining B65's per-SM busy against B67's
+per-SM `wait_xq`:
+
+| | us/layer |
+|---|---|
+| imbalance the solver sees (max - mean busy) | 8.25 |
+| imbalance after subtracting the poll (max_adj - mean) | **5.26** |
+| oracle for *any* rebalancing (all 40 layers) | 0.33 ms / **0.21 ms** after the poll correction |
+
+And the ranking changes: on `fused4` the "busiest" SMs by `busy` are 124-127 (57.5), but by work they are
+sm2/sm0/sm1 (52.8), while sm124-127 drop to ~53. So a cost model built on `busy` mis-ranks the SMs and leaves
+real work off the SMs that are only *waiting*. `12.62.74`'s COST_SM fixed the cross-GPU attribution but kept
+`busy`, which is why B54 saw 0 moves. A work-only cost model is the untried version of that knob, ceiling
+0.21 ms.
+
+**3. `wait_xq` is real idle but not movable by itself.** Steady state, 148 SMs (B67, each SM's last sample):
+
+| phase | mean | p10 | p50 | p90 | max |
+|---|---|---|---|---|---|
+| `wait_xq` | 5.45 | 1.57 | 2.05 | 26.56 | 28.38 |
+| `switch` | 2.11 | 1.89 | 2.02 | 2.66 | 2.91 |
+| `table` | 2.18 | 1.57 | 1.70 | 3.65 | 3.97 |
+| `run_dynamic` | 6.97 | 3.78 | 5.34 | 12.99 | 13.47 |
+
+The 27-28 us waits land on SMs 131-147, which hold **one or two tasks in all** (SM 146's whole queue is
+`swiglu_moe_experts pos 146`). Those SMs are idle for most of the layer, so the wait costs nothing *by itself*;
+it only matters because `busy` counts it and therefore hides the free capacity from the balancer. This is the
+same trap as `12.62.76`.
+
+**4. The open, largest item: ~24 us/layer outside the kernel's own span.** B68 (`--skew` with the new split,
+plain build, 8 layers, median step 710.1 us):
+
+| quantity | p50 | mean | p90 |
+|---|---|---|---|
+| `entry -> barrier` (prologue: resets + cross-rank start barrier) | 2.26 | 2.20 | 2.34 |
+| `barrier -> end` (task phase) | 58.59 | 62.52 | 73.29 |
+| `entry -> end` (the launch's whole span) | 60.85 | 64.72 | 75.38 |
+| step / layers | 88.76 | | |
+
+So the prologue is only 2.2 us and the kernel span is 64.7, but a layer costs 88.8: **24.0 us/layer is not
+inside the kernel and is not the prologue.** Over 40 layers that is **0.96 ms** - larger than every other lever
+recorded in this document combined (rebalancing 0.21-0.33, fusion gaps 0.25, swiglu fixed cost 0.12).
+
+**It also does not reconcile with the gap measured in `12.62.73`/B64.** B64's `prev end -> this barrier` is
+p50 4.1 us, which with B68's numbers implies a layer costs entry-to-entry of about 66 us, not 88.8. Three
+readings are possible and the next measurement must separate them:
+
+1. the step contains per-step work outside the 40 layer kernels (host work, or captured glue nodes) amortised
+   over 8 layers in an 8-layer run - then the 40-layer number would be ~3.7 us/layer and this is a red herring
+   for the real benchmark;
+2. the graph's replay has per-layer nodes between the kernels that the node dump did not show (the 8-layer
+   dump had 11 torch kernels between layer 0 and layer 1; the 40-layer dump reported exactly 40 nodes);
+3. the kernels genuinely do not tile the step back to back, and there is a ~20 us dispatch stall per layer
+   that `prev end -> barrier` misses because it starts from the previous launch's *last task*, not the graph's
+   node handoff.
+
+**Next measurement** (not yet run): per layer, on one rank, print `entry_k - end_{k-1}` and
+`end_k - entry_k` for all 40 layers in one step, plus the number and names of the graph's nodes; then
+`sum(end_k - entry_k)` + `sum(entry_k - end_{k-1})` must equal the step time. Whichever term carries the
+~24 us is the lever, and it is the biggest one left.
+
+### 12.62.85 B69: the 24 us mystery closes - it was an 8-layer artifact, and the answer re-ranks everything
+
+B69 = the same config as B40a/B65 at **40 layers** with `--skew` (plain build, median step 3684.5 us =
+92.11 us/layer). `--skew` already prints an exact ledger, so no new instrumentation was needed:
+
+```
+sum(barrier->end) 3283.1 us; the timed step was 3684.5 us -> gaps 401.5 us
+sum(entry->barrier) 93.1 us over 40 launches = 2.3 us/launch
+```
+
+| the 92.11 us layer | us | share |
+|---|---|---|
+| `barrier -> end` (the task phase) | **82.08** | **89.1%** |
+| `entry -> barrier` (prologue: resets + cross-rank start barrier) | 2.33 | 2.5% |
+| inter-kernel gap + per-step fixed work | 7.71 | 8.4% |
+
+**`12.62.84` item 4 is retracted as an 8-layer artifact.** Two runs solve the two unknowns exactly. With
+`X` the per-step work outside the layer kernels and `g` the per-launch gap:
+
+```
+8  layers: gaps = 210.4 = X + 8 g
+40 layers: gaps = 401.5 = X + 40 g   =>  g = 5.98 us/layer,  X = 162.5 us/step
+```
+
+So the 8-layer run's apparent 24 us/layer "outside the kernel" is 162 us of per-step work amortised over 8
+layers instead of 40. **The 8-layer harness is not a valid basis for per-layer budget decisions** - which
+also retires the 8-layer numbers that `12.62.83`/B65 used for the CLC question.
+
+There is no 0.96 ms pool hiding outside the kernels. The honest budget for 3.68 ms is:
+**3283 us of task phase + 93 us of prologue + 401 us of gap and per-step work.** Reaching 2.0 ms means
+cutting the task phase from 82.08 to about 40 us/layer.
+
+### 12.62.86 The task phase is a serial chain through a handful of narrow tasks
+
+B65's per-node census (`--task-times`, 8 layers; the *shape* of the graph, which transfers, not the
+absolute per-layer numbers) shows how unevenly the layer is split. Take `fused2`, the compressed layer:
+
+| node | grid | tasks | per task | total |
+|---|---|---|---|---|
+| `gemm_fp8_tile` | (10,4,1) x several | 257 | 15.11 mean, 50.08 max | 3883 |
+| `swiglu_moe_experts` | (148,1,1) | 148 | 22.54 mean, 59.17 max | 3337 |
+| `gemm_tile` | several | 141 | 10.18 mean | 1436 |
+| `indexer_score` | (1,63,1) | 63 | 9.88 | 622 |
+| `sparse_attn` | **(1,1,5)** | **5** | **43.16** | 216 |
+| `hc_post_combine` | **(4,1,1)** | **4** | **16.23** | 130 |
+| `indexer_topk` | **(1,1,1)** | **1** | **31.42** | 31 |
+
+And the busiest SM's chain in `fused2` (sm1, 79.01 us) is exactly the layer's span:
+
+```
+sparse_attn 43.58 -> act_quant 7.97 -> swiglu 14.72 -> sum_store 3.90 -> hc_post_combine 8.83 = 79.0
+```
+
+That is the whole layer: **attention 43.6 + quantise 8.0 + MoE 14.7 + combine 8.8.** The MoE GEMMs - the
+things every earlier experiment tried to speed up - are only 14.7 us of the chain, while `sparse_attn` alone
+is 43.6 us on **five** CTAs of 148, and `indexer_topk` is 31.4 us on **one**.
+
+`sparse_attn.cuh`'s own header states the split: `grid z = NS = 1 + NC / 128`, one *pair* (128 compressed
+positions) per task. With NC = 512 that is NS = 5, so each task does 128 positions x 16 heads x 512 columns
+for S and again for PV: about 4.2 MFLOP in 43 us, i.e. **0.1 TFLOP/s** - three orders of magnitude below what
+one SM can do. It is latency, not bandwidth or FLOPs.
+
+So the remaining work is not rebalancing (0.21 ms) or graph plumbing (0.4 ms); it is **making these three
+narrow tasks wide**:
+
+1. `sparse_attn`: NS 5 -> finer than a pair. The header already exchanges per-pair block maxima between
+   tasks (that is how the split keeps the official's bits), so the exchange machinery for a finer split
+   exists; it needs sub-pair granularity and a longer combine.
+2. `indexer_topk`: 31.4 us on one CTA selecting 2048 of 16128 - a two-pass over 8+ CTAs.
+3. `hc_post_combine`: 4 CTAs, 16-29 us each, for a 5120-wide cross-GPU combine - it is only 130 us of work.
+
+If `sparse_attn` went from 43.6 us on 5 CTAs to ~11 us on 20, the compressed layer's chain drops by about
+32 us and the 40-layer step by roughly 0.8-1.3 ms depending on how many of the 40 layers are compressed.
+**B70** (40 layers with `--task-times`, running) establishes the authoritative chain and the compressed /
+window layer mix, which is what sizes that win.
+
+### 12.62.87 B70: the 40-layer critical chain, and what is actually serial
+
+`--task-times` at **40 layers** (B70; B65 was 8, and `12.62.85` shows 8 is not a valid basis). Sum of the
+40 layer spans = 3275.6 us against a 3684.5 us step, so the spans are the real thing, and the layer list
+splits cleanly in two:
+
+| class | n | mean span |
+|---|---|---|
+| window layers | 30 | **73.00 us** |
+| index layers (`full_r*`/`reindex`) | 10 | **108.56 us** (+35.6) |
+
+The per-node first-start..last-end timeline from `t0` gives the chain. A window layer (`fused3`):
+
+```
+sparse_attn 0->29   topk_route 29->40   [x_q ready 40]   swiglu 40->62   hc_post_combine 62->72
+```
+
+An index layer (`fused8`, `fused20` is the worst at 134.1):
+
+```
+indexer_topk 0->36   sparse_attn 0->49   topk_route 49->60   swiglu 60->82   hc_post_combine 82->96
+```
+
+**The layer is a serial chain, and three of its links are one CTA each:**
+
+| node | grid (window layer) | grid (index layer) | per task |
+|---|---|---|---|
+| `sparse_attn` | **(1,1,1)** | (1,1,5) | 29 us / 43-49 us |
+| `indexer_topk` | - | **(1,1,1)** | 36 us (worst 75) |
+| `topk_route` | **(1,1,1)** | (1,1,1) | 11-12 us |
+
+`sparse_attn` at `grid=(1,1,1)` runs all 8 heads x 128 window positions on one SM in 29 us. That is
+8 x 128 x 512 x 2 = 1.05 MFLOP, i.e. **0.04 TFLOP/s**. `topk_route` is 384 experts x 5120 on one CTA.
+Neither is bandwidth-bound nor FLOP-bound: they are latency and instruction-fetch bound.
+
+**Why `sparse_attn` cannot simply be split by head.** `SA_HL<H>` is 8 for H = 8, so `G = H/HL = 1` and the
+grid's y is 1. Lowering `SA_HL` to 4 would give `G = 2` and y = 2, but the node's output tail is written for
+all 16 rows of the MMA tile regardless of `HL` (`for (int it = 0; it < 4; it++) { ... r = gq >> 4; ... }`
+covers rows 0..15, and `quant8(r, ...)` writes head `r`'s `o_q`), and the split path's block indexing uses
+`NB = SA_HPT * D / 128` with the comment "the tile's 16 rows a group, not HL". So a head split is a change to
+the node's output layout and its `o_q`/scale indexing, not a constant.
+
+The cheaper-looking variant is to reuse the machinery that already exists and is proven bit-exact: the
+compressed layers' split (`splits = 1 + NC/128`, per-pair partials in `sparse_attn_part`, block maxima in
+`sparse_attn_ml`, a combine that replays the official's chain). Applying it to the **window** positions
+would split 8 warps' 16 positions each across CTAs with the same combine. That is the same edit class.
+
+**B71 (closed, negative).** `DSV41_SA_DRY_IDX=1` - the documented, default-off dry pass for exactly these
+index layers (its own note: full_r2 69.3 -> 64.8, reindex 64.6 -> 61.0 on TP4) - gives
+**3679.2 us vs B69's 3684.5 us: -5.3 us**, i.e. nothing. The note's other half explains it: on a reuse
+layer the dry pass sits on the path. Do not re-run this.
+
+**Excluded this round.** Poll backoff is not a factor: `STATIC_CNT_POLL_NS` is 200 and `STATIC_POLL_NS` is
+64 by default, and B67's `wait_xq` p50 is 2.05 us against a 200 ns sleep.
+
+### 12.62.88 The lever table after B65-B71 (3.68 ms, target 2.0 ms)
+
+| lever | us/layer | 40 layers | status |
+|---|---|---|---|
+| `sparse_attn` window: 29 us on 1 CTA -> ~4-8 us on 4-8 | 21-25 | **0.85-1.0 ms** | needs the output-layout change above |
+| `indexer_topk`: 36-75 us on 1 CTA | 35.6 x 10/40 = 8.9 | **0.36 ms** | same class of edit |
+| `topk_route`: 11 us on 1 CTA | ~8 | 0.32 ms | reduction, needs care |
+| work-only cost model in the balancer | - | 0.21 ms | `12.62.84`: `busy` mis-ranks the SMs |
+| inter-kernel gap + per-step work | 5.98 + 162/step | 0.40 ms | `12.62.85` |
+| MoE weight reads to the x_q wait (B32, vacated, never validly measured) | up to 40 | up to 1.6 ms | blocked: expert ids need `topk_route`; only an address-based prefetch works, and 163 MB > L2 |
+| ~~`SA_DRY_IDX` dry pass~~ | 0.1 | 0.005 ms | **B71, closed** |
+| ~~CLC grid-as-queue~~ | -2.6 | -0.10 ms | `12.62.83`, closed |
+| ~~low-M MXFP8~~ | - | - | `12.62.78`, weights already MXFP4 |
+
+The first two rows are one class of work - **widen the one-CTA tasks** - and together they are about
+**1.2 ms**, by far the largest remaining item. Reaching 2.0 ms requires roughly 50 us/layer, so this is not
+optional; there is no combination of the 0.2-0.4 ms knobs that gets there.
+
+### 12.62.89 B72b 3.6506 ms: the historical best was built at SMAX = 6, not 5
+
+The 3.6166 ms run (`opt_fast_warm40`) had been treated as an unexplained outlier. Diffing the two runs'
+generated `layer.cu` on the same config leaves exactly one line:
+
+```
+fast_warm40 (3616.6 us): static_mk::SMAX == 6
+B69         (3684.5 us): static_mk::SMAX == 5
+```
+
+`ring_stages()` reads `STATIC_RING_STAGES_T16` (default 5, `config.cuh`). B72b sets it to 6 and measures
+**3650.6 us** (p10 3641.8 / p90 3661.4), i.e. **-34 us** against B69. The knob must reach both
+sides or the generated `static_assert` fails: `ring_stages()` on the Python side and `SMAX` in `config.cuh`
+on the C++ side both need it, so the build takes `STATIC_RING_STAGES_T16=6` in the environment *and*
+`-DSTATIC_RING_STAGES_T16=6` through `DSV41_STATIC_FLAGS`. Passing only the environment variable fails with
+"the Python copies of the kernel's sizes".
+
+The remaining 34 us to 3.6166 is not this knob, so `opt_fast_warm40` had something else on top; do not treat
+3.6166 as a reproducible baseline until that is recovered.
+
+**Baseline going forward: 3.6506 ms** (`opt_b72b_smax6`, 40 layers, reps 16, warmup 4).
+
+### 12.62.90 Where the TP combine sits on the critical path (B70, 40 layers)
+
+The proposal to attack "the all-reduce / hop critical path" rather than forcibly overlapping attention and
+MoE is right about the *shape* but names the wrong node. Per layer, from `--task-times` at 40 layers:
+
+| node | on the critical SM | mean there | total work / layer |
+|---|---|---|---|
+| `swiglu_moe_experts` | **40 / 40** | 47.90 us | 4119.7 |
+| **`hc_post_combine`** | **37 / 40** | **16.01 us** | 184.1 |
+| `sum_store` | 28 / 40 | 2.78 us | 217.1 |
+| `engram_gate` | 2 / 40 | 13.70 us | 2.8 |
+| **`allreduce_send`** | **1 / 40** | 39.87 us | **30.6** |
+
+`allreduce_send` is not the critical path: it appears on the busiest SM in one layer out of forty, and the
+whole node costs 30.6 us of work per layer. The TP combine that matters is **`hc_post_combine`**: it is on
+the critical chain in 37 of 40 layers at 16.01 us, and its grid is only **(4,1,1)** - four CTAs for a
+5120-wide cross-GPU combine, 184 us of work spread over 4 SMs (46 us each) while 144 SMs sit idle.
+
+So the target is the same one the strategy names, addressed at `hc_post_combine`: its 16 us on the critical
+SM is 0.64 ms over 40 layers, and unlike `sparse_attn` it is *already* a cross-GPU reduction, so widening it
+means more participating CTAs per rank, not more communication.
+
+### 12.62.91 Verdict on "keep layers serial; inside a layer share || routed, PDL GEMM1 || GEMM2, early branches"
+
+Checked against the measured chain, item by item:
+
+| item | verdict | evidence |
+|---|---|---|
+| keep layers serial | **already true, and correct** | `prev end -> barrier` is 4.5 us p50 (`12.62.85`); the layer wall equals its busiest SM to 0.10 us (`12.62.84`) |
+| main axis = the TP combine | **right, retargeted** | `hc_post_combine` 37/40 at 16.01 us; not `allreduce_send` (1/40, 30.6 us of work) |
+| shared || routed | **already parallel; nothing to win** | in the dependency graph `swiglu_moe_experts` waits on `topk_route` + `act_quant` only; the shared-expert GEMMs are `gemm_fp8` nodes that do **not** feed it. The serial part is its **predecessor** chain, not the shared experts |
+| PDL GEMM1 || GEMM2 | **no room** | `swiglu_moe_experts` already overlaps its W13 and W2 streams inside one kernel (`load_job` / `issue_job_warp`, the `w2q` claim ring); measured `run_dynamic` is 6.97 us mean with loads fully hidden behind MMA (`12.62.79`) |
+| early branches | **the real remaining lever, but on attention** | `sparse_attn` 29 us on `grid=(1,1,1)` and `topk_route` 11 us on `(1,1,1)`; both are ahead of the MoE, so shortening them shortens the layer directly |
+
+**The correction that matters:** overlapping attention and MoE is indeed not available - `swiglu_moe_experts`
+depends on `act_quant`, which depends on `hc_post_combine`, which depends on `sparse_attn`, so the layer is
+`attn + moe` by construction. But that means the *attention* section's 43 us (of a 73 us window layer) is
+pure serial addition, and within it `sparse_attn`, `topk_route` and `indexer_topk` are one CTA each. That is
+where "early branches" pays: shorten the branch that gates everything.
+
+### 12.62.92 `SA_HEAD_TASK`: a ready, inert-by-default knob for the widest one-CTA task (NOT yet measured)
+
+`sparse_attn`'s heads per task was hard-wired to `min(H, 16)`, so at TP8 (H = 8) every task held all 8 heads
+and the node's grid y was 1: 29 us on **one** CTA in all 30 window layers. The header's own layout already
+supports fewer heads per task - rows `[SA_HL, 16)` are loaded as 0 and their outputs dropped, `o_q` and the
+scale lines are indexed by `g * SA_HL + r` behind `r < SA_HL` / `lc < NBL`, and the sink reads head
+`HL - 1` for the padding rows - so a split is a *wiring* change, not an arithmetic one.
+
+Implemented: `sparse_attn.cuh` gains `SA_HEAD_TASK` (default 16 = prior behaviour, static_asserted to a
+power of two <= 16) and `static_megakernel.py` gains `_flag_int("SA_HEAD_TASK", 16)`, which reads the value
+out of `DSV41_STATIC_FLAGS` so the grid (`(T, H // HL)`) and the kernel agree. At TP8, `SA_HEAD_TASK=1` would
+give grid `(1, 8)`.
+
+Bit-exactness is structural, not empirical: S, the softmax and P V of one head never read another head's
+data, and the split only decides which CTA runs which head. It still **must be verified against the
+reference** before being claimed, and the tail is the risk (the per-head scale-chunk loop and the sink
+padding rows). The duplicate window-K read is small - 128 rows x 528 B is about 68 KB per task, so 8 tasks
+read 0.54 MB against a layer that reads over 100 MB.
+
+Untested. The reverted first attempt and its failure mode are worth recording: patching
+`static_megakernel.py` by inserting at the first `MAX_MAPS` occurrence landed inside a comment line and
+corrupted the module; the fix inserts the helper before `def ring_stages` and edits the single `HL =` line.
+
+### 12.62.93 `hc_post_combine` is 4.41 us of work and 17.67 us of waiting for the slowest rank
+
+Its two stage stamps split the task cleanly: mark 0 is placed immediately after `allreduce_land_bf16` returns
+(the 8 ranks' slots all valid, i.e. the last rank has arrived) and mark 1 after every thread's columns are
+combined and stored. Over 40 layers, 312 task samples:
+
+| interval | mean | p50 | p90 | max |
+|---|---|---|---|---|
+| entry -> mark 0 (waiting for the ranks) | **17.67** | 16.74 | 26.72 | 28.26 |
+| mark 0 -> mark 1 (this task's own combine, norm, store) | **4.41** | 4.86 | 7.17 | 7.58 |
+
+So of the `hc_post_combine` contribution to the critical SM (16.01 us mean, on 37 of 40 layers, `12.62.90`),
+**about 78% is waiting and 22% is work.**
+
+This closes the "widen the combine" idea before it was tried. Its grid is `(4,1,1)` and its own work is
+4.41 us; splitting it across 16 CTAs could recover at most ~3 us while the 17.67 us wait would not move at
+all. The node is not where the time is made - it is where the time is *observed*.
+
+What the wait actually measures is **arrival skew across the 8 ranks**: `allreduce_land_bf16` polls the GPUS
+slots and returns when the last one is valid, so the number is the tail of the cross-rank distribution, not
+any local cost. And the tail has a known cause in this graph: the index layers' attention is 35.6 us longer
+than a window layer's (`12.62.87`), driven by `indexer_topk` at 36-75 us on **one** CTA and `sparse_attn` at
+43-49 us on five. One rank holding one of those layers is enough to make every other rank's
+`hc_post_combine` wait.
+
+**Therefore: shortening the attention branch is worth about 4x more than touching the combine.** The lever
+ordered by this measurement is
+
+1. `indexer_topk` / `topk_route`: one CTA each, 36-75 and 11-12 us, on the 10 index layers -> also removes
+   the 35.6 us index-layer penalty *and* the skew it induces;
+2. `sparse_attn`: one CTA on 30 window layers, 29 us (`SA_HEAD_TASK`, `12.62.92`);
+3. `hc_post_combine` itself: 3 us at most, not worth an edit.
+
+Note on the "keep layers serial" framing (`12.62.91`): the 17.67 us is a *within-layer* cross-rank stall, not
+a layer-to-layer one. The layers stay serial (4.5 us gaps), but inside the layer the ranks wait on each other
+here, which is why the fix belongs in the slowest branch rather than in the combine.
+
+### 12.62.94 FlashMLA + mega `dsv41_wo_a_fused`: graph cost, and why not full-H replication for compute
+
+Calibration against mega (`12.62.85` budget, user): the ~1.25 ms gap to mega's verify half is mostly the
+attention-chain generation gap. mega's stock path is FlashMLA (8 heads padded to 64) + bf16 einsum; its
+fast path replaces both with `swapab_h8` + `wo_a_g1` (`dsv41_wo_a_fused`). We want FlashMLA + the fused
+wo_a (mega's wo_a, FlashMLA instead of swapab) under B=1, MoE TP8, with attention weights allowed to be
+replicated.
+
+**Eager vs graph (B75, one GPU).** Host-synchronized eager launches are launch-bound:
+
+| arm | us |
+|---|---|
+| eager FlashMLA + fused_wo_a | 68.3 |
+| CUDA graph FlashMLA alone (H=64) | **10.4** |
+| CUDA graph fused_wo_a alone (G=1) | **6.2** |
+| sum of graph solos | **16.6** |
+| graph FlashMLA + D2D copy + wo_a | 21.0 |
+
+So any splice into e2e must be **CUDA-graph captured**; eager is 4x slower and not a valid proxy.
+
+**Weight replication does not mean compute all 64 heads (B75b).** `dsv41_wo_a_fused` only accepts
+`G in {1,2}`. Covering all 8 o_groups needs four G=2 launches:
+
+| arm | us |
+|---|---|
+| graph FlashMLA H=64 | 10.4 |
+| graph 4 x fused_wo_a (G=2) | 24.7 (6.2 each) |
+| sum of solos | **35.1** |
+| with copies between | 60.5 |
+
+35 us already exceeds the static `sparse_attn` window core (~29 us, B70) before wq/wo_b/indexer. The
+TP8-shaped pair (8 local heads, FlashMLA pad-to-64, fused G=1) at **16.6 us** is the one that wins.
+
+**Design that follows:**
+
+1. MoE stays TP8 static megakernel.
+2. Attention compute stays **8 local heads** (FlashMLA pad 8->64 + `wo_a_g1` G=1), matching mega's TP8
+   shape; optional weight replication is for loading convenience, not for running H=64 x 8 groups.
+3. Capture FlashMLA + fused wo_a (and the rest of the attn projections) in the step CUDA graph; do not
+   eager-inject between megakernel launches (B24/B25 already showed host seams dominate).
+
+**Still open:** wiring this into `e2e_decode` for a 40-layer wall-clock number vs B72b 3.6506 ms. The
+static `sparse_attn` node cannot host FlashMLA (external wheel); the seam is either FUSE=0
+(attn host-graph | moe static) or a mid-layer external node with in-graph capture. Next measurement is
+that 40L A/B, not more microbenches of the same pair.
+
+
+### 12.62.95 fused_rope_wo_a MXFP8 ≠ mirage `oa_q` / `zq_bytes`
+
+`dsv41_wo_a_fused` returns e4m3 codes `[T, G*1024]` and UE8M0 scales in **FlashInfer's 128×4
+swizzle** (`scale_bytes(1)=4096` for G=1, rows padded to 128). Mirage `act_quant` / `oa_q` uses
+`zq_bytes(T, width) = T*width + (width/128)*SF_CHUNK` with `SF_CHUNK=512` (mirage scale-chunk
+layout for `gemm_fp8_tile`). Same total scale byte count at T=1/K=1024 (4096) but **different
+swizzle** — fused output cannot be attached as `oa_q` into static `gemm_fp8_tile` wo_b.
+
+Mega's consumer is `mxfp8_ll.linear` / `wo_b_split` on that FlashInfer pair. The e2e splice
+(`DSV41_SA_FLASHMLA`) therefore does:
+
+`attn_pre` (static, through `wq_b` + kv/indexer + `hc_coef`) → host graph FlashMLA + fused_wo_a
+→ `mxfp8_ll` wo_b → `attn_post` EXTERNAL AR+mHC (or HOP).
+
+
+### 12.62.96 `DSV41_SA_FLASHMLA` splice: 2L smoke green
+
+Wired `attn_pre` (static, no `sparse_attn`/`wo_a`) → CUDA-graph FlashMLA + mega
+`fused_rope_wo_a` → `mxfp8_ll` wo_b → `StaticAttnPost` EXTERNAL AR+mHC.
+
+Layout confirmed earlier (`12.62.95`): fused MXFP8 is FlashInfer swizzle, fed to
+`wo_b_ll_mxfp8`, not mirage `oa_q`.
+
+**2L smoke** (FUSE=0 GRAPH=0 WO_B_POST=1 SA_FLASHMLA=1, T=1 TP8, pos 31906):
+median **1.21 ms** / 2 layers; x_out finite. Window-only FlashMLA indices for now
+(compressed extra_k not yet wired). 40L A/B vs B72b 3.6506 ms next.
+
+
+### 12.62.97 SA_FLASHMLA 40L: functional but host-bound (not yet a wall win)
+
+**Path:** FUSE=0 GRAPH=0 WO_B_POST=1 SA_FLASHMLA=1, T=1 TP8, SMAX=6, flush-l2=0.
+
+| arm | median step |
+|---|---|
+| 2L smoke | 1.21 ms |
+| 4L | 2.10 ms (~0.53 ms/L) |
+| 40L first (default flush 512) | 200.8 ms (flush outside timer; still pathological) |
+| 40L flush=0 | **19.69 ms** |
+| 40L after dropping per-layer `positions.item()` | **17.28 ms** |
+
+HOSTT on the 17–20 ms runs: **~85% of the step is host time inside the SA_FLASHMLA
+block** (`set_from_wq_b` + index copy + graph replay launch + `mxfp8_ll`), not GPU
+busy. Capture happens once per layer (40 captures on the first step only).
+
+vs B72b FUSE+GRAPH **3.6506 ms**: this splice is not competitive until the q-prep and
+wo_b launch are absorbed into the step CUDA graph (mega’s pattern) and FUSE is
+restored. GRAPH=1 currently fails because q-prep still does host→device work under
+capture.
+
+**Next:** split HOSTT into prep/replay/wob; fold prep into the FlashMLA CUDA graph
+(read `wq_b_part` in-graph); then re-enable step GRAPH + measure vs 3.65 ms.
+
+
+### 12.62.98 SA_FLASHMLA host split: prep and mxfp8 launch dominate, not FlashMLA replay
+
+8L HOSTT (FUSE=0 GRAPH=0 flush=0, in-place q prep):
+
+| section | us / step | us / layer |
+|---|---|---|
+| attn_pre launch | ~180 | ~22 |
+| **q prep + indices** | **~1620** | **~200** |
+| FlashMLA+fused **graph replay** | **~65** | **~8** |
+| **mxfp8_ll wo_b launch** | **~780** | **~98** |
+| moe launch | ~200 | ~25 |
+| step median | **3575** | — |
+
+Replay is already cheap on the host (~8 us/L). The 17 ms 40L wall is almost entirely
+**per-layer Python/tensor prep** (~200 us) plus **mxfp8_ll host path** (~100 us), not the
+attention GPU core.
+
+Therefore the mega-faithful next cut is one CUDA graph per layer that includes:
+`wq_b` sum+RoPE → FlashMLA → fused_wo_a → mxfp8_ll/wo_b_split`, with no host code between
+`attn_pre` and `attn_post`. Until that lands, SA_FLASHMLA cannot beat B72b 3.65 ms (FUSE+GRAPH).
+
+
+### 12.62.99 Fold q-prep into FlashMLA CUDA graph: 8L 3.57 → 2.14 ms
+
+After baking `freqs[pos]` outside capture and running in-place wq_b sum+RoPE inside the
+same CUDA graph as FlashMLA+fused (mxfp8_ll still outside the graph — its capture
+invalidates):
+
+| 8L arm | median | prep host | replay host (graph+wob) |
+|---|---|---|---|
+| prep outside graph | 3.57 ms | ~1620 us | ~65 + ~780 |
+| **prep inside graph** | **2.14 ms** | ~300 us (indices only) | ~750 us |
+
+Linear 40L extrapolation ≈ 10.7 ms. **Measured 40L: median 9.22 ms** (HOSTT ~73% host;
+replay+wob ~3.4 ms, prep/indices ~1.4 ms, attn+moe launches ~1.8 ms). Still ≫ B72b 3.65 ms
+(FUSE+GRAPH) because FUSE=0 seams remain and mxfp8_ll is not yet in-graph. Next: get mxfp8
+into the graph or use mega `wo_b_split`, then re-enable step GRAPH / FUSE.
+
+### 12.62.100 mxfp8/wo_b in FlashMLA graph: 8L 1.24 ms → 40L 5.48 ms (2026-11-30)
+
+Pinned `mx.select_tactic` + `bind_wob(..., in_graph=True)` so FlashInfer mxfp8_ll is captured
+with q-prep + FlashMLA + fused_wo_a (no host launch between attn_pre and attn_post for wo_b).
+
+| arm | median | notes |
+|---|---|---|
+| 8L FUSE=0 GRAPH=0 wob-in-graph | **1.24 ms** | replay host ~50 µs |
+| **40L same** | **5.48 ms** (p10 5.44 / p90 5.59) | 183 tok/s |
+
+HOSTT on 40L (of ~5.48 ms wall): attn ~0.77 ms, **prep/indices ~1.31 ms**, replay ~0.24 ms,
+**wob 0**, moe ~0.80 ms → host ~57%. The ~1.3 ms prep bucket is per-layer `set_indices`
+(window_rows → FlashMLA indices); q-prep itself is already inside the per-layer graph.
+
+vs B72b FUSE+GRAPH **3.6506 ms**: still +1.83 ms. Seam tax of FUSE=0 (attn|FlashMLA|post|moe
+host launches) dominates once wob is in-graph. **Next:** `GRAPH=1` step capture around the
+already-captured FlashMLA child graphs (first `step()` pre-captures them); kill/fold indices.
+
+### 12.62.101 Step GRAPH=1 with FlashMLA: nest forbidden; inline works — 40L 4.89 ms (2026-11-30)
+
+**Nested child `cuGraphLaunch` under parent capture fails** (`CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED`).
+Fix: `FlashMlaWoA.run()` replays the child graph when not capturing, and **inlines** `_call`
+(q-prep + FlashMLA + fused_wo_a + mxfp8) into the parent when `is_current_stream_capturing()`.
+
+Also: skip `set_indices` when the shared `window_rows` buffer is unchanged (e2e fixed pos).
+
+| arm (FUSE=0, WO_B_POST=1, SMAX=6, flush0) | median |
+|---|---|
+| 40L wob-in-graph GRAPH=0 (12.62.100) | 5.48 ms |
+| 8L + idx skip GRAPH=0 | 1.15 ms |
+| 8L + idx skip **GRAPH=1 inline** | **1.03 ms** (host 0%) |
+| **40L GRAPH=1 inline** | **4.89 ms** (p10 4.87 / p90 4.91; host 0%) |
+
+vs B72b FUSE+GRAPH **3.6506 ms**: still **+1.24 ms**. vs historical FUSE=0 GRAPH=1 ~4.47 ms
+(static sparse): SA_FLASHMLA is **~0.4 ms slower** on the same seam shape — FlashMLA+fused+mxfp8
+is not yet cheaper than in-kernel sparse_attn+wo_a at B=1 TP8 / pos 31906 (window-only indices;
+compress extra_k still unwired). Host seams are closed (0% HOSTT); remaining gap is device span.
+
+**Next:** re-measure FUSE=0 GRAPH=1 without SA_FLASHMLA on this box for a same-day A/B; profile
+FlashMLA vs sparse inside the step graph; wire compress indices or cut H=64 pad waste if the
+kernel span is the bill.
+
+### 12.62.102 Same-day A/B: SA_FLASHMLA GRAPH=1 loses to static sparse FUSE=0 (2026-11-30)
+
+Idle 8×B300, pos 31906, 40L, SMAX=6, flush0, EG_ASYNC=1, HOP=0:
+
+| arm | median |
+|---|---|
+| FUSE=0 GRAPH=1 static sparse (no WO_B_LL) | **3.57 ms** |
+| B72b FUSE=1 GRAPH=1 (historical) | 3.6506 ms |
+| SA_FLASHMLA FUSE=0 GRAPH=1 WO_B_POST | **4.89 ms** |
+
+SA_FLASHMLA is **+1.32 ms** behind same-day FUSE=0 GRAPH=1. Host is closed (0% HOSTT);
+the bill is device span: attn_pre | FlashMLA+fused+mxfp8 | StaticAttnPost | moe (four regions) vs attn(sparse+wo)+moe (two). Micro 16.6 us/layer FlashMLA+fused does not
+pay for the extra post kernel and lost in-megakernel overlap. **FlashMLA splice is not a
+wall-clock win on this shape until the seam matches FUSE=0/1 or the kernel itself drops
+enough to buy ~33 us/layer.**
+
+### 12.62.103 Ceiling on the SA_FLASHMLA splice shape (2026-11-30)
+
+Same-day 40L GRAPH=1 A/B (SMAX=6, flush0, EG_ASYNC=1, HOP=0):
+
+| arm | median | delta vs static FUSE=0 |
+|---|---|---|
+| FUSE=0 GRAPH=1 static sparse (integrated wo_b) | **3.57 ms** | 0 |
+| FUSE=0 GRAPH=1 WO_B_LL+POST (static sparse, mxfp8 in graph) | **4.45 ms** | **+0.88 ms** seam |
+| FUSE=0 GRAPH=1 SA_FLASHMLA+WO_B_POST | **4.89 ms** | **+1.32 ms** |
+| B72b FUSE=1 GRAPH=1 (hist.) | 3.6506 ms | +0.08 |
+
+Decomposition: WO_B_LL/StaticAttnPost seam alone is **+0.88 ms**; replacing sparse+wo_a with
+FlashMLA+fused on that seam adds another **+0.44 ms** (FlashMLA not cheaper here; window-only
+indices, H=64 pad). Host is already 0% under GRAPH=1 inline (12.62.101).
+
+**Verdict:** this splice cannot beat 3.57 ms without breaking the MXFP8 layout wall (12.62.95)
+so FlashMLA can feed the integrated mirage wo_b / FUSE path. Paying the WO_B_LL seam and then
+needing FlashMLA to also outrun sparse is a losing ledger on B=1 TP8 pos 31906.
+
+FUSE_POST with SA_FLASHMLA GRAPH=1 was **worse** on 8L (1.10 vs 1.03 ms), same sign as B25.
+
+2 ms target remains on the FUSE=1 critical-path line (12.62.88), not on this FlashMLA seam.
+
+### 12.62.104 CLOSED (negative): `SA_HEAD_TASK=1` regresses wall clock (2026-11-30)
+
+`SA_HEAD_TASK` (12.62.92) was the largest untested lever in 12.62.88 (~0.85-1.0 ms claimed).
+Measured FUSE=1 GRAPH=1 SMAX=6 flush0 EG_ASYNC=1 HOP=0, separate build cache, x_out finite:
+
+| arm | layers | median | vs same-day / recorded A |
+|---|---|---|---|
+| SA_HEAD_TASK=16 (default) | 8 | **0.66 ms** | A (this box) |
+| SA_HEAD_TASK=1 | 8 | **0.77 ms** | **+0.11 ms** |
+| B72b SA_HEAD_TASK=16 SMAX=6 | 40 | **3.6506 ms** | A (12.62.89) |
+| SA_HEAD_TASK=1 | 40 | **4.39 ms** | **+0.74 ms** |
+
+Widening window sparse from 1 CTA to 8 CTAs at TP8 makes the step slower. Likely causes: 8x
+duplicate window-K traffic (~0.54 MB/layer) and the hand plan that overlapped wo_a weight load
+with a single sparse task no longer holds when grid y = 8. **Not a path to 2.0 ms.** Default
+SA_HEAD_TASK=16 stays.
+
+FlashMLA splice with WO_B_LL seam already capped above 3.57 (12.62.103). Remaining mega-aligned
+bet: FlashMLA writes mirage `o_q` (bf16), keep static `wo_a`/`wo_b`/mHC — no FlashInfer MXFP8.
+
+### 12.62.105 `SA_FLASHMLA_OQ`: mirage o_q bridge — 40L 4.77 ms, still loses (2026-11-30)
+
+Avoids the FlashInfer MXFP8 layout wall (12.62.95) by having FlashMLA write mirage bf16 `o_q`
+and a new `StaticAttnTail` run static `wo_a` + `wo_b` + AR+mHC. Shape: `attn_pre | FlashMLA | attn_tail | moe`,
+FUSE=0 GRAPH=1 inline (same nest forbid as 12.62.101). x_out/logits finite.
+
+| arm | median |
+|---|---|
+| FUSE=0 GRAPH=1 static (12.62.102) | **3.57 ms** |
+| B72b FUSE=1 (12.62.89) | 3.6506 ms |
+| SA_FLASHMLA+WO_B_POST (12.62.101) | 4.89 ms |
+| **SA_FLASHMLA_OQ** | **4.77 ms** |
+| SA_HEAD_TASK=1 FUSE=1 (12.62.104) | 4.39 ms |
+
+OQ beats the WO_B splice by ~0.12 ms (keeps mirage wo_b) but remains **+1.20 ms** behind static
+FUSE=0: three device regions per layer plus FlashMLA vs one integrated attn megakernel. Micro
+FlashMLA (~10 us) cannot buy the seam. **Both mega-aligned FlashMLA splices are closed as
+wall-clock wins on B=1 TP8 pos 31906.**
+
+**2.0 ms ledger (unchanged, reinforced):** bit-exact SM-mean floor **2.85 ms** (12.62.73); gap
+fusion at best ~2.6 ms; remaining open path is MoE K-tile depth / weight-read overlap that cuts
+~30% of swiglu+gemm SM-time without changing arithmetic — not attention replacement.
+
+
+
+### 12.62.106 New bit-exact floor 3.52 ms; GRAPH_PDL already on (closed as a wall-clock lever)
+
+**New A (this box, 2026-12-01).** Same schedule as B72b (B40a MOVE/SPREAD, SMAX=6, FUSE=1 GRAPH=1, `--pdl 1`):
+
+| arm | median | p10 / p90 | note |
+|---|---|---|---|
+| B72b historical (`opt_b72b_smax6`) | **3.6506 ms** | 3641.8 / 3661.4 | recorded A |
+| GRAPH_PDL=1 (pre-diag) | **3.522 ms** | 3504.6 / 3540.9 | 0 edges converted |
+| GRAPH_PDL=0 control | **3.519 ms** | 3505.9 / 3555.7 | same wall |
+| GRAPH_PDL=1 + skip diagnostics | **3.516 ms** | 3503.5 / 3537.7 | `skip_prog=39` |
+
+Reproducible floor on this machine/config: **~3.52 ms** (-130 us vs B72b). GRAPH_PDL does not move the needle.
+
+**Why GRAPH_PDL converts 0 edges.** Diagnostics: `skip_none=0 skip_mine=0 skip_prog=39 fail_rm=0 fail_add=0`.
+All 39 megakernel->megakernel edges already report `type=cudaGraphDependencyTypeProgrammatic`.
+The capture path already emits PDL graph edges; `_pdl_edges` has nothing left to flip. Remaining
+~6 us inter-layer gap is cost after programmatic launch (prologue / TP start barrier / per-step work).
+Layer fusion remains the way to delete that 0.25 ms class of gap.
+
+**Baseline going forward: 3.52 ms** (3519.3 us / GRAPH_PDL=0 as recorded A). Do not re-run B72b 3.6506.
+
+**SMAX=7 CLOSED (compile).** `STATIC_RING_STAGES_T16=7` fails `STATIC_SMEM_BYTES <= 227*1024`
+(259072 > 232448). SMAX=6 is the smem ceiling for this T=1 ring; deeper rings are unavailable.
+
+**MXFP8->mirage layout (engineering note).** Scale permute alone is small (same e4m3 codes, different
+swizzle). Returning FlashMLA+fused into integrated FUSE wo_b still pays the external-node seam
+(OQ already bridged mirage wo_b at 4.77 ms). Not the 2.0 path on B=1 TP8.
+
+**Still open for 2.0:** widen `indexer_topk` (DSA already has multi-chunk `dsa_index_topk`; V4.1 is still
+grid (T,1,1)) / window `sparse_attn` position-split / `topk_route`; bit-exact SM-mean floor ~2.85 ms.
+
+
+### 12.62.107 Weight dtypes match checkpoint by default (wo_a stays e4m3)
+
+Policy: loaded weight dtypes follow the checkpoint. `wq_a/wq_b/wkv/wo_b/indexer.wq_b` were already
+e4m3 bytes + e8m0 scale chunks. The only deviation was `wo_a`, which defaulted to a load-time bf16
+dequant (`DSV41_WO_A_BF16=1`) to mirror SGLang when `wo_a_fp8_gemm_enabled` is false for 32x32 scales.
+
+**Change (2026-12-01):** `demo/deepseek_v4_1_csa2/weights.py` default `DSV41_WO_A_BF16` is **0**.
+`wo_a` keeps e4m3 + `w8_scale_chunks`; `demo.py` already selects `sparse_attn` e4m3 `o_q` +
+`gemm_fp8_tile_layer` when `wo_a_weight` is not bf16. `DSV41_WO_A_BF16=1` remains the opt-in for
+SGLang-dump alignment (bf16 o, `gemm_tile`).
+
+Measured 40L FUSE+GRAPH SMAX=6 (`e2e_woa_ck_40l`): median **3538.6 us = 3.54 ms** (p10 3531.5, p90 3588.1).
+Plan shows `sparse_attn` -> `gemm_fp8_tile` for wo_a (e4m3), not `gemm_tile`. vs prior bf16-wo_a floor ~3.52 ms: +~20 us (same band).
+
+### 12.62.108 `IT_CTAS=8` on `indexer_topk`: four real defects fixed, green to 24L, still hangs at 40L — closed with no measured gain
+
+**What was attempted.** §12.62.106 left "widen `indexer_topk`" as the top open lever: v4.1's
+`indexer_topk` is grid `(T, 1, 1)` — one CTA per token — while DSA already has a multi-chunk
+`dsa_index_topk`. `IT_CTAS=N` (`-DIT_CTAS=N` via `DSV41_STATIC_FLAGS`, mirror read by
+`static_megakernel.py::_flag_int`) splits the token's `(p+1)/R` scored positions across N CTAs,
+selects through a global histogram in a scratch buffer, and has CTA 0 release the node counter.
+`hand_plan`'s `topk_first` is supposed to co-locate the N CTAs so their barrier can join.
+
+**Scaling ladder (all IT_CTAS=8, same flags: FUSE=1 GRAPH=1 GRAPH_PDL=0 SMAX=6
+`DSV41_FUSE_BALANCE=1`, MOVE/SPREAD as B40a; `--pdl 1 --flush-l2-mb 0`).**
+
+| layers | median | p10 / p90 | us/layer | run |
+|---|---|---|---|---|
+| 8 | **655.0 us** | 643.6 / 678.7 | 81.9 | `e2e_itctas8w_8l` |
+| 16 | **1340.4 us** | 1336.1 / 1363.0 | 83.8 | `e2e_itctas8_16_16l` |
+| 24 | **2081.7 us** | 2071.9 / 2101.1 | 86.7 | `e2e_itctas8_24_24l` |
+| 40 | **hangs** after `captured 1 graphs` | — | — | `e2e_itctas8_40_40l` |
+
+Matched 40L control, same flags with `IT_CTAS=1` (`e2e_itctas1_40_40l`): **3544.6 us**
+(p10 3536.8, p90 3606.5), 282 tok/s — i.e. `IT_CTAS=1` reproduces the 3.52–3.54 ms floor, so the
+A/B pair is 3.545 ms vs a hang. The slope is flat (~86 us/layer at every size), and the ladder
+extrapolates to 24 + 16 layers x ~89 us = ~3.51 ms, indistinguishable from the 40L baseline.
+**No wall-clock gain is measurable, and 40L does not complete.**
+
+**Four defects, all in the `IT_CTAS > 1` path, all found by the 8L smoke.** Each one was a hard
+failure with no Python stack, so they are worth recording as a checklist for the next
+concurrent-CTA task:
+
+1. **Scratch was not a whole number of 16-B words.** `it_cta_scratch_ints(512, 8) * 4 = 3192`,
+   `3192 % 16 == 8`. `host.cuh`'s `ResetList` fill is `uint4` stores and refuses anything else:
+   `static_host: reset 1 (3192 bytes): ...` then `exit(1)` — before the first launch, with the
+   ChildFailedError traceback carrying no cause. Fixed in both places:
+   `it_cta_scratch_bytes` pads to 16 and `static_megakernel.py::indexer_topk_layer` pads
+   `T * (258 + 3*CTAS + KTOP + 4) * 4` the same way.
+2. **The `k == 0` early-out and the tail had asymmetric barriers.** Peers did `barrier()` while
+   CTA 0 fell straight to `return` (or to the store-and-release block), so CTAs that stayed in
+   the barrier spun forever: 8x100% SM utilisation, no progress, no error. Both paths now end in
+   the same `barrier()` on every CTA.
+3. **`warm` was overloaded to mean "dry pass" for the multi-CTA task**, and there is no dry pass
+   in `indexer_topk_task_n`. The scheduler's `warm=false` therefore made the node's first task on
+   each SM (a) skip `cnt_wait` on `indexer_score`'s counter and (b) **skip `cnt_add` on its own
+   release counter**. `sparse_attn` polls that counter and never saw it — a deadlock that only
+   shows up once `sparse_attn` and `indexer_topk` share a launch, which is why 8L "passed" the
+   earlier fixes and 24L/40L did not. The multi-CTA task now always does the real work
+   (`(void)warm`) and always releases.
+4. **CTA 0 cleared `meta` after other CTAs had already ticketed the first barrier.** With `CTAS`
+   CTAs racing to `atomicAdd(&meta[2], 1)` while CTA 0 wrote `meta[0..3] = 0`, a peer's ticket could
+   be wiped, leaving the barrier one short forever. `meta` is zeroed by the scratch fill
+   (`reset=0x00`), so the in-kernel clear is gone.
+
+**Placement is not the 40L problem.** Parsed every DSA layer's `schedules/schedule_gpu0.json`
+in `e2e_itctas8_40_40l` (`attn2/8/14/20/24/28/32/36_t1` and the fused variants): all 8
+`indexer_topk` tasks land on SMs 5..12, one per SM, each at queue position 0 — the co-location
+`topk_first` promises holds everywhere, `BAD []`. The 40L hang therefore sits in the kernel's
+cross-CTA protocol, not in the plan.
+
+**Verdict — CLOSED.** `IT_CTAS=8` is not a 2.0 ms lever, for two reasons that the ladder makes
+quantitative:
+
+- `indexer_topk` only exists in **8 of 40 layers** (L2/8/14/20/24/28/32/36 — the `full_r2`,
+  `full_r1` and `reindex` variants; everything else is `reuse`). Its `NODE_COST` is 58.9 us/task,
+  so even deleting it outright buys ≤ 8 x 58.9 / 40 ≈ **11.8 us/layer = 0.47 ms** at 40L.
+- The ladder's slope does not respond: `reuse` layers still run `sparse_attn` (128-window +
+  512 top-k, `NODE_COST` 70.7 us) on every one of the 32 non-indexer layers, and that is what
+  sets the per-layer cost.
+
+**The 2.0 ms arithmetic, restated from this ladder.** 3544.6 us / 40 = **88.6 us/layer**;
+2.0 ms needs **50.0 us/layer**, i.e. **-38.6 us/layer (-43.6%)**. Since one `sparse_attn` task
+alone is estimated at 70.7 us and it is on every layer, **no change confined to `indexer_topk`
+can reach the target**, at any CTA count. The remaining knife has to be `sparse_attn` itself
+(window position-split / top-k 512 -> narrower / `SA_HEAD_TASK` on the wide one-CTA task), or a
+structural change that stops paying per-layer attention cost 40 times.
+
+**Reproduce.** `MIRAGE_STATIC_BUILD_CACHE` must be a per-`IT_CTAS` directory (the flag is part of
+the build), and the cache has to be cleared after any `.cuh` edit — a stale `.so` in
+`static_cache_itctas8/` silently re-runs the old kernel.

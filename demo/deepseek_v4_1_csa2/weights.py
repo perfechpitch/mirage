@@ -8,7 +8,7 @@ TP `tp` and returns them under the graph's tensor names (demo.build_graph):
   split by heads          wq_b's rows of heads [H r, H (r + 1)) (H = 64 / tp), attn_sink's, wo_a's groups [G r, G (r + 1))
                           (G = 8 / tp), wo_b's K columns [1024 G r, 1024 G (r + 1)) (SGLang: ColumnParallel wq_b and wo_a,
                           RowParallel wo_b, so each GPU's y is a partial sum; the all-reduce that adds them is not in the layer)
-e4m3 weights keep their bytes. Their 32 x 32 block scales (e8m0) become gemm_fp8_tile's scale chunks (w8_scale_chunks).
+Weight dtypes match the checkpoint: e4m3 weights keep their bytes (including wo_a); their 32 x 32 block scales (e8m0) become gemm_fp8_tile's scale chunks (w8_scale_chunks). DSV41_WO_A_BF16=1 optionally dequants wo_a to bf16 for SGLang dump alignment.
 """
 import json
 import math
@@ -114,10 +114,9 @@ def layer_tensors(read, cfg: dict, layer: int, tp: int = 1, rank: int = 0, rows:
     out["wq_a_weight"], out["wq_a_scales"] = fp8("wq_a")
     out["wq_b_weight"], out["wq_b_scales"] = fp8("wq_b", rows=slice(q0, q0 + H * D))
     out["wkv_weight"], out["wkv_scales"] = fp8("wkv")
-    if os.environ.get("DSV41_WO_A_BF16", "1") != "0" and G == 1:
-        # SGLang's wo_a: an fp8 checkpoint weight of block-32 x 32 scales is dequantized to bf16 at load
-        # (deepseek_v4.wo_a_fp8_gemm_enabled), so the GEMM is bf16 x bf16 and o is not act_quant'ed. The dequant is exact
-        # in bf16 (an e4m3 value times a power of two has at most 4 significant bits).
+    if os.environ.get("DSV41_WO_A_BF16", "0") != "0" and G == 1:
+        # Opt-in SGLang bf16 dequant (checkpoint wo_a is e4m3; CUDA wo_a_fp8_gemm_enabled
+        # is false for 32x32 scales). Default keeps checkpoint e4m3 via the else branch.
         wv, sv = read(p + "wo_a.weight"), read(p + "wo_a.scale")
         d = lambda sl: slice(None if sl.start is None else sl.start // 32, None if sl.stop is None else sl.stop // 32)
         q0_, c0_ = a0, 0

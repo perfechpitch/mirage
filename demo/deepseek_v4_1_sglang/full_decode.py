@@ -588,7 +588,8 @@ def apply_pre(R, pre, L, kind, d):
     v = R.float().view(HC, HID)
     y = v[0].to(d) if pre is None else (pre.to(d)[:, None] * v.to(d)).sum(0)
     g = read(f"layers.{L}.{kind}_norm.weight").float().to(d)
-    return (y.bfloat16().float() * torch.rsqrt(y.square().mean() + cfg["norm_eps"]) * g).bfloat16()
+    y = y.bfloat16().float()
+    return (y * torch.rsqrt(y.square().mean() + cfg["norm_eps"]) * g).bfloat16()
 
 
 def eg_next_x(Rs, L, d):

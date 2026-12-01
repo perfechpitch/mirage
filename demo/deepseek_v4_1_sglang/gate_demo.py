@@ -50,7 +50,8 @@ def build_graph(mpk, w: dict, nx: bool = False) -> None:
     nt = lambda dims, dtype, name: mpk.new_tensor(dims=dims, dtype=dtype, name=name)
     mpk.max_bufs = 64
     # (12.59.5) external streams: the hop's so is a graph input; the gate kernel runs after the hop, so no counter wait
-    nxargs = dict(pre=a("h_pre"), gamma=a("eg_gamma"), x=a("x_next")) if nx else {}
+    nxargs = dict(pre=a("h_pre"), gamma=a("eg_gamma"), x=a("x_next"),
+                  norm_eps=float(w.get("norm_eps", 1e-20))) if nx else {}
     genarg = dict(gen=a("step_gen")) if "step_gen" in w else {}
     mpk.engram_gate_layer(kv=a("eg_kv"), streams=a("streams"), weight=a("eg_qk"), output=a("streams_eg"),
                           **nxargs, **genarg)
@@ -89,7 +90,9 @@ def build(ws: list, out: str, extra_flags: list = None, device: int = 0, num_gpu
     print("GRIDS", info.get("grids"), flush=True)
     bufs = [{compiler.tname(mpk, n.outputs[0]): torch.zeros(n.info["out_buffer"](n)[0], dtype=torch.uint8, device=wg["streams_eg"].device)
              for n in nodes if n.info["out_buffer"] is not None and not n.info["exchange"]} for wg in ws]
-    sk = mpk.compile_static(paths, gpu_tensors=[{**wg, **bg} for wg, bg in zip(ws, bufs)], out_dir=os.path.join(out, "build"),
+    # scalars in a weight dict (e.g. norm_eps, already lowered to params via float_bits) are not buffers: drop them
+    sk = mpk.compile_static(paths, gpu_tensors=[{k: v for k, v in {**wg, **bg}.items() if isinstance(v, torch.Tensor)}
+                                                for wg, bg in zip(ws, bufs)], out_dir=os.path.join(out, "build"),
                             extra_flags=extra_flags, device=device,
                             **({} if rank is None else {"rank": rank, "exchange": exchange_pool.take(mpk.exchange_region_bytes())}))
     for wg in ws:

@@ -23,6 +23,7 @@ import argparse
 import glob
 import json
 import os
+import ctypes
 import sys
 import time
 
@@ -189,6 +190,20 @@ HOP_ON = os.environ.get("DSV41_E2E_HOP", "0") != "0"
 # DSV41_WO_B_LL: host FlashInfer mxfp8_ll replaces static wo_b (B=1 TP8). Needs FUSE=0 and HOP=1
 # (mxfp8 writes local partial; AllReduceMHC does AR + mHC post).
 WO_B_LL = os.environ.get("DSV41_WO_B_LL", "0") != "0"
+# DSV41_SA_FLASHMLA=1: replace sparse_attn+wo_a with host FlashMLA+fused_rope_wo_a (graph),
+# then mxfp8_ll wo_b. Forces FUSE=0 and WO_B_LL semantics (hc_coef in attn_pre).
+# DSV41_SA_FLASHMLA_OQ=1: FlashMLA writes mirage o_q; StaticAttnTail does wo_a+wo_b+mHC (no WO_B_LL).
+SA_FLASHMLA_OQ = os.environ.get("DSV41_SA_FLASHMLA_OQ", "0") != "0"
+SA_FLASHMLA = os.environ.get("DSV41_SA_FLASHMLA", "0") != "0" or SA_FLASHMLA_OQ
+if SA_FLASHMLA_OQ:
+    os.environ["DSV41_SA_FLASHMLA_OQ"] = "1"
+    os.environ["DSV41_SA_FLASHMLA"] = "1"
+    if FUSE:
+        raise SystemExit("DSV41_SA_FLASHMLA_OQ needs DSV41_E2E_FUSE=0 (pre|FlashMLA|tail|moe)")  # FUSE=0 for OQ
+elif SA_FLASHMLA:
+    WO_B_LL = True
+    os.environ["DSV41_SA_FLASHMLA"] = "1"
+    os.environ.setdefault("DSV41_WO_B_LL", "1")
 # DSV41_WO_B_POST: after mxfp8, run StaticAttnPost (in-kernel AR+mHC) instead of HOP/NCCL.
 WO_B_POST = os.environ.get("DSV41_WO_B_POST", "0") != "0"
 # B25: fuse StaticAttnPost + MoE into one megakernel (still FUSE=0 for attn|mxfp8|postmoe split).
@@ -240,6 +255,8 @@ def _hop_prof(h) -> None:
 # gathers kv into a symmetric buffer (DSV41_ENGRAM=2's engram_kv_buffer), the hop produces R', and a standalone
 # gate kernel runs between them: R'' = gate(R', kv) -> streams_eg. No static post, no barrier on those layers.
 GATE_ON = os.environ.get("DSV41_E2E_GATE", "0") != "0"
+# DSV41_EG_X=1: standalone gate also writes next attn x (NX), so oneseg needs no in-graph eg_next_x.
+EG_X_ON = os.environ.get("DSV41_EG_X", "0") != "0"
 EG_KV = {}       # per Engram host layer: (kv view, keep-alive, multicast address)
 GATE_K = {}      # per Engram host layer: (the standalone gate kernel, its tensors)
 # DSV41_E2E_SIG: print a bitwise fingerprint of the logits after every step (rank 0). Every step repeats the same
@@ -447,7 +464,9 @@ def _apply_pre(R, pre, L, kind, d):
         g = _read(f"layers.{L}.{kind}_norm.weight").float().to(d)
         if EG_ASYNC:
             _EG_GAMMA[(L, kind)] = g
-    return (y.bfloat16().float() * torch.rsqrt(y.square().mean() + cfg["norm_eps"]) * g).bfloat16()
+    # Match engram_gate NX / _apply_pre_into: RMS on bf16-rounded y, not raw fp32 y.
+    y = y.bfloat16().float()
+    return (y * torch.rsqrt(y.square().mean() + cfg["norm_eps"]) * g).bfloat16()
 
 
 # Fixed scratch for in-graph Engram derive (FINDINGS 12.59.20): torch ops inside a CUDA graph allocate from the
@@ -464,6 +483,12 @@ def _eg_scratch(d):
         sk["y"] = torch.empty(HID, dtype=torch.float32, device=d)
         sk["y_bf"] = torch.empty(HID, dtype=torch.bfloat16, device=d)
         sk["out"] = torch.empty(HID, dtype=torch.bfloat16, device=d)
+    # Always ensure graph-pool-free scalars exist (code may reload mid-session).
+    if "var" not in sk:
+        sk["var"] = torch.empty((), dtype=torch.float32, device=d)
+        sk["rsqrt"] = torch.empty((), dtype=torch.float32, device=d)
+        sk["y2"] = torch.empty(HID, dtype=torch.float32, device=d)
+        sk["R_flat"] = torch.empty(HC * HID, dtype=torch.bfloat16, device=d)
     return sk
 
 
@@ -485,13 +510,24 @@ def _apply_pre_into(out, R, pre, L, kind, d):
     # bf16 round-trip matches hc_post_combine / _apply_pre
     sk["y_bf"].copy_(sk["y"])
     sk["y"].copy_(sk["y_bf"])
-    # mean + rsqrt without allocating a scalar tensor that escapes: use item-free ops into y
-    # y = y * rsqrt(mean(y^2)+eps) * g
-    var = sk["y"].square().mean()
-    sk["y"].mul_(torch.rsqrt(var + cfg["norm_eps"]))
+    # y = y * rsqrt(mean(y^2)+eps) * g — all into fixed 0-dim scratch (no graph-pool temps)
+    sk["y2"].copy_(sk["y"])
+    sk["y2"].mul_(sk["y"])  # y^2 without allocating
+    torch.mean(sk["y2"], dim=0, out=sk["var"])
+    sk["var"].add_(float(cfg["norm_eps"]))
+    torch.rsqrt(sk["var"], out=sk["rsqrt"])
+    sk["y"].mul_(sk["rsqrt"])
     sk["y"].mul_(g)
     out.copy_(sk["y"])
     return out
+
+
+def _streams_eg_row(sm):
+    """R'' row as a flat [HC*HID] bf16 view (T=1: first/only row). Avoids streams_eg[0] on a 1-D buffer."""
+    eg = sm.w["streams_eg"]
+    if eg.dim() == 1:
+        return eg.reshape(-1)
+    return eg.reshape(-1)[: HC * HID]
 
 
 def eg_next_x(sm, L, d):
@@ -499,7 +535,7 @@ def eg_next_x(sm, L, d):
     (EG_ASYNC), so the launch does not have to have finished on the host: the torch ops are enqueued on the stream
     the launches are on, ordered after MoE L-1 and before L's attention (with EG_ASYNC=0 it is the old host read --
     the price of the re-derivation, paid twice a step)."""
-    return _apply_pre(sm.w["streams_eg"][0].reshape(-1), _hc_pre(sm), L, "attn", d)
+    return _apply_pre(_streams_eg_row(sm), _hc_pre(sm), L, "attn", d)
 
 
 def eg_next_x_into(out, sm, L, d):
@@ -512,7 +548,10 @@ def eg_next_x_into(out, sm, L, d):
         raise RuntimeError(f"MoE L{sm.layer}: no hc_coef buffer (a build without the mHC nodes?)")
     cf = t.view(torch.float32).reshape(-1) if t.dtype != torch.float32 else t.reshape(-1)
     sk["pre"].copy_(cf[:HC])
-    return _apply_pre_into(out, sm.w["streams_eg"][0].reshape(-1), sk["pre"], L, "attn", d)
+    # Copy R'' into fixed bf16 scratch first so capture never records a view into a
+    # hop/_obuf alias that might be rebound across layers (AllReduceMHC._obuf note).
+    sk["R_flat"].copy_(_streams_eg_row(sm))
+    return _apply_pre_into(out, sk["R_flat"], sk["pre"], L, "attn", d)
 
 
 EG_EMB = {}
@@ -564,7 +603,7 @@ log(f"decode token {dec_tok}{' (golden ids[0])' if dec_tok != ids[-1] else ''}; 
     f"x0 norm {X0.float().norm():.3f} (normed), stream0 norm {emb.float().norm():.3f}")
 
 # one region per layer kernel (attention, MoE) that has an exchange; the first take sets the slot size
-pool = Lm.ExchangePool(GROUP, dev, 2 * a.layers + 4 + (a.layers + 2 if FUSE else 0) + (a.layers if (WO_B_LL and WO_B_POST) else 0) + (a.layers if (WO_B_LL and WO_B_FUSE_POST) else 0))
+pool = Lm.ExchangePool(GROUP, dev, 2 * a.layers + 4 + (a.layers + 2 if FUSE else 0) + (a.layers if (WO_B_LL and WO_B_POST) else 0) + (a.layers if (WO_B_LL and WO_B_FUSE_POST) else 0) + (a.layers if SA_FLASHMLA_OQ else 0))
 pool.take(int(a.pool_mb * 2**20))
 
 attn, moe = [], []
@@ -574,12 +613,28 @@ attn, moe = [], []
 # here, rebound into each layer (StaticAttn._rb: the mechanism bind_pools uses) and filled once in step(). Values
 # are identical, so the numbers cannot move.
 SHARE_TABLES = os.environ.get("DSV41_E2E_SHARE_TABLES", "1") != "0"
+# SA_FLASHMLA / timing: one host sync for the step position (not per layer).
+STEP_POS = int(positions[0].item())
 TABLES = None
 if SHARE_TABLES:
     TABLES = {"positions": positions, "window_loc": torch.zeros(T, dtype=torch.int32, device=dev),
               "window_rows": torch.zeros(T, Lm.attn_demo.W, dtype=torch.int32, device=dev)}
 t0 = time.perf_counter()
+_phase_t = {}
+def _ph(k, t):
+    _phase_t[k] = _phase_t.get(k, 0.0) + (time.perf_counter() - t)
+# -- MoE weight prefetch: 1.8 s of the 2.0 s a StaticMoE takes is reading its weights (measured, [moe-ph]). The
+# reads are independent per layer, so run them ahead on a small pool and hand each layer its tensors through
+# weights_from=. DSV41_E2E_PREFETCH=0 turns it off; DSV41_E2E_PREFETCH_W is the pool size (default 4).
+_PF_W = int(os.environ.get("DSV41_E2E_PREFETCH_W", "4"))
+_PF_ON = os.environ.get("DSV41_E2E_PREFETCH", "1") != "0" and _PF_W > 0
+_pf_pool, _pf_fut = None, {}
+if _PF_ON:
+    import concurrent.futures as _cf
+    _pf_pool = _cf.ThreadPoolExecutor(max_workers=_PF_W, thread_name_prefix="moe-prefetch")
+    _pf_fut = {L: _pf_pool.submit(Lm.PrefetchedWeights, L, a.checkpoint, WORLD, RANK, dev) for L in range(a.layers)}
 for L in range(a.layers):
+    _t_ph = time.perf_counter()
     _head = L == a.layers - 1 and a.layers == 40
     _pdl_l = bool(a.pdl)
     _egattn = None
@@ -592,11 +647,16 @@ for L in range(a.layers):
     sa = Lm.StaticAttn(L, a.checkpoint, RANK, WORLD, dev, a.out, pos + 8, sources, _pdl_l, pool, None,
                        mhc=MHC, stats=False, engram_kv=_egattn, weights_from=None,
                        step_gen=(STEP_GEN if (_egattn is not None or L in EG_HOST) else None))
+    _ph("StaticAttn", _t_ph)
+    _t_ph = time.perf_counter()
     if TABLES is not None:
         shared = {k: v for k, v in TABLES.items() if k in sa.w}
         if len(shared) == len(TABLES):
             sa.w.update(shared)
             for k, v in shared.items():
+                # SA_FLASHMLA drops sparse_attn, so window_rows is host-only (not in the kernel).
+                if SA_FLASHMLA and k == "window_rows":
+                    continue
                 sa._rb(k, v.data_ptr())
             sa.tables_shared = True
         elif RANK == 0:
@@ -616,13 +676,24 @@ for L in range(a.layers):
     sm = Lm.StaticMoE(L, a.checkpoint, RANK, WORLD, dev, a.out, _pdl_l, pool, norm_next=not en,
                       mhc=MHC, stats=False, engram=en, gamma_name="norm.weight" if head else None,
                       engram_kv=_kv, head=head,
-                      step_gen=(STEP_GEN if _kv is not None else None))
+                      step_gen=(STEP_GEN if _kv is not None else None),
+                      prefetched=(_pf_fut.get(L).result() if _pf_fut else None))
     moe.append(sm)
+    _ph("StaticMoE", _t_ph)
     log(f"L{L} {variants[L]}: attn+MoE built, {(time.perf_counter() - t0) / 60:.1f} min, "
         f"{torch.cuda.mem_get_info()[0] / 2**30:.1f} GB free")
 log(f"built {a.layers} layers in {(time.perf_counter() - t0) / 60:.1f} min on rank {RANK}")
+if _pf_pool is not None:
+    _pf_pool.shutdown()
+if os.environ.get("MIRAGE_BUILD_TIMING") == "1":
+    tot = sum(_phase_t.values()) or 1.0
+    for k, v in sorted(_phase_t.items(), key=lambda kv: -kv[1]):
+        log(f"[build-timing] {k:14s} {v:8.1f} s  {100.0 * v / tot:5.1f}%")
+    log(f"[build-timing] {'TOTAL':14s} {tot:8.1f} s")
 if GATE_GEN_OFF:
     STEP_GEN_OFF = torch.zeros(1, dtype=torch.int32, device=dev) + GATE_GEN_OFF
+X_EG = torch.zeros(T, HID, dtype=torch.bfloat16, device=dev)   # Engram next-x (host derive or gate NX)
+R_EG = torch.zeros(T, HC, HID, dtype=torch.bfloat16, device=dev)  # Engram residual R'' (streams_eg), fixed for graph bind
 if GATE_ON and EG_ON and NO_MOE_POST and os.environ.get("DSV41_E2E_EG_HOST_NOENGRAM", "0") == "0":
     os.environ.setdefault("STATIC_TOKENS", str(T))
     import gate_demo as _gd
@@ -632,15 +703,29 @@ if GATE_ON and EG_ON and NO_MOE_POST and os.environ.get("DSV41_E2E_EG_HOST_NOENG
         _gw = {"streams": torch.zeros(T, HC * HID, dtype=torch.bfloat16, device=dev),
                "eg_kv": EG_KV[_L][0], "eg_qk": moe[_L].w["eg_qk"], "streams_eg": moe[_L].w["streams_eg"],
                "step_gen": STEP_GEN}
+        _nx = EG_X_ON
+        if _nx:
+            # Gate NX writes next Engram attn input into X_EG (same arithmetic as eg_next_x / _apply_pre).
+            # h_pre: MoE hc_coef_layer output (ffn_pre); eg_gamma: layers.{host+1}.attn_norm.weight.
+            # NX requires TEN (eg_kv tensor) + REARM (serving build) — see engram_gate.cuh static_assert.
+            if "h_pre" not in moe[_L].w:
+                raise SystemExit(f"gate L{_L} EG_X: MoE missing h_pre")
+            _gw["h_pre"] = moe[_L].w["h_pre"]
+            _gw["eg_gamma"] = _read(f"layers.{_L + 1}.attn_norm.weight").bfloat16().to(dev).contiguous()
+            _gw["x_next"] = X_EG
+            _gw["norm_eps"] = float(cfg["norm_eps"])
+            os.environ["DSV41_GATE_REARM"] = "1"
         if GATE_GEN_OFF:   # (12.59.10) the gate reads its own counter, offset by GATE_GEN_OFF: a read-side-only drift
             _gw["step_gen"] = STEP_GEN_OFF if STEP_GEN_OFF is not None else torch.zeros(1, dtype=torch.int32, device=dev)
         _flags = ["-DSTATIC_RESET_IN_KERNEL", "-DSTATIC_PDL_TRIGGER=%d" % int(bool(a.pdl))]
         if os.environ.get("DSV41_GATE_REARM", "0") != "0":
             _flags.append("-DSTATIC_REARM")
+        if _nx and "-DSTATIC_REARM" not in _flags:
+            _flags.append("-DSTATIC_REARM")
         _gsk, _gbufs, _ginfo = _gd.build([_gw], os.path.join(a.out, f"gate{_L}_rank{RANK}"), extra_flags=_flags,
-                                         device=dev.index, num_gpus=WORLD, rank=RANK, exchange_pool=pool)
+                                         device=dev.index, num_gpus=WORLD, rank=RANK, exchange_pool=pool, nx=_nx)
         GATE_K[_L] = (_gsk, _gw)
-        log(f"[gate] L{_L}: standalone gate built (kv {tuple(_gw['eg_kv'].shape)}, pdl {int(bool(a.pdl))})")
+        log(f"[gate] L{_L}: standalone gate built (kv {tuple(_gw['eg_kv'].shape)}, pdl {int(bool(a.pdl))}, nx={int(_nx)})")
 if os.environ.get("DSV41_E2E_KEYS", "0") != "0" and RANK == 0:
     for _i in range(min(2, a.layers)):
         log(f"  keys attn{_i}: " + " ".join(sorted(k for k in attn[_i].w if any(t in k for t in ("eg_", "h_pre", "streams", "x")))))
@@ -674,10 +759,21 @@ def _head_logits(i, x):
 fused = []
 if FUSE:
     t0 = time.perf_counter()
+    # DSV41_DEFER_BUILD: queue every layer's nvcc on a pool and load them afterwards (static_schedule.DeferredStatic).
+    # The 40 layer.cu files differ only in the plan tables, so 40 serial 9.7 s nvcc passes used to be 6.5 min of
+    # idle host; queued they overlap. The load stays here (it touches CUDA and the layer's exchange slot).
+    defer = os.environ.get("DSV41_DEFER_BUILD", "1") != "0"
     for L in range(a.layers):
-        fl = Lm.StaticFusedLayer(attn[L], moe[L], pool, WORLD, RANK, dev, out_root=a.out)
+        fl = Lm.StaticFusedLayer(attn[L], moe[L], pool, WORLD, RANK, dev, out_root=a.out, defer=defer)
         fused.append(fl)
-        log(f"L{L} {variants[L]}: fused attn+MoE built, {len(fl.info['grids'])} nodes, {(time.perf_counter() - t0) / 60:.1f} min")
+        log(f"L{L} {variants[L]}: fused attn+MoE {'queued' if defer else 'built'}, "
+            f"{len(fl.info['grids'])} nodes, {(time.perf_counter() - t0) / 60:.1f} min")
+    if defer:
+        _tq = time.perf_counter() - t0
+        log(f"queued {len(fused)} fused layers in {_tq:.1f} s on rank {RANK}; waiting for nvcc")
+        for fl in fused:
+            fl._finalize()
+        log(f"loaded {len(fused)} fused layers (queued {_tq:.1f} s, total {(time.perf_counter() - t0) / 60:.1f} min)")
     log(f"built {len(fused)} fused layers in {(time.perf_counter() - t0) / 60:.1f} min on rank {RANK}")
 
 
@@ -844,8 +940,6 @@ def _progress(layer, tag=""):
         print(f"[e2e] {tag} rank {RANK} counters unreadable: {type(e).__name__}: {e}", flush=True)
 
 
-X_EG = torch.zeros(T, HID, dtype=torch.bfloat16, device=dev)   # (the host re-derived x of an Engram layer)
-R_EG = torch.zeros(T, HC, HID, dtype=torch.bfloat16, device=dev)  # Engram residual R'' (streams_eg), fixed for graph bind
 _CAP = False        # True while a CUDA graph is being captured: nothing inside may touch the host
 _G = []             # one graph per segment (see _segments)
 _SEGS = []
@@ -1067,18 +1161,78 @@ def _sublayer(i: int) -> None:
         if TRACE and i in TRACE:
             torch.cuda.synchronize(dev)
             log(f"attn L{i} AFTER" + "\n" + _trace(attn[i], f"L{i} after"))
-    if WO_B_LL:
+    if WO_B_LL or SA_FLASHMLA_OQ:
         # Sum wo_a K-parts -> mxfp8_ll local partial; then AR+post via attn_post / HOP / NCCL.
+        # SA_FLASHMLA: FlashMLA+fused_rope_wo_a MXFP8 -> mxfp8_ll (no wo_a_part).
+        # SA_FLASHMLA_OQ: FlashMLA -> o_q -> attn_tail (wo_a+wo_b+mHC); returns before moe below.
         _ab = (ai.bufs[0] if ai.bufs else {}) or {}
-        _wap = _ab.get("wo_a_part")
-        if _wap is None:
-            _wap = ai.w.get("wo_a_part")
-        assert _wap is not None, f"L{i}: wo_a_part missing for WO_B_LL"
-        _parts = _wap.view(torch.float32).view(-1, T, OL_LOCAL)
-        _act = _parts[0].clone()
-        for _p in range(1, _parts.shape[0]):
-            _act.add_(_parts[_p])
-        _bf = _wo_b_ll.wo_b_ll(_act.bfloat16(), WO_B_WQ[i], WO_B_WS[i], out=ai.w["partial"].view(T, HID))
+        if SA_FLASHMLA:
+            _core = SA_CORES[i]
+            _wqb = _ab.get("wq_b_part")
+            if _wqb is None:
+                _wqb = ai.w.get("wq_b_part")
+            assert _wqb is not None, f"L{i}: wq_b_part missing for SA_FLASHMLA"
+            _t0 = time.perf_counter() if (HOSTT and not _CAP) else 0.0
+            # indices: small H2D once; q-prep + FlashMLA + fused + mxfp8 live inside the CUDA graph
+            _core.set_indices(ai.w["window_rows"], None)
+            if HOSTT and not _CAP:
+                _HW["sa_flash_prep"] = _HW.get("sa_flash_prep", 0.0) + time.perf_counter() - _t0
+            if _core._kc is None:
+                _kc = ai.w["window_cache"]
+                if _kc.dim() == 3 and _kc.shape[-1] == 528:
+                    _kc = _kc.reshape(-1, 1, 1, 528)
+                elif _kc.dim() == 2 and _kc.shape[-1] % 528 == 0:
+                    _kc = _kc.view(_kc.shape[0], _kc.shape[1] // 528, 1, 528)
+                _core.bind_prep(_wqb, ai.w["attn_sink"])
+                if SA_FLASHMLA_OQ:
+                    _core.bind_oq(ai.w["o_q"])
+                else:
+                    _core.bind_wob(WO_B_WQ[i], WO_B_WS[i], ai.w["partial"].view(T, HID), in_graph=True)
+                # Under parent-graph capture: bake freqs/pos and warm without a child CUDAGraph
+                # (nested cuGraphLaunch is unsupported). Otherwise capture a child graph for GRAPH=0.
+                if torch.cuda.is_current_stream_capturing():
+                    _core._kc, _core._ek = _kc, None
+                    _core.positions.fill_(int(STEP_POS))
+                    _core._fr.copy_(_core.freqs[int(STEP_POS)])
+                else:
+                    globals()["SA_FLASHMLA_CAPTURES"] = globals().get("SA_FLASHMLA_CAPTURES", 0) + 1
+                    if RANK == 0:
+                        log(f"[sa_flashmla] capture L{i} total={globals().get('SA_FLASHMLA_CAPTURES')}")
+                    _core.capture(_kc, position=STEP_POS, extra_k_cache=None)
+            _t0 = time.perf_counter() if (HOSTT and not _CAP) else 0.0
+            _core.run()  # child replay, or inline into parent graph when capturing
+            if HOSTT and not _CAP:
+                _HW["sa_flash_replay"] = _HW.get("sa_flash_replay", 0.0) + time.perf_counter() - _t0
+            if SA_FLASHMLA_OQ:
+                _tail = ATTN_TAIL[i]
+                _tail.run(R)
+                R = _tail.w["streams_out"].view(T, HC, HID)
+                xx = _tail.w["x_out"].view(T, HID) if "x_out" in _tail.w else aX
+                if not _CAP:
+                    _wait(_tail, f"attn_tail L{i}")
+                    _sync()
+                _t0 = time.perf_counter() if (HOSTT and not _CAP) else 0.0
+                mi.run(xx, R, emb=(None if (GATE_ON and EG_ON and i in EG_HOST) else EG_EMB.get(i)))
+                if not _CAP:
+                    _wait(mi, f"moe L{i}")
+                    _sync()
+                    if HOSTT:
+                        _HW["moe"] = _HW.get("moe", 0.0) + time.perf_counter() - _t0
+                _SX, _SR = xx, R
+                return
+            _bf = ai.w["partial"].view(T, HID)
+            if HOSTT and not _CAP:
+                _HW["sa_flash_wob"] = _HW.get("sa_flash_wob", 0.0)  # in-graph; keep key for log
+        else:
+            _wap = _ab.get("wo_a_part")
+            if _wap is None:
+                _wap = ai.w.get("wo_a_part")
+            assert _wap is not None, f"L{i}: wo_a_part missing for WO_B_LL"
+            _parts = _wap.view(torch.float32).view(-1, T, OL_LOCAL)
+            _act = _parts[0].clone()
+            for _p in range(1, _parts.shape[0]):
+                _act.add_(_parts[_p])
+            _bf = _wo_b_ll.wo_b_ll(_act.bfloat16(), WO_B_WQ[i], WO_B_WS[i], out=ai.w["partial"].view(T, HID))
         if WO_B_POST and fused_pm:
             _fm = fused_pm[i]
             _dst = _fm.w.get("p.wo_b_part")
@@ -1151,7 +1305,10 @@ def _segment(lo: int, hi: int) -> None:
             # -- including at a segment's FIRST layer. Excluding that case (i > lo) is what made "a break just before
             # an Engram layer, derivation still captured" unbuildable, i.e. it left seg3 and seg1 differing by two
             # things at once instead of one.
-            if DERIVE_MODE == "copy":
+            # (FINDINGS 12.62.37) EG_X: standalone gate NX already wrote X_EG; skip torch derive (oneseg root cause).
+            if EG_X_ON:
+                pass
+            elif DERIVE_MODE == "copy":
                 # (FINDINGS 12.59.21) bisect: compute the derivation ONCE at capture time into a staging buffer and
                 # capture only the copy. Every step of this harness feeds the same row/position, so a staging value
                 # frozen at capture is the value the host path would write -- which makes this a valid run whose only
@@ -1160,10 +1317,13 @@ def _segment(lo: int, hi: int) -> None:
             else:
                 eg_next_x_into(X_EG[0], moe[i - 1], i, dev)
             _SX = X_EG
-            # Fixed R_EG buffer (same idea as X_EG): copy R'' then bind. A bare view into streams_eg did not change
-            # oneseg hopin1 (still -199476788145), so the graph was not reliably consuming that rebind.
-            R_EG.copy_(moe[i - 1].w["streams_eg"].view(T, HC, HID))
-            _SR = R_EG
+            # EG_X: bind R'' at streams_eg (gate output, fixed address) — no torch copy inside the graph.
+            # Without EG_X, keep R_EG.copy_ (12.59.20: bare view alone did not fix hopin1 while derive was captured).
+            if EG_X_ON:
+                _SR = moe[i - 1].w["streams_eg"].view(T, HC, HID)
+            else:
+                R_EG.copy_(moe[i - 1].w["streams_eg"].view(T, HC, HID))
+                _SR = R_EG
             if os.environ.get("DSV41_E2E_EG_RCHECK", "0") != "0" and RANK == 0 and not _CAP:
                 _so = HOPOUT.get(i - 1, (None, None))[0]
                 _eg = moe[i - 1].w["streams_eg"]
@@ -1215,8 +1375,32 @@ def _seg_entry(lo: int):
     # passes around are the same addresses, they are just not reachable by name from here.
     if HOP_ON and (lo - 1) in HOPOUT:
         so, xo = HOPOUT[lo - 1]
-        return xo.view(T, HID), so.view(T, HC, HID)
+        e = _SEG_ENTRY.get(lo)
+        if e is None:                   # (12.62.68) the stable pair; _refresh_entry fills it, never the graph
+            e = (torch.empty(T, HID, dtype=xo.dtype, device=xo.device),
+                 torch.empty(T, HC, HID, dtype=so.dtype, device=so.device))
+            _SEG_ENTRY[lo] = e
+            _refresh_entry(lo)
+        return e[0], e[1]
     raise RuntimeError(f"segment entry for layer {lo}: not an Engram layer and no hop output for {lo - 1}")
+
+
+def _refresh_entry(lo: int) -> None:
+    """(12.62.68) Copy the hop output a cut enters from into its stable _SEG_ENTRY pair.
+
+    Host-side and outside every graph: called once after a capture, and once per replay at the boundary (where
+    the segment's own torch.cuda.synchronize has already drained the previous graph, so the hop's slots hold
+    that segment's result). A captured copy would re-read the rotated slot on every replay, which is the bug."""
+    if not (HOP_ON and (lo - 1) in HOPOUT):
+        return
+    so, xo = HOPOUT[lo - 1]
+    e = _SEG_ENTRY.get(lo)
+    if e is None:
+        e = (torch.empty(T, HID, dtype=xo.dtype, device=xo.device),
+             torch.empty(T, HC, HID, dtype=so.dtype, device=so.device))
+        _SEG_ENTRY[lo] = e
+    e[0].copy_(xo.view(T, HID))
+    e[1].copy_(so.view(T, HC, HID))
 
 
 GRAPH_RESET = os.environ.get("DSV41_E2E_GRAPH_RESET", "0") != "0"   # DEPRECATED (FINDINGS 12.59): barrier bookkeeping
@@ -1240,6 +1424,143 @@ def _reset_gen(stream=None) -> None:
     lay.sk.reset_gen(int(stream if stream is not None else torch.cuda.current_stream().cuda_stream))
 
 
+# ---- DSV41_GRAPH_PDL: make the captured graph's kernel-to-kernel edges programmatic --------------------
+# The static megakernels already carry the PDL instructions (STATIC_PDL_TRIGGER emits
+# `griddepcontrol.launch_dependents`, and every kernel's front does `griddepcontrol.wait` before it reads the
+# previous launch's output). In a *captured* graph those are inert: a graph edge is "the upstream node
+# completed", so the next kernel's CTAs cannot even launch until the previous one has fully drained. That is the
+# 5.1 us per-layer gap measured between launches (FINDINGS 12.62.73: sum 0.254 ms over the 39 gaps of a step).
+# CUDA 12.3+ can express the PDL edge in a graph: an edge from the upstream kernel's PROGRAMMATIC port (which
+# fires on `griddepcontrol.launch_dependents`) of type cudaGraphDependencyTypeProgrammatic. Measured on this
+# driver (torch 2.14/cu13.0): from_port=1, to_port=0, type=1 is the only combination cuGraphAddDependencies_v2
+# accepts, and a graph built that way replays correctly.
+#
+# Only edges between two of OUR megakernels are converted: a torch kernel does not `griddepcontrol.wait`, so
+# letting one start early would have it read the previous node's output while it is still being written. The
+# filter is the node's kernel symbol name.
+GRAPH_PDL = int(os.environ.get("DSV41_GRAPH_PDL", "0") or 0)   # 0 off, 1 convert, 2 convert + print the nodes
+_EDGE_T_PROG, _PORT_PROG, _PORT_DEF = 1, 1, 0
+
+
+class _GraphEdgeData(ctypes.Structure):
+    _fields_ = [("from_port", ctypes.c_ubyte), ("to_port", ctypes.c_ubyte),
+                ("type", ctypes.c_ubyte), ("reserved", ctypes.c_ubyte * 5)]
+
+
+def _graph_kernel_name(lib, node) -> str:
+    """The symbol CUfunction. cuGraphKernelNodeGetParams' first field is the func pointer; cuFuncGetName names it."""
+    buf = (ctypes.c_ubyte * 64)()
+    if lib.cuGraphKernelNodeGetParams(ctypes.c_void_p(node), ctypes.byref(buf)) != 0:
+        return ""
+    func = ctypes.c_void_p.from_buffer(buf).value
+    if not func:
+        return ""
+    name = ctypes.c_char_p()
+    if lib.cuFuncGetName(ctypes.byref(name), ctypes.c_void_p(func)) != 0 or not name.value:
+        return ""
+    return name.value.decode("utf-8", "replace")
+
+
+def _pdl_edges(g) -> None:
+    """G: convert every megakernel->megakernel edge to a programmatic (PDL) edge. Runs from
+    register_capture_end_hook, i.e. after the capture and before the graph is instantiated."""
+    try:
+        lib = ctypes.CDLL("libcuda.so.1")
+        if not hasattr(lib, "cuGraphAddDependencies_v2"):
+            log("[pdl] driver has no cuGraphAddDependencies_v2; edges left default")
+            return
+        h = ctypes.c_void_p(g.raw_cuda_graph())
+        n = ctypes.c_size_t(0)
+        if lib.cuGraphGetNodes(h, None, ctypes.byref(n)) != 0:
+            log("[pdl] cuGraphGetNodes failed")
+            return
+        nodes = (ctypes.c_void_p * n.value)()
+        lib.cuGraphGetNodes(h, nodes, ctypes.byref(n))
+        t = ctypes.c_int(0)
+        kind, name = {}, {}
+        for i in range(n.value):
+            lib.cuGraphNodeGetType(ctypes.c_void_p(nodes[i]), ctypes.byref(t))
+            kind[i] = t.value
+            name[i] = _graph_kernel_name(lib, nodes[i]) if t.value == 0 else ""
+        if GRAPH_PDL >= 2 and RANK == 0:
+            log("[pdl] graph nodes: " + " | ".join(
+                "%d:%s%s" % (i, "kernel" if kind[i] == 0 else "type%d" % kind[i],
+                             (":" + name[i]) if name[i] else "") for i in range(n.value)))
+        # the megakernel's symbol: the name the most kernel nodes share (the 40 layers are one symbol)
+        tally = {}
+        for i in range(n.value):
+            if name[i]:
+                tally[name[i]] = tally.get(name[i], 0) + 1
+        if not tally:
+            log("[pdl] no kernel names; edges left default")
+            return
+        mega = max(tally, key=lambda k: tally[k])
+        mine = {i for i in range(n.value) if name[i] == mega}
+        ne = ctypes.c_size_t(0)
+        lib.cuGraphGetEdges_v2(h, None, None, None, ctypes.byref(ne))
+        if not ne.value:
+            return
+        fr = (ctypes.c_void_p * ne.value)()
+        to = (ctypes.c_void_p * ne.value)()
+        ed = (_GraphEdgeData * ne.value)()
+        if lib.cuGraphGetEdges_v2(h, fr, to, ed, ctypes.byref(ne)) != 0:
+            log("[pdl] cuGraphGetEdges_v2 failed")
+            return
+        def _ptr(x):
+            if x is None:
+                return 0
+            if isinstance(x, int):
+                return x
+            v = getattr(x, "value", x)
+            return int(v or 0)
+        idx = {_ptr(nodes[i]): i for i in range(n.value)}
+        conv, seen, verbose = 0, 0, (GRAPH_PDL >= 3 and RANK == 0)
+        skip_none = skip_mine = skip_prog = fail_rm = fail_add = 0
+        if verbose:
+            log("[pdl] mine = %s" % sorted(mine))
+        for e in range(ne.value):
+            a, b = idx.get(_ptr(fr[e])), idx.get(_ptr(to[e]))
+            if verbose and seen < 9999:
+                log("[pdl] edge %d: %s -> %s  idx %s..%s  ports %d->%d type %d  mine %s/%s"
+                    % (e, hex(_ptr(fr[e])), hex(_ptr(to[e])), a, b, ed[e].from_port, ed[e].to_port,
+                       ed[e].type, (a in mine) if a is not None else "?",
+                       (b in mine) if b is not None else "?"))
+                seen += 1
+            if a is None or b is None:
+                skip_none += 1
+                continue
+            if a not in mine or b not in mine:
+                skip_mine += 1
+                continue
+            if ed[e].type == _EDGE_T_PROG:
+                skip_prog += 1
+                continue
+            f1 = (ctypes.c_void_p * 1)(_ptr(fr[e]))
+            t1 = (ctypes.c_void_p * 1)(_ptr(to[e]))
+            d1 = (_GraphEdgeData * 1)(_GraphEdgeData(ed[e].from_port, ed[e].to_port, ed[e].type,
+                                                    (ctypes.c_ubyte * 5)(0, 0, 0, 0, 0)))
+            one = ctypes.c_size_t(1)
+            r1 = lib.cuGraphRemoveDependencies_v2(h, f1, t1, d1, one)
+            if r1 != 0:
+                fail_rm += 1
+                continue
+            prog = (_GraphEdgeData * 1)(_GraphEdgeData(_PORT_PROG, _PORT_DEF, _EDGE_T_PROG,
+                                                       (ctypes.c_ubyte * 5)(0, 0, 0, 0, 0)))
+            r2 = lib.cuGraphAddDependencies_v2(h, f1, t1, prog, one)
+            if verbose and seen < 9999:
+                log("[pdl] edge %d rc: remove=%d add=%d" % (e, r1, r2))
+                seen += 1
+            if r2 == 0:
+                conv += 1
+            else:
+                fail_add += 1
+        log("[pdl] %d of %d edges converted to programmatic (symbol %s, %d nodes); "
+            "skip_none=%d skip_mine=%d skip_prog=%d fail_rm=%d fail_add=%d"
+            % (conv, ne.value, mega, len(mine), skip_none, skip_mine, skip_prog, fail_rm, fail_add))
+    except Exception as e:                     # a diagnostic must never cost the attempt
+        log("[pdl] failed (%r); edges left default" % (e,))
+
+
 def capture_graph() -> None:
     """One uncaptured pass over every segment (the warm-up a capture needs), then one graph per segment. The first
     segment's graph opens with a reset_gen: every replay then starts at launch number 1, which is what the kernel's
@@ -1247,6 +1568,8 @@ def capture_graph() -> None:
     global _CAP, _G, _SEGS, _SX, _SR
     assert not _CAP and not _G
     _SEGS = _segments()
+    # Allocate Engram fixed scratch BEFORE cuda graph capture (never inside the graph).
+    _eg_scratch(dev)
     if DERIVE_MODE == "copy":
         # the frozen values this mode replays: exactly what the host path would write for the same inputs
         torch.cuda.synchronize(dev)
@@ -1265,6 +1588,10 @@ def capture_graph() -> None:
         _G = []
         for k, (lo, hi) in enumerate(_SEGS):
             g = torch.cuda.CUDAGraph()
+            if GRAPH_PDL:
+                g.register_capture_end_hook(_pdl_edges)   # (DSV41_GRAPH_PDL: before instantiation)
+            if lo:
+                _refresh_entry(lo)   # (12.62.68) outside the graph: the entry's contents, not a copy op
             with torch.cuda.graph(g):
                 _SX, _SR = _seg_entry(lo)
                 if k == 0 and GRAPH_RESET:
@@ -1399,6 +1726,14 @@ _SIG_PREV = [None]
 _SIG_IDX = [0]
 HOPOUT = {}
 HOPOUT_A = {}
+# (12.62.68) A segment's entry buffers for a NON-Engram cut, one pair per cut layer: stable, never rotated.
+# HOPOUT's tensors are AllReduceMHC._obuf slots keyed by x.data_ptr() (all_reduce_mhc.py _obuf), and the hop's
+# mailbox rotates over 3 generations, so a graph that BINDS one of those pointers as a segment entry reads a
+# different generation every 3 replays. Measured with DSV41_E2E_SIG_DIFF: hop1.so/hop1.xo drift at replay 3,
+# hop2 at 5, hop3 at 8 -- one layer further every 3 steps, which is the generation count. Filling these on the
+# host at the boundary (_refresh_entry, after the segment's synchronize) gives the graph a pointer whose
+# meaning does not move.
+_SEG_ENTRY = {}
 _HOP_SNAP = {}      # per layer, the hop's (streams_out, x_out) tensors (the SIG's real per-layer state)
 HOPIN = {}       # per layer, the hop's x (the TP partial it publishes)
 
@@ -1446,19 +1781,32 @@ def step():
                 # variable under test (FINDINGS 12.59.18). (12.59.18) only an Engram layer's entry needs the
                 # re-derivation; a plain cut takes its entry from the previous hop's fixed buffers.
                 torch.cuda.synchronize(dev)
-                if (not EG_ASYNC) and EG_ON and lo in EG_LAYERS:
+                if (not EG_ASYNC) and EG_ON and lo in EG_LAYERS and not EG_X_ON:
                     eg_next_x_into(X_EG[0], moe[lo - 1], lo, dev)
+                    # (12.62.67) R'' too, exactly as the eager path below does. _seg_entry bound R_EG's POINTER into
+                    # the graph, so replaying without this refreshes x and leaves R'' at its CAPTURE-TIME contents:
+                    # the Engram layer then mixes the wrong residual, and the answer drifts with the number of
+                    # replays (measured: EG_ASYNC=0, 40 layers, REPS=1 -> the correct value, REPS=8 -> two different
+                    # wrong ones across runs). The eager path never had this because it re-copies R_EG per layer.
+                    R_EG.copy_(moe[lo - 1].w["streams_eg"].view(T, HC, HID))
+                _refresh_entry(lo)       # (12.62.68) the non-Engram cut's stable pair, from this segment's result
             _G[k].replay()
         return
     _SX, _SR = _seg_entry(0)
     for i in range(a.layers):
         if EG_ON and i in EG_LAYERS:
-            if not EG_ASYNC:                 # (the device-side re-derivation needs no host sync, FINDINGS 12.53.3)
-                torch.cuda.synchronize(dev)
-            eg_next_x_into(X_EG[0], moe[i - 1], i, dev)
+            if EG_X_ON:
+                pass
+            else:
+                if not EG_ASYNC:                 # (the device-side re-derivation needs no host sync, FINDINGS 12.53.3)
+                    torch.cuda.synchronize(dev)
+                eg_next_x_into(X_EG[0], moe[i - 1], i, dev)
             _SX = X_EG
-            R_EG.copy_(moe[i - 1].w["streams_eg"].view(T, HC, HID))
-            _SR = R_EG
+            if EG_X_ON:
+                _SR = moe[i - 1].w["streams_eg"].view(T, HC, HID)
+            else:
+                R_EG.copy_(moe[i - 1].w["streams_eg"].view(T, HC, HID))
+                _SR = R_EG
             if os.environ.get("DSV41_E2E_EG_RCHECK", "0") != "0" and RANK == 0:
                 torch.cuda.synchronize(dev)
                 _so = HOPOUT.get(i - 1, (None, None))[0]
@@ -1579,6 +1927,33 @@ if WO_B_LL:
         # act K must match weight K
         assert _wq.shape[1] == OL_LOCAL, (_wq.shape, OL_LOCAL)
     log(f"[wo_b_ll] prepared mxfp8 weights for {len(attn)} attn layers (N={WO_B_WQ[0].shape[0]}, K={OL_LOCAL})")
+
+SA_CORES = None
+ATTN_TAIL = []
+if SA_FLASHMLA:
+    import flashmla_attn_core as _fmc
+    SA_CORES = []
+    for _i, _sa in enumerate(attn):
+        _core = _fmc.FlashMlaWoA(dev, max_pos=int(_sa.w["freqs_cis"].shape[0]))
+        _w = _sa.w["wo_a_weight"]
+        if _w.dtype != torch.bfloat16:
+            raise SystemExit(f"SA_FLASHMLA needs bf16 wo_a, got {_w.dtype}")
+        if SA_FLASHMLA_OQ:
+            _core.set_weights(torch.zeros(1024, 4096, dtype=torch.bfloat16, device=dev), _sa.w["freqs_cis"])
+            if "o_q" not in _sa.w:
+                _sa.w["o_q"] = torch.zeros(T, 8 * 512, dtype=torch.bfloat16, device=dev)
+        else:
+            _ww = _w if _w.dim() == 2 else _w.view(-1, _w.shape[-1])
+            assert _ww.shape[-1] == 4096 and _ww.shape[0] == 1024, _ww.shape
+            _core.set_weights(_ww, _sa.w["freqs_cis"])
+        SA_CORES.append(_core)
+    log(f"[sa_flashmla] prepared FlashMlaWoA x {len(SA_CORES)} oq={int(SA_FLASHMLA_OQ)}")
+    if SA_FLASHMLA_OQ:
+        log(f"[sa_flashmla_oq] building StaticAttnTail x {len(attn)}")
+        for _i, _sa in enumerate(attn):
+            ATTN_TAIL.append(Lm.StaticAttnTail(
+                _i, _sa.w, RANK, WORLD, dev, a.out, bool(a.pdl), exchange_pool=pool, heads=8))
+        log(f"[sa_flashmla_oq] built {len(ATTN_TAIL)} attn_tail kernels")
 
 attn_post = []
 fused_pm = []
@@ -2030,6 +2405,12 @@ if os.environ.get("DSV41_E2E_ONE", "0") != "0":
     log("DSV41_E2E_ONE: the one step and its verdict, no timing loop")
     _graceful_teardown()
 
+if GRAPH and SA_FLASHMLA:
+    # Prefer child graphs from the first step(); parent capture inlines via FlashMlaWoA.run()
+    # because nested cuGraphLaunch is unsupported (12.62.101).
+    _nchild = sum(1 for c in SA_CORES if c._graph is not None)
+    if RANK == 0:
+        log(f"[sa_flashmla] before step GRAPH: {_nchild}/{len(SA_CORES)} child graphs (inline under capture)")
 if GRAPH:
     capture_graph()
 
@@ -2075,6 +2456,7 @@ evs = []
 # DSV41_E2E_NSYS=1: bracket the timed reps for nsys --capture-range=cudaProfilerApi
 # (build/warmup stay out of the capture).
 _NSYS = os.environ.get("DSV41_E2E_NSYS", "0") != "0"
+_NCU_RANGE = os.environ.get("DSV41_E2E_NCU_RANGE", "0") != "0"
 _prof = None
 if PROFILE:
     import cProfile
@@ -2107,6 +2489,11 @@ if _NSYS:
     dist.barrier()
     torch.cuda.cudart().cudaProfilerStart()
     log("nsys: cudaProfilerStart (timed reps)")
+if _NCU_RANGE:
+    torch.cuda.synchronize()
+    dist.barrier()
+    torch.cuda.nvtx.range_push("e2e_timed")
+    log("ncu: nvtx range_push e2e_timed")
 for _ in range(a.reps):
     if a.flush_l2_mb > 0:
         torch.empty(a.flush_l2_mb << 20, dtype=torch.uint8, device=dev).zero_()
@@ -2133,12 +2520,21 @@ for _ in range(a.reps):
     if HOSTT and RANK == 0:
         at, mo = _HW.get("attn", 0.0) * 1e6, _HW.get("moe", 0.0) * 1e6
         fu = _HW.get("fused", 0.0) * 1e6            # (--fuse-sublayers: one launch a layer, attn and moe above are 0)
-        log(f"  host per step: attn {at:.0f} us, moe {mo:.0f} us, fused {fu:.0f} us, total {at + mo + fu:.0f} us "
-            f"of a {evs[-1]:.0f} us step ({100 * (at + mo + fu) / evs[-1]:.0f}%)")
+        prep = _HW.get("sa_flash_prep", 0.0) * 1e6
+        rep = _HW.get("sa_flash_replay", 0.0) * 1e6
+        wob = _HW.get("sa_flash_wob", 0.0) * 1e6
+        sf = prep + rep + wob
+        log(f"  host per step: attn {at:.0f} prep {prep:.0f} replay {rep:.0f} wob {wob:.0f} "
+            f"moe {mo:.0f} total {at + sf + mo:.0f} of {evs[-1]:.0f} us "
+            f"({100 * (at + sf + mo) / evs[-1]:.0f}%)")
         if Lm.HT_ON:
             tot = sum(Lm.HT.values()) * 1e6
             log("  fused host by section: " + ", ".join(f"{k} {v * 1e6:.0f}" for k, v in Lm.HT.items()) +
                 f" (sum {tot:.0f} us a step = {tot / a.layers:.1f} us a launch)")
+if _NCU_RANGE:
+    torch.cuda.synchronize()
+    torch.cuda.nvtx.range_pop()
+    log("ncu: nvtx range_pop e2e_timed")
 if _NSYS:
     torch.cuda.synchronize()
     torch.cuda.cudart().cudaProfilerStop()
@@ -2326,6 +2722,17 @@ if a.skew:
             per.append((int(st[:, lay_d["stamp_start"]].min()), int(Harness(sk)._array(g, "start_barrier", _np.int64)[0]),
                         int(st[:, lay_d["stamp_end"]].max())))
         rows.append((nm, per))
+    if RANK == 0 and rows:
+        # (B68) where each launch's time goes INSIDE the kernel, measured from that launch's own entry stamp:
+        #   entry -> barrier  the prologue: the reset loop and the cross-rank start barrier
+        #   barrier -> end    the task phase; compare with --task-times' t0..last-end span
+        #   entry -> end      the launch's whole span; step_us / layers - this = the inter-kernel gap.
+        # Every term is a difference within one launch on one GPU, so globaltimer needs no cross-rank basis.
+        def _arr(i, j):
+            return _np.array([[(p_[i] - p_[j]) / 1e3 for p_ in per] for _, per in rows])
+        for _nm, _a in (("entry->barrier", _arr(1, 0)), ("barrier->end", _arr(2, 1)), ("entry->end", _arr(2, 0))):
+            print("[span] %-15s per launch: p50 %6.2f mean %6.2f p90 %6.2f max %6.2f"
+                  % (_nm, _np.median(_a), _a.mean(), _np.percentile(_a, 90), _a.max()), flush=True)
     # The barrier's 6.3 us: is it a fixed cost, or this rank waiting for a laggard? Each process only sees its own GPU's
     # stamps, so gather them: per launch, the spread of the barriers across the 8 ranks is exactly how long the first
     # rank to arrive waited, and the spread of the ends is the skew the next barrier has to absorb.

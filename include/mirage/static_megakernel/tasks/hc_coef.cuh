@@ -201,11 +201,19 @@ __device__ __forceinline__ void run_hc_coef(
                                             G const &g,
                                             KernelLocals &L,
                                             StaticTask const &tk) {
-  static_assert(MIX::buf >= 0 && MIX::x == 1,
-                "hc_coef: its input is a gemm_tile node's K parts in slots");
+  constexpr int HC = 4, K = MIX::v[1], NMIXA = HC * HC + 2 * HC;
+  // The input is a gemm_tile node's K parts in slots, laid out [split][T][N] (the epilogue's stride is N, the
+  // weight's row count). This reader covers columns [0, 2 * NMIX) of a row: mix + (split * T + t) * 128 + [0, 2*NMIX).
+  // A row split (x) is therefore free as long as one task still writes all of those columns -- ROWS = N / x >= 2 *
+  // NMIX -- because that task writes its own rows whole, so the 0xFF poll of the 16 B blocks it re-arms still says
+  // "the producer is past this". x == 1 is the special case ROWS == N; x = 2 (ROWS 64, twice the CTAs) is a
+  // different launch, not a different computation: the split count is y, and the fp32 sum over the splits below is
+  // untouched.
+  static_assert(MIX::buf >= 0 && MIX::v[2] % MIX::x == 0 && MIX::v[2] / MIX::x >= 2 * NMIXA,
+                "hc_coef: its input is a gemm_tile node's K parts in slots; the reader covers the first "
+                "2 * NMIX (48) columns of a row, so a row split must still give 2 * NMIX rows per task");
   static_assert(SELF::x == T && SELF::buf >= 0 && SELF::counter >= 0,
                 "hc_coef: a task per token, its buffer and counter");
-  constexpr int HC = 4, K = MIX::v[1];
   float *h_post = nullptr, *h_comb = nullptr; // (slots -1: not exported)
   if constexpr (slot_at<BUF_SLOTS, 3>() >= 0) {
     h_post = buf_at<float>(g, slot_at<BUF_SLOTS, 3>());
