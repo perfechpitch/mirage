@@ -7513,3 +7513,102 @@ overlap (B59), and the head (`here`). What `12.62.85` called the honest budget s
 + 162.5 us a step). That 0.40 ms is the largest remaining item that is not a numerics change, and it is a
 layer-fusion question (40 launches -> fewer), which is the same lever mega gets for free by being one graph
 over 70 small slots.
+
+### 12.62.110 At 40 layers, the MoE half idles 7 us a layer on a 1-CTA producer — and B66's table was an 8-layer artifact
+
+`STATIC_SWIGLU_PHASE=2` prints `wait_xq / switch / table / mma` for **every** SM. Run at **40 layers**
+(`e2e_swph2_40l`, 6,336 complete records, 148 SMs, per-SM medians in us):
+
+| phase | mean | min | max |
+|---|---|---|---|
+| `wait_xq` — `cnt_wait` on all of `act_quant`'s tasks | **7.01** | 0.50 | **36.13** |
+| `switch` — ring reinit, fresh barriers, stage counters | 2.46 | 1.95 | 4.67 |
+| `table` — `build_table`, the routing table | 2.87 | 1.57 | 5.38 |
+| `mma` — ring loads + MXFP4 MMA + epilogue | 11.85 | 7.54 | 13.95 |
+| total | 24.29 | 16.19 | 53.44 |
+
+Per layer that is **3,595 us of SM-time, of which 1,037 us is `wait_xq`** (28.9 %) and 1,753 us is work.
+Over 40 layers: 41.5 ms of waiting, 70.1 ms of work.
+
+**The wait and the work are anti-correlated, and the shape is bimodal.**
+
+| SMs | `wait_xq` | `mma` | total |
+|---|---|---|---|
+| 0-2 | 0.50-0.59 | 13.79-13.86 | 16.8-18.5 |
+| 3-20 | 3.5-5.8 | 13.8 | 22.0-24.8 |
+| 21-36 | ~2.0 | 13.8 | 20.0-20.9 |
+| 109-123 | 5.9-6.0 | 13.5-13.7 | 24.9-25.6 |
+| **124-147** | **33.0-36.1** | **7.5-7.9** | **51.0-53.4** |
+
+Twenty-four SMs hold a `swiglu_moe_experts` CTA that arrives 33 us before its input and then does only 7.7 us of
+work, while SMs 0-2 arrive immediately and do 13.8. That is `12.62.70`'s mechanism with the numbers attached:
+`_load_costs` charges `busy`, which includes this poll, so the balancer strips those SMs of everything else and
+the wait has nothing to hide behind.
+
+**What `wait_xq` actually is.** `swiglu_moe_experts.cuh` waits on `XQ::counter` with `XQ::x * XQ::y * XQ::z`,
+i.e. **every** `act_quant` task, and that node's input is the attention mHC post's `x_out`. So the interval is
+`(post's TP all-reduce lands + combine) + act_quant's own duration - this CTA's arrival`: the same cross-rank
+tail `12.62.76` measured inside `hc_post_combine` (76 % all-reduce landing). Per SM it is a different number
+because the arrival is what the plan chose, not because the producer is slow.
+
+**B66's table is retracted as an 8-layer artifact.** It recorded `wait_xq` mean **18.91** (p90 106.37, max
+226.11) and `run_dynamic` 12.28 at 8 layers. At 40 layers the same metric is **7.01** and 11.85. The ratio 2.7
+is 40/15: an 8-layer run amortises the per-step fixed work and the TP start barrier over 8 layers instead of
+40, exactly the correction `12.62.85` made for the "24 us outside the kernels". So `12.62.83`'s CLC
+conclusion, which rests on that 18.91, keeps its *verdict* (the work column was already balanced:
+p50 13.95 / max 15.52 against a 12.28 LB) but not its magnitude — the real `wait_xq` spread at 40 layers is
+0.5 to 36, not 1.15 to 226.
+
+**The one part that is a plan choice, not a dependency.** `act_quant_layer` marks grid dim 1 as
+`changeable = {1: (512, 1, None)}` for an input read by pointer, so the compiler may already split a token's
+columns into whole 512-column units — and each 32-column scale group is independent, so any split writes
+exactly the same bytes. The MoE's plan still asks for `(T, 1, 1)`: one CTA quantizing 5,120 columns, which
+every SM in the layer then waits on. `DSV41_MOE_XQ_Y=N` sets `(T, N, 1)`; the A/B is in `12.62.111`.
+
+**Budget consequence.** Deleting the whole 1,037 us of `wait_xq` would take the layer's span from 88.6 to
+~79 us (3.52 -> ~3.17 ms). That is the largest measured, non-numerics block left, and it is not removable by
+filling the idle SMs: the layer is serial, so a CTA that waits for the MoE's input has nothing else in the
+layer it may legally run. The addressable parts are therefore (a) the producer's own duration, which is what
+`XQ_Y` tests, and (b) the cross-rank tail, which is lane A.
+
+### 12.62.111 `DSV41_MOE_XQ_Y=10`: -205 us of SM-time, **+17 us of wall** — `wait_xq` is off the critical SM
+
+`act_quant_layer` already marks grid dim 1 `changeable = {1: (512, 1, None)}` for an input read by pointer, and
+each 32-column scale group is independent, so splitting a token's 5,120 columns into whole 512-column tasks
+writes **exactly the same bytes**. The MoE's plan still asked for `(T, 1, 1)`. `DSV41_MOE_XQ_Y=N` sets
+`(T, N, 1)`; confirmed in the plan line, `act_quant#75: [1, 10, 1]`.
+
+**Wall clock, 40 layers, FUSE+GRAPH, SMAX=6, GRAPH_PDL=0, `--reps 16 --warmup 4`, no profile build:**
+
+| arm | median | p10 / p90 |
+|---|---|---|
+| A, recorded (`12.62.106`) | **3519.3 us** | 3505.9 / 3555.7 |
+| `XQ_Y=10` | **3536.2 us** | 3526.7 / 3571.3 |
+
+**+17 us median, +21 us at p10: slower, outside the noise.**
+
+**The phase stamps explain both signs** (same 40L instrument as `12.62.110`, per-SM medians, 148 SMs):
+
+| | `XQ_Y=1` | `XQ_Y=10` | change |
+|---|---|---|---|
+| `wait_xq` mean | 7.01 | **5.62** | **-1.39 us** |
+| `wait_xq` max | 36.13 | 36.83 | unchanged |
+| `mma` mean | 11.85 | 11.56 | -0.29 |
+| total mean | 24.29 | 22.41 | -1.88 |
+| per-layer `wait_xq` over 148 SMs | 1,037 us | **832 us** | **-205 us** |
+
+**-205 us of SM-time and +17 us of wall is not a contradiction: it is `12.62.73`'s LB, measured again.** The
+ten `act_quant` CTAs take ten SM slots inside a layer that is serial, so the saving is paid for in placement,
+while the 1,037 us being removed is spread over SMs that are *not* the layer's span. The mean falls, the max
+does not (`36.13 -> 36.83`), and the wall follows the max.
+
+**What this settles.** Both halves of `12.62.110`'s `wait_xq` are now accounted for and neither is addressable
+by widening the producer:
+
+1. the mean (205 us of SM-time) is not on the critical SM — spending CTAs to remove it is a net loss;
+2. the tail (24 SMs at 33-36 us, unchanged by the split) is not the producer's duration at all. Those CTAs
+   arrive before `act_quant` can start, i.e. before the attention mHC post's TP all-reduce has landed —
+   the 76 % share `12.62.76` measured inside `hc_post_combine`. Only lane A (the cross-rank exchange
+   itself) can move it.
+
+`DSV41_MOE_XQ_Y` stays as an off-by-default plan knob (default 1, the recorded arm); the kernel is unchanged.

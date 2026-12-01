@@ -248,7 +248,13 @@ def hand_plan(mpk: StaticMegakernel, sms: int) -> dict:
     kdiv = HID // 256
     _kg_cap = int(os.environ["DSV41_MOE_SGU_Y"]) if os.environ.get("DSV41_MOE_SGU_Y") else max(1, 36 // blocks)
     kg = max(d for d in range(1, kdiv + 1) if kdiv % d == 0 and d <= _kg_cap)
-    grid = {"logit_part": (E // 128, ROUTER_PARTS, 1), "pairs": (T, 1, 1), "x_q": (T, 1, 1), "sgu_part": (blocks, kg, 1),
+    # (12.62.110) DSV41_MOE_XQ_Y: x_q's column slices. act_quant_layer's `changeable` already lets dim 1 split into whole
+    # 512-column units of K, so this is a plan choice, not a kernel one: each 32-column scale group is independent, so any
+    # split writes the same bytes (bit-exact). Measured motivation: STATIC_SWIGLU_PHASE=2 at 40 layers puts the mean
+    # wait_xq at 7.01 us and 24 SMs at 33-36 us against 7.7 us of MMA work, i.e. the MoE half idles on a 1-CTA producer.
+    _xq_y = int(os.environ.get("DSV41_MOE_XQ_Y", "1"))
+    assert 1 <= _xq_y and HID % (512 * _xq_y) == 0, "DSV41_MOE_XQ_Y: whole 512-column slices of HID"
+    grid = {"logit_part": (E // 128, ROUTER_PARTS, 1), "pairs": (T, 1, 1), "x_q": (T, _xq_y, 1), "sgu_part": (blocks, kg, 1),
             "hs_q": (T, 1, 1), "sd_part": (HID // 128, 1, 1), "routed_rows": (sms, 1, 1), "y": (HID // 128, 1, 1),
             "y_sent": (HID // 128, 1, 1)}
     grid.update({names[n.graph_idx]: n.grid for n in nodes if n.name in ("hc_coef", "hc_post_combine")})
