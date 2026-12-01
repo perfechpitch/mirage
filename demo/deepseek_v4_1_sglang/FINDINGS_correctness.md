@@ -7465,3 +7465,51 @@ structural change that stops paying per-layer attention cost 40 times.
 **Reproduce.** `MIRAGE_STATIC_BUILD_CACHE` must be a per-`IT_CTAS` directory (the flag is part of
 the build), and the cache has to be cleared after any `.cuh` edit — a stale `.so` in
 `static_cache_itctas8/` silently re-runs the old kernel.
+
+### 12.62.109 mega's `target_lm_head_mxfp8` ported: live, bit-for-bit measured, and **inert** (+1.5 us at 40L)
+
+First lane of `ds41_mega` (`MEGA_ALIGN.md`), because it is the one mega slot that needs no kernel edit: the
+LM head's shard is the only clean byte lever left (§5 of that doc: 165.5 MB a rank a step against a 20 KB
+result).
+
+**Change.** `DSV41_HEAD_FP8=1` (`head_demo.py`) quantizes each rank's vocabulary shard at load: one UE8M0
+scale a 32 x 32 block (exponent `ceil(log2(amax / 448))`), the codes the bf16 values divided by it and
+rounded-to-even into E4M3, stored through `w8_scale_chunks` so `gemm_fp8_tile` reads them as its MMA scale
+chunks. `head_nodes` (`deepseek_v4_1_moe/demo.py`) then runs `act_quant` -> `gemm_fp8_tile` instead of
+`gemm_tile`, and the fused layer carries `head_w_q` / `head_w_scales` in `w`.
+
+**The path is live, from the plan line.** A 40L run prints, in L39's fused plan:
+
+```
+act_quant#93 [1,1,1] -> gemm_fp8_tile#96 [127,1,1] -> allreduce_send#98 [148,1,1] -> gather_f32#100 [16,1,1]
+```
+
+127 = 16,256 / 128, i.e. this rank's 16,160 vocabulary rows padded to whole 128-row tiles — the fp8 GEMM, not
+the bf16 `gemm_tile` (`head_part` as a name does not appear because the print uses node names).
+
+**Measured (40 layers, B40a MOVE/SPREAD, FUSE+GRAPH, SMAX=6, GRAPH_PDL=0, `--reps 16 --warmup 4`):**
+
+| arm | median | p10 / p90 |
+|---|---|---|
+| A, recorded (`12.62.106`) | **3519.3 us** | 3505.9 / 3555.7 |
+| `HEAD_FP8=1` | **3520.8 us** | 3510.2 / 3558.6 |
+
+**+1.5 us: the same wall.** The 83 MB a rank that the change removes does not reach the step.
+
+**Why, and what it retires.** The head is the *last* node of the last layer: its GEMM starts after the final
+post's counter and nothing waits on it, so its weight stream sits in the tail where a 1.3 MB-an-SM read
+(165.5 MB over 127 tasks) is already absorbed — the same shape of argument as `12.62.78` for the layer
+weights, now measured on the one tensor where the bytes were still bf16. mega's `attn_wo_a_fp8` reads
+-13.1 us [-15.5, -10.7] at **6 rows a step**, where the head's cost is amortised over one pass of 6 rows;
+at B = 1 the head is 1/40th of the pass and its bytes are already overlapped.
+
+Also carried: `hx_q` had a grid but no plan entry (`plan lists miss 1 tasks [(41, (0,0,0))]`), because both
+`hand_plan`s schedule a hard-coded name list. Both now lead with `"hx_q"`. A node with a grid and no plan
+entry fails *plan validation on every rank*, not the build, so the error costs no compile.
+
+**Ledger consequence.** The byte column is now closed end to end — layer weights (`12.62.78`), swiglu
+overlap (B59), and the head (`here`). What `12.62.85` called the honest budget stands: at 3.52 ms it is
+~3,283 us of task phase + 93 us prologue + **401 us of inter-kernel gap and per-step work** (5.98 us a layer
++ 162.5 us a step). That 0.40 ms is the largest remaining item that is not a numerics change, and it is a
+layer-fusion question (40 launches -> fewer), which is the same lever mega gets for free by being one graph
+over 70 small slots.

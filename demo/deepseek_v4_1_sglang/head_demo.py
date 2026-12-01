@@ -24,6 +24,26 @@ KP = int(os.environ.get("DSV41_HEAD_KP", 1))        # the GEMM's K parts (11-20:
 SEND = int(os.environ.get("DSV41_HEAD_SEND", 148))  # the sends' tasks
 GQ = int(os.environ.get("DSV41_HEAD_GQ", 16))       # the gather's tasks a token
 ARGMAX = os.environ.get("DSV41_HEAD_ARGMAX", "0") != "0"   # (11-20) the gather also stores each token's greedy next token
+# (12.62.109) mega's target_lm_head_mxfp8: the vocabulary shard streamed as E4M3 codes + a UE8M0 scale per 32 columns (the
+# checkpoint keeps head.weight in bf16). A numerics change: the codes are the bf16 values rounded to 8 bits of mantissa, so
+# the logits move in their last bits; the greedy next token is what the runs check. 0 = the bf16 GEMM (the recorded arm).
+HEAD_FP8 = os.environ.get("DSV41_HEAD_FP8", "0") != "0"
+
+
+
+def _mxfp8(w: torch.Tensor):
+    """bf16 [N, K] -> (E4M3 codes [N, K] u8, gemm_fp8_tile's scale chunks) as mega quantizes the head at load: one UE8M0
+    scale a 32 x 32 block, the exponent ceil(log2(amax / 448)), the codes the block's values divided by it and rounded to
+    nearest even (torch's cast), clamped to the format's range."""
+    from mirage.mpk.static_megakernel import w8_scale_chunks
+    n, k = w.shape
+    assert n % 128 == 0 and k % 128 == 0, "whole 128 x 128 tiles"
+    b = w.float().view(n // 32, 32, k // 32, 32).abs().amax(dim=(1, 3)).clamp_min(1e-30)
+    e = torch.ceil(torch.log2(b / 448.0))                      # the power of two that brings amax inside 448
+    codes = (w.float().view(n // 32, 32, k // 32, 32) / torch.pow(2.0, e)[:, None, :, None]) \
+        .round().clamp(-448.0, 448.0).view(n, k).to(torch.float8_e4m3fn).view(torch.uint8)
+    s8 = (e + 127.0).clamp(0.0, 254.0).to(torch.uint8)          # e8m0, bias 127
+    return codes.contiguous(), w8_scale_chunks(s8.contiguous())
 
 
 def head_tensors(read, tp: int, rank: int, dev, shared: dict = None) -> dict:
@@ -40,6 +60,8 @@ def head_tensors(read, tp: int, rank: int, dev, shared: dict = None) -> dict:
         hw, n = hw.to(dev).contiguous(), tp * V
     w = {"head_w": hw, "x": torch.zeros(T, HID, dtype=torch.bfloat16, device=dev),
          "logits": torch.zeros(T, n, dtype=torch.float32, device=dev)}
+    if HEAD_FP8:
+        w["head_w_q"], w["head_w_scales"] = _mxfp8(hw)
     if ARGMAX:
         w["head_ids"] = torch.zeros(T, dtype=torch.int32, device=dev)
     return w
@@ -60,12 +82,14 @@ def hand_plan(mpk, sms: int) -> dict:
     names = {n.graph_idx: compiler.tname(mpk, n.outputs[0]) for n in nodes}
     Vp = next(n.inputs[1].dim(0) for n in nodes if names[n.graph_idx] == "head_part")
     grid = {"head_part": (Vp // 128, KP, 1), "head_sent": (SEND, 1, 1), "logits": (GQ, T, 1), "logits_am": (GQ, T, 1)}
+    if "hx_q" in names.values():   # (12.62.109) DSV41_HEAD_FP8: the head's act_quant
+        grid["hx_q"] = (T, 1, 1)
     grids = {idx: grid[name] for idx, name in names.items()}
     tasks = lambda name: [(idx, (x, y, 0)) for idx in grids if names[idx] == name
                           for x in range(grids[idx][0]) for y in range(grids[idx][1])]
     lists = [[] for _ in range(sms)]
     k = 0
-    for name in ("head_part", "head_sent", "logits", "logits_am"):
+    for name in ("hx_q", "head_part", "head_sent", "logits", "logits_am"):
         for tk in tasks(name):
             lists[k % sms].append(tk)
             k += 1

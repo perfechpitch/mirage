@@ -165,13 +165,18 @@ def head_nodes(mpk: StaticMegakernel, a, w: dict, x: str = "x") -> None:
     collapse) -> gemm_tile x . head_w^T (this GPU's vocab rows, padded to whole 128-row blocks; fp32 K parts in slots) ->
     allreduce_send (each GPU's row, bf16) -> gather_f32 -> a("logits") [T, vocab] fp32 on every GPU (with head_ids in w, also
     each token's greedy next token: a("head_ids") [T] int32, as torch.argmax of its logits)."""
-    from mirage.core import bfloat16 as bf16, float32 as f32
+    from mirage.core import bfloat16 as bf16, float32 as f32, uint8 as u8
     nt = lambda dims, dtype, name: mpk.new_tensor(dims=dims, dtype=dtype, name=name)
     Vp = w["head_w"].shape[0]
     if x == "x_out":   # the post writes x through a buffer slot: the GEMM waits for the post (its output streams_out)
         compiler.PRODUCER_ALIAS[a("x_out").guid] = a("streams_out").guid
     part = nt((T, Vp), f32, "head_part")
-    mpk.gemm_tile_layer(input=a(x), weight=a("head_w"), output=part)
+    if "head_w_q" in w:   # (12.62.109) the shard at 8 bits + its scale chunks: half the bytes, one act_quant ahead
+        hx = nt((T, HID), u8, "hx_q")
+        mpk.act_quant_layer(input=a(x), output=hx)
+        mpk.gemm_fp8_tile_layer(input=hx, weight=a("head_w_q"), weight_scales=a("head_w_scales"), output=part)
+    else:
+        mpk.gemm_tile_layer(input=a(x), weight=a("head_w"), output=part)
     sent = nt((T, Vp), bf16, "head_sent")
     mpk.allreduce_send_layer(input=part, output=sent, num_tasks=HEAD_SEND)
     mpk.gather_f32_layer(input=sent, output=a("logits"), parts=HEAD_GQ, ids=a("head_ids") if "head_ids" in w else None)
@@ -264,6 +269,8 @@ def hand_plan(mpk: StaticMegakernel, sms: int) -> dict:
         vp = next(n.inputs[1].dim(0) for n in nodes if n.outputs and compiler.tname(mpk, n.outputs[0]) == "head_part")
         grid.update({"head_part": (vp // 128, HEAD_KP, 1), "head_sent": (HEAD_SEND, 1, 1), "logits": (HEAD_GQ, T, 1),
                      "logits_am": (HEAD_GQ, T, 1)})   # (logits_am: the gather with the argmax)
+        if "hx_q" in names.values():   # (12.62.109) DSV41_HEAD_FP8: the head's act_quant, one task a token
+            grid["hx_q"] = (T, 1, 1)
     grids = {idx: grid[name] for idx, name in names.items()}
     # T > 8 (11-21): a node whose tasks of one token run at once (concurrent along x: the post with the next input, the
     # Engram gate) dealt token by token, so that a token's tasks land on different SMs in the same order on every SM
@@ -317,7 +324,7 @@ def hand_plan(mpk: StaticMegakernel, sms: int) -> dict:
         busy = len(ys) + len(tasks("streams_out"))
         turn = list(range(busy, sms)) + list(range(busy))
         k = 0
-        for name in ("head_part", "head_sent", "logits", "logits_am"):
+        for name in ("hx_q", "head_part", "head_sent", "logits", "logits_am"):
             for tk in tasks(name):
                 lists[turn[k % sms]].append(tk)
                 k += 1

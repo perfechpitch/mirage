@@ -980,7 +980,7 @@ class StaticMoE(MhcMixin):
             head_demo = _head_demo()
             assert mhc and norm_next, "the head in the MoE kernel: mHC's post computes its input (norm.weight)"
             hw = head_demo.head_tensors(read, tp, rank, dev, sw)
-            w.update({k: hw[k] for k in ("head_w", "logits", "head_ids") if k in hw})
+            w.update({k: hw[k] for k in ("head_w", "logits", "head_ids", "head_w_q", "head_w_scales") if k in hw})
         if step_gen is not None:   # (FINDINGS 12.59.6) the Engram kv's generation for the gate in this kernel
             w["step_gen"] = step_gen
         out = os.path.join(out_root, f"rank{rank}", f"moe{layer}" + (f"_t{T}" if T != 8 else ""))
