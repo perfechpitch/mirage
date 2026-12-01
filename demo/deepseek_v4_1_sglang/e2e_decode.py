@@ -830,6 +830,20 @@ zeros_R[0].copy_(S0.view(HC, HID).to(dev))   # hc_broadcast: the prefill's embed
 x = torch.zeros(T, HID, dtype=torch.bfloat16, device=dev)
 x[0].copy_(X0.to(dev))
 p = positions
+# Correctness probe: feed a layer the exact recorded previous MoE output.
+# The two tensors remain live at fixed addresses for CUDA graph replay.
+PIN_LAYER = int(os.environ.get("DSV41_E2E_PIN_LAYER", "0"))
+PIN_INPUT = None
+if PIN_LAYER:
+    if T != 1 or not FUSE or not GRAPH or not 0 < PIN_LAYER < a.layers or EG_ON:
+        raise ValueError("pinned layer input requires B=1 fused graph without Engram")
+    source = os.environ["DSV41_E2E_PIN_CHAIN"]
+    def _load_pinned_output(name, shape):
+        file = os.path.join(source, f"moe{PIN_LAYER - 1}_{name}.bin")
+        with open(file, "rb") as f:
+            return torch.frombuffer(bytearray(f.read()), dtype=torch.bfloat16).reshape(shape).to(dev)
+    PIN_INPUT = (_load_pinned_output("x_out", (T, HID)),
+                 _load_pinned_output("streams_out", (T, HC, HID)))
 DEBUG = os.environ.get("DSV41_E2E_DEBUG", "0") != "0"
 
 
@@ -1100,7 +1114,7 @@ def _sublayer(i: int) -> None:
     Host-only instrumentation is therefore gated on _CAP rather than left in: a torch.cuda.synchronize() inside a
     capture is an error, and a dist.barrier() is worse."""
     global _SX, _SR
-    xx, R = _SX, _SR
+    xx, R = PIN_INPUT if i == PIN_LAYER and PIN_INPUT is not None else (_SX, _SR)
     if os.environ.get("DSV41_E2E_EG_RCHECK", "0") != "0" and RANK == 0 and i in EG_LAYERS:
         # Print every time (incl. capture): which R address attn actually binds
         log(f"[eg-rbind] L{i} cap={int(_CAP)} R_ptr={R.data_ptr()} R_EG_ptr={R_EG.data_ptr()} "
@@ -2419,6 +2433,44 @@ for _ in range(a.warmup):
     _sig()
 torch.cuda.synchronize()
 dist.barrier()
+_route_probes = int(os.environ.get("DSV41_E2E_ROUTE_PROBES", "0"))
+if _route_probes:
+    if _route_probes < 1 or T != 1 or not FUSE or not GRAPH or len(_G) != 1:
+        raise ValueError("route probes require T=1, one fused graph and a positive sample count")
+    # Change the first layer's input in place, preserving the graph's addresses. This is
+    # a route workload probe at a fixed KV/position, not autoregressive generation.
+    candidates = list(dict.fromkeys([dec_tok, *reversed(ids)]))[:_route_probes]
+    if len(candidates) != _route_probes:
+        raise ValueError("prompt has too few distinct token IDs for the route probe")
+    traces = []
+    with safe_open(os.path.join(a.checkpoint, idx["embed.weight"]), "pt") as h:
+        table = h.get_slice("embed.weight")
+        for token in candidates:
+            e = table[token:token + 1].view(HID).to(torch.bfloat16)
+            v = e.float()
+            x[0].copy_((v * torch.rsqrt(v.square().mean() + cfg["norm_eps"]) * g0.float()).to(dev, dtype=torch.bfloat16))
+            zeros_R[0].copy_(e.to(dev).expand(HC, HID))
+            step()
+            torch.cuda.synchronize(dev)
+            if RANK == 0:
+                rows = []
+                for layer in fused:
+                    pairs = layer.bufs[0].get("m.pairs", layer.w.get("m.pairs"))
+                    rows.append((pairs.view(torch.int64).reshape(-1).cpu() >> 32).tolist())
+                if len(rows) != a.layers or any(len(set(r)) != 6 or min(r) < 0 or max(r) >= 384 for r in rows):
+                    raise ValueError(f"invalid top-6 routes for input token {token}")
+                traces.append({"token": token, "position": pos, "experts": rows})
+            dist.barrier()
+    if RANK == 0:
+        path = os.path.join(a.out, "route_probes.json")
+        with open(path, "w") as f:
+            json.dump(traces, f)
+        log(f"wrote {len(traces)} route probes to {path}")
+    # The timing loop must replay the original benchmark input.
+    x[0].copy_(X0.to(dev))
+    zeros_R[0].copy_(S0.view(HC, HID).to(dev))
+    torch.cuda.synchronize(dev)
+    dist.barrier()
 if a.dump:
     # After graph capture + warmup: dump the live chain the timing loop will replay (eager dump above is pre-graph).
     step()

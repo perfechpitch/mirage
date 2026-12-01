@@ -165,7 +165,12 @@ def gpu_tasks(pk, nodes: List[Node], gpu: int, num_gpus: int) -> List[Task]:
             if not lo <= pos[0] < hi:
                 continue
             slices = [(tname(pk, t), box(t, m, n.grid, pos)) for t, m in zip(tensors, n.info["input_maps"])]
-            tasks.append(Task(len(tasks), n.graph_idx, tuple(pos), slices[:len(n.inputs)], slices[len(n.inputs):]))
+            task = Task(len(tasks), n.graph_idx, tuple(pos), slices[:len(n.inputs)], slices[len(n.inputs):])
+            if n.info.get("publish_split_k") and pos[1] == n.grid[1] - 1:
+                # Same tile, earlier K parts. These are adjacent in product order (grid z is one).
+                assert n.grid[2] == 1
+                task.deps = list(range(task.id - pos[1], task.id))
+            tasks.append(task)
     return tasks
 
 
@@ -182,7 +187,8 @@ def add_dependencies(tasks: List[Task]) -> None:
         for name, b in t.writes:
             writers.setdefault(name, []).append((b, t))
     for t in tasks:
-        t.deps = sorted({w.id for name, b in t.reads for wb, w in writers.get(name, []) if w.node != t.node and overlaps(b, wb)})
+        t.deps = sorted(set(t.deps) | {w.id for name, b in t.reads for wb, w in writers.get(name, [])
+                                       if w.node != t.node and overlaps(b, wb)})
 
 
 def concurrent_groups(tasks: List[Task], nodes: List[Node]) -> List[List[int]]:

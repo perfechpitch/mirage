@@ -269,8 +269,29 @@ __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
 // their issuer's), returned advanced. One copy of the code for every
 // gemm_fp8_tile node (noinline): a node's first task on an SM then runs code
 // another GEMM node already fetched into the instruction cache
+
+// (12.62.112, hop) the epilogue's 8-column group's values as ONE 16-B bf16
+// multicast store into every GPU's exchange slot: the 8 threads of a group hold
+// one column each (drain_acc: row = (warp & 3) * 32 + lane), 3 xor shuffles
+// gather them and the group's first thread stores. off: the vector's byte
+// offset in the exchange region (push16 adds the launch's set)
+__device__ __forceinline__ void pub_group16(G const &g, size_t off,
+                                            __nv_bfloat16 v) {
+  int const lane = threadIdx.x & 31;
+  uint32_t const w = (uint32_t)__bfloat16_as_ushort(v);
+  uint32_t const lo = w | (__shfl_xor_sync(0xffffffffu, w, 1) << 16);
+  uint32_t const o = __shfl_xor_sync(0xffffffffu, lo, 2);
+  uint32_t const c0 = (lane & 2) ? o : lo, c1 = (lane & 2) ? lo : o;
+  uint32_t const d0 = __shfl_xor_sync(0xffffffffu, c0, 4),
+                 d1 = __shfl_xor_sync(0xffffffffu, c1, 4);
+  if ((lane & 7) == 0) {
+    push16(g, off, make_uint4(c0, c1, d0, d1));
+  }
+}
+
 __device__ __noinline__ int
-    gemm_fp8_task(Fp8Job const j,
+    gemm_fp8_task(G const &g,
+                  Fp8Job const j,
                   uint32_t base,
                   uint32_t tb,
                   int rg,
@@ -282,7 +303,10 @@ __device__ __noinline__ int
                   int split,
                   uint32_t const *act_cnt,
                   uint32_t act_target,
-                  uint32_t const *wait0 STAGE_STAMP_PARAM) {
+                  uint32_t const *wait0,
+                  void *parts,   // hop: the K parts in slots (buf_slots[1])
+                  int parts_n,   // hop: how many (0: no publish)
+                  size_t puboff STAGE_STAMP_PARAM) {
   int const warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   // accumulator tick wt: its columns' index a and parity (T = 8 and 16: 4 ticks)
   int const a = ACC_STAGES == 4 ? (wt & 3) : acc_slot(wt),
@@ -331,7 +355,9 @@ __device__ __noinline__ int
 #endif
     switch (mode) {
       case COMBINE_SLOTS:
-        tile_epilogue<COMBINE_SLOTS>(out, N, row0, split, row, v);
+        if (!parts_n || split + 1 != parts_n) {
+          tile_epilogue<COMBINE_SLOTS>(out, N, row0, split, row, v);
+        }
         break;
       case COMBINE_ADD:
         tile_epilogue<COMBINE_ADD>(out, N, row0, split, row, v);
@@ -340,11 +366,46 @@ __device__ __noinline__ int
         tile_epilogue<COMBINE_STORE>(out, N, row0, split, row, v);
         break;
     }
+    if (parts_n && split + 1 == parts_n) {
+      // Each epilogue warp acquires completion before loading the earlier K parts.
+      if (lane == 0) {
+        cnt_wait(cnt + j.rb, parts_n - 1);
+      }
+      __syncwarp();
+      // (12.62.112, hop) the node's LAST K part: poll the other parts of its
+      // own column, add them in part order (sum_store's bits), bf16, and
+      // multicast into every GPU's exchange slot. It runs while the node's
+      // other tiles still compute, so the sums are in the peers' mailboxes
+      // when the consumer (hc_post_combine) starts -- no separate send node
+      // after the GEMM, and no "send, then wait".
+      for (int t = 0; t < T; t++) {
+        size_t const col = (size_t)t * N + row0 + row;
+        auto const *scratch = static_cast<float const *>(parts);
+        float s = scratch[col];
+#pragma unroll 1
+        for (int p = 1; p < parts_n - 1; p++) {
+          s += scratch[(size_t)p * T * N + col];
+        }
+        s += v[t];
+#ifdef STATIC_HOP_DIAG
+        if (g.rank == 0 && j.rb == 0 && row < 8) {
+          printf("[hop-pub] col=%d sum=%08x last=%08x off=%llu\n", row,
+                 __float_as_uint(s), __float_as_uint(v[t]), (unsigned long long)puboff);
+        }
+#endif
+        pub_group16(g, puboff + (size_t)g.rank * (size_t)T * N * 2 + col * 2,
+                    __float2bfloat16(s));
+      }
+    }
     asm volatile(
         "bar.sync 1, 128;" ::
             : "memory"); // the 128 epilogue threads: their stores are done
-    if (threadIdx.x == 64 && mode != COMBINE_SLOTS) {
-      cnt_add(cnt + (mode == COMBINE_ADD ? j.rb : 0), 1);
+    if (threadIdx.x == 64) {
+      if (parts_n && split + 1 != parts_n) {
+        cnt_add(cnt + j.rb, 1);
+      } else if (mode != COMBINE_SLOTS) {
+        cnt_add(cnt + (mode == COMBINE_ADD ? j.rb : 0), 1);
+      }
     }
   }
   return rg;
@@ -658,7 +719,16 @@ __device__ __forceinline__ void run_gemm_fp8_tile(Maps const &maps,
                   "width G K, its tasks counted");
   }
   Fp8Job const j = fp8_job_of<SELF, PARAMS, MAP_SLOTS>(maps, tk);
-  void *const out = g.buf[SELF::buf];
+  // (12.62.112, hop) buf_slots[1] = the K parts' scratch: this node's LAST K
+  // part publishes its tile's bf16 sums into the exchange buffer (SELF::buf),
+  // which its consumer (hc_post_combine) polls. The parts are this node's own
+  // -- nothing else reads them, so they cost no dependency and no counter.
+  constexpr int PARTS = slot_or<BUF_SLOTS, 1, -1>();
+  static_assert(PARTS < 0 || (GPUS == 8 && T == 1 && mode == COMBINE_SLOTS &&
+                             SELF::y > 1 && exchange_bytes[SELF::buf] == (size_t)GPUS * T * N * 2),
+                "Hop A: B=1 TP8 split-K GEMM with a bf16 exchange buffer");
+  constexpr size_t PUBOFF = PARTS >= 0 ? exchange_offset[SELF::buf] : 0;
+  void *const out = g.buf[PARTS >= 0 ? PARTS : SELF::buf];
   // the loader waits for x_q (ACT counted all its tasks) after it issued the
   // weights (load_fp8_job). No CTA barrier at the start: the ring's barriers
   // order this task's loads and MMAs after the previous GEMM's on this SM (its
@@ -677,7 +747,8 @@ __device__ __forceinline__ void run_gemm_fp8_tile(Maps const &maps,
   int const warp = threadIdx.x >> 5;
   auto task = [&]() {
     int const rg =
-        gemm_fp8_task(j,
+        gemm_fp8_task(g,
+                      j,
                       L.base,
                       L.tb,
                       warp == 0   ? L.gl
@@ -692,7 +763,10 @@ __device__ __forceinline__ void run_gemm_fp8_tile(Maps const &maps,
                       FUSED ? nullptr : g.cnt + ACT::counter,
                       ACT::x * ACT::y * ACT::z,
                       WAFTER > 0 ? g.cnt + (WAFTER - 1)
-                                 : nullptr STAGE_STAMP_ARG(L.stage_stamps));
+                                 : nullptr,
+                      PARTS >= 0 ? g.buf[PARTS] : nullptr,
+                      PARTS >= 0 ? SELF::y : 0,
+                      PUBOFF STAGE_STAMP_ARG(L.stage_stamps));
     if (warp == 0) { // the warps' ring counters (lane 0 runs the loops)
       L.gl = rg;
     } else if (warp == 1) {

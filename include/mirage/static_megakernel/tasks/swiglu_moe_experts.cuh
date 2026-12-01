@@ -780,7 +780,37 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
     L.stage_stamps[0] = gtime();
   }
 #endif
+#if defined(DSV41_MOE_BALANCED_EP) && DSV41_MOE_BALANCED_EP
+  static_assert(GPUS == 8 && RES::NPAIR == 6 && RES::K == 6 && RES::I == 576,
+                "balanced EP expects B=1, TP8 world, TP4 expert weights and top-6 routing");
+  // topk_route sorts by global expert ID. Both 4-rank groups hold all
+  // experts; deal alternate IDs to the two groups, keeping the original
+  // routed-row index so sum_store can keep the existing TP8 reduction.
+  int const group = g.rank / 4;
+  if (threadIdx.x < 3) {
+    int const slot = threadIdx.x, k = 2 * slot + group;
+    RES::eid()[slot] = RES::sel()[k];
+    RES::ntok()[slot] = 1;
+    RES::start()[slot] = slot;
+    RES::tok()[slot] = 0;
+    RES::wt()[slot] = RES::wsel()[k];
+    RES::kk()[slot] = k;
+  }
+  if (threadIdx.x == 0) {
+    s_ints[1] = 3;
+  }
+  // Publish zeros for the three remote rows on every replay, including
+  // the MOE_ROWS_POLL variant. Each CTA owns a disjoint range of columns.
+  auto *const rows = reinterpret_cast<float4 *>(buf_at<float>(g, SELF::buf));
+  constexpr int VEC = RES::LAT / 4;
+  for (int i = sm_id * blockDim.x + threadIdx.x; i < 3 * VEC; i += NSM * blockDim.x) {
+    int const k = 2 * (i / VEC) + (group ^ 1);
+    rows[k * VEC + i % VEC] = make_float4(0.f, 0.f, 0.f, 0.f);
+  }
+  __syncthreads();
+#else
   build_table<RES>();
+#endif
 #if defined(STATIC_SWIGLU_PHASE) && STATIC_SWIGLU_PHASE
   if (threadIdx.x == 0) ph[3] = gtime(); // table built
 #endif

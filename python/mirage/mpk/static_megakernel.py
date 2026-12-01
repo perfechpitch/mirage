@@ -684,6 +684,7 @@ class StaticMegakernel(PersistentKernel):
         weights_after: DTensor = None,   # a node's output: the weight loads wait until that node finished a task (timing only)
         block_dim: tuple = (256, 1, 1),
         tap: DTensor = None,      # fused act_quant: a graph tensor that gets x_q in act_quant's layout (for the checks)
+        publish: bool = False,    # output is the peer mailbox [num_gpus * T, N] bf16
     ):
         """Task (x, y) = weight rows [128 x, 128 x + 128) times K part y: DeepSeek-V4.1's fp8_gemm (e4m3 x e4m3, a weight scale per
         32 x 32 block and an activation scale per token and 32 columns, applied by the MMA; fp32 accumulation). Default grid: K in
@@ -709,7 +710,8 @@ class StaticMegakernel(PersistentKernel):
         # each task adds and quantizes its own K slice of x (tasks/gemm_fp8_tile.cuh fp8_fused_act) instead of an act_quant node
         fused = p is not None and p.name in ("gemm_fp8_tile", "gemm_tile") and p.params[0] == COMBINE["slots"]
         self._dtypes("gemm_fp8_tile_layer", input=(input, float32 if fused else uint8), weight=(weight, uint8),
-                     weight_scales=(weight_scales, uint8), output=(output, int64 if combine == "add" else float32))
+                     weight_scales=(weight_scales, uint8),
+                     output=(output, bfloat16 if publish else int64 if combine == "add" else float32))
         assert N % 128 == 0 and K % 256 == 0 and K >= 512, "128-row tasks; K in stages of 2 tiles of 128, at least 2 per task"
         assert groups >= 1 and N % (128 * groups) == 0, "groups of whole 128-row blocks"
         assert weight_scales.num_dims == 3 and (weight_scales.dim(0), weight_scales.dim(1), weight_scales.dim(2)) == \
@@ -738,6 +740,11 @@ class StaticMegakernel(PersistentKernel):
         else:                      # [T][N] fp32, every value written each launch
             out_buffer = lambda n: (T * N * 4, -1, False)
         assert combine != "add" or N // 128 <= 32, "one counter per 128-row block, at most 32"
+        if publish:
+            GPUS = self.num_gpus
+            assert GPUS == 8 and T == 1 and combine == "slots"
+            assert output.dim(0) == GPUS * T, "mailbox output: [num_gpus * T, N] bf16"
+            out_buffer = lambda n: (GPUS * T * N * 2, 0xFF, True)   # re-armed by hc_post_combine
         map_slots = [self._map("w8kt", ("t", weight), (K, N, 2)), self._map("sf", ("t", weight_scales), ((N // 128) * (K // 128), 2))]
         if not fused:
             map_slots += [self._map("act8kt", ("t", input), (KA, T, 2)), self._map("sf", ("b", p.info["buf"], T * KA), (KA // 128, 2))]
@@ -765,11 +772,17 @@ class StaticMegakernel(PersistentKernel):
                        [(-1, -1, -1) if whole else (-1, 1, -1), (0, 1, -1), (0, -1, -1), (1, -1, -1)], params,
                        # fused: at most RING_STAGES / 2 stages per task (two jobs' x_q in the ring at once)
                        changeable_grid_dims={1: (256, 2, RING_STAGES // 2 if fused else None)} if combine != "store" else {},
-                       out_buffer=out_buffer,
-                       counters={"slots": 0, "add": N // 128, "store": 1}[combine], map_slots=map_slots,
-                       buf_slots=[self._tensor_slot(tap)] if tap is not None else [],   # fused: row block 0 writes the tap
+                       out_buffer=out_buffer, exchange=publish,
+                       counters=N // 128 if publish else {"slots": 0, "add": N // 128, "store": 1}[combine],
+                       map_slots=map_slots,
+                       # Publish reserves slot 0 for the optional fused-activation tap.
+                       buf_slots=([self._tensor_slot(tap) if tap is not None else -1] if tap is not None or publish else []) +
+                                 ([self._scratch("wob_parts", lambda n: (n.grid[1] - 1) * T * N * 4)]
+                                  if publish else []),
                        cost_inputs=[0] if fused else [],   # fused: adds x's K parts
-                       dry=fused)   # fused: `warm` (not the node's first task on the SM) lets a task copy the previous one's x_q
+                       dry=fused)   # fused: `warm` lets a task copy the previous one's x_q
+        if publish:
+            self._static_nodes[self.kn_graph.get_num_operators() - 1]["publish_split_k"] = True
 
     def q_norm_layer(
         self,
@@ -2213,8 +2226,10 @@ class StaticMegakernel(PersistentKernel):
         from .compiler import graph_nodes, producer_of
         nodes = graph_nodes(self)
         s, c = producer_of(sent, nodes), producer_of(coef, nodes)
-        if s is None or s.name != "sum_store" or c is None or c.name != "hc_coef":
-            raise ValueError("hc_post_combine_layer: sent from a sum_store node, coef from an hc_coef node")
+        if (s is None or not s.info["exchange"] or
+                (s.name != "sum_store" and not s.info.get("publish_split_k")) or
+                c is None or c.name != "hc_coef"):
+            raise ValueError("hc_post_combine_layer: sent from a mailbox producer, coef from hc_coef")
         H, GPUS = sent.dim(1), self.num_gpus
         T, HC = sent.dim(0) // GPUS, residual.dim(1) // H
         norm = x is not None

@@ -237,6 +237,17 @@ def reader(ckpt: str):
     return _readers.setdefault(ckpt, attn_weights.checkpoint_reader(ckpt))
 
 
+def _routed_weights(read, layer, tp, rank, dev):
+    flags = os.environ.get("DSV41_STATIC_FLAGS", "").split()
+    if "-DDSV41_MOE_BALANCED_EP=1" in flags:
+        if tp != 8 or T != 1:
+            raise ValueError("balanced MoE EP requires world TP8 and B=1")
+        # Both EP groups store all experts, with identical TP4 shard layouts.
+        # The selected experts are dealt between groups in the CUDA task.
+        tp, rank = 4, rank % 4
+    return moe_weights.routed_tensors(read, layer, tp, [rank], dev)[0]
+
+
 class PrefetchedWeights:
     """One layer's MoE weight tensors, read off the checkpoint before the layer is built.
 
@@ -247,7 +258,7 @@ class PrefetchedWeights:
     def __init__(self, layer: int, ckpt: str, tp: int, rank: int, dev):
         read = reader(ckpt)
         w = moe_weights.layer_tensors(read, layer, tp, rank, dev)
-        w.update(moe_weights.routed_tensors(read, layer, tp, [rank], dev)[0])
+        w.update(_routed_weights(read, layer, tp, rank, dev))
         self.layer, self.w, self.weight_keys = layer, w, list(w)
 
 
@@ -958,7 +969,7 @@ class StaticMoE(MhcMixin):
             w = {k: sw[k] for k in weights_from.weight_keys}
         else:
             w = moe_weights.layer_tensors(read, layer, tp, rank, dev)
-            w.update(moe_weights.routed_tensors(read, layer, tp, [rank], dev)[0])
+            w.update(_routed_weights(read, layer, tp, rank, dev))
         self.weight_keys = list(w)
         w["x"] = torch.zeros(T, HID, dtype=torch.bfloat16, device=dev)
         w["y"] = torch.zeros(T, HID, dtype=torch.bfloat16, device=dev)

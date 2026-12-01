@@ -244,17 +244,22 @@ def build_graph(mpk: StaticMegakernel, w: dict, variant: str, ratio: int, csrc: 
         # DSV41_WO_B_NOP=1 (B26b ceiling): no wo_b GEMM; host-bound zero wo_b_part + EXTERNAL sum_store.
         # Correctness off; measures FUSE wall without wo_b MMA vs A=3.69.
         _wob_nop = os.environ.get("DSV41_WO_B_NOP", "0") != "0"
+        in_kernel_post = "streams" in w and "h_comb" not in w and os.environ.get("DSV41_NO_ATTN_POST", "0") == "0"
+        publish = (os.environ.get("DSV41_ATTN_HOP_EPILOGUE", "0") == "1" and
+                   in_kernel_post and not _wob_nop and T == 1 and mpk.num_gpus == 8)
+        sent = nt((mpk.num_gpus * T, HID), bfloat16, "y_sent") if publish else None
         if _wob_nop:
             w["wo_b_part"] = torch.zeros(T, HID, dtype=torch.float32, device=w["x"].device)
             wo_b_part = a("wo_b_part")
         else:
-            wo_b_part = nt((T, HID), float32, "wo_b_part")
+            wo_b_part = sent if publish else nt((T, HID), float32, "wo_b_part")
             mpk.gemm_fp8_tile_layer(input=oa_q, weight=a("wo_b_weight"), weight_scales=a("wo_b_scales"), output=wo_b_part,
-                                    tap=a("oa_q") if fused else None)
-        if "streams" in w and "h_comb" not in w:     # the sublayer's end in the kernel: the sums land in mHC's post (StaticMegakernel.dsv41_mhc_nodes)
-            if os.environ.get("DSV41_NO_ATTN_POST", "0") == "0":
-                sent = nt((mpk.num_gpus * T, HID), bfloat16, "y_sent")
-                mpk.sum_store_layer(input=wo_b_part, output=None, sent=sent, external=_wob_nop)
+                                    tap=a("oa_q") if fused else None, publish=publish)
+        if "streams" in w and "h_comb" not in w:
+            if in_kernel_post:
+                if not publish:
+                    sent = nt((mpk.num_gpus * T, HID), bfloat16, "y_sent")
+                    mpk.sum_store_layer(input=wo_b_part, output=None, sent=sent, external=_wob_nop)
                 mpk.dsv41_mhc_nodes(a, w, sent)
             else:
                 # the graph tensor (`nt`, what sum_store_layer's _dtypes/plan need) and the torch tensor the host binds
@@ -555,7 +560,8 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
         node_name, dims = spec.split("=")
         d3 = [int(d) for d in dims.split(",")]
         grid[node_name] = tuple(d3 + [1] * (3 - len(d3)))
-    grids = {idx: grid[name] for idx, name in names.items()}
+    publishers = {n.graph_idx for n in nodes if n.info.get("publish_split_k")}
+    grids = {idx: grid["wo_b_part" if idx in publishers else name] for idx, name in names.items()}
     # T > 8 (11-21): a node whose tasks of one token run at once along x (the post with the next input, the Engram gate)
     # token by token, so that a token's tasks land on different SMs (as moe_demo.hand_plan)
     conc = {n.graph_idx for n in nodes if n.info.get("concurrent_along_axis") == 0} if T > 8 else set()
@@ -563,7 +569,8 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
     conc |= {n.graph_idx for n in nodes if n.info.get("concurrent_along_axis") == 1}
     tasks = [(idx, (x, y, z)) for idx in sorted(grids) for x in range(grids[idx][0]) for y in range(grids[idx][1])
              for z in range(grids[idx][2])]
-    tasks = sorted(tasks, key=lambda tk: (tk[0], tk[1][1], tk[1][0], tk[1][2]) if tk[0] in conc else (tk[0],) + tk[1])
+    tasks = sorted(tasks, key=lambda tk: (tk[0], tk[1][1], tk[1][0], tk[1][2])
+                   if tk[0] in conc or tk[0] in publishers else (tk[0],) + tk[1])
     sa = next((idx for idx, name in names.items() if name == "o_q"), None)
     if sa is None:
         # DSV41_SA_FLASHMLA: no sparse_attn; round-robin the projection + hc_coef graph.
@@ -615,7 +622,7 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
     for i, tk in enumerate(tk for tk in after if tk not in hcp):
         lists[(n + i) % sms].append(tk)
     if egt and eg_wob:
-        wob = next(idx for idx, name in names.items() if name == "wo_b_part")
+        wob = next(idx for idx, name in names.items() if idx in publishers or name == "wo_b_part")
         cand = [sm for sm in range(m, sms) if any(t[0] == wob for t in lists[sm])]
         for i, tk in enumerate(tk for tk in egt if tk not in egq):
             sm = cand[i % len(cand)]

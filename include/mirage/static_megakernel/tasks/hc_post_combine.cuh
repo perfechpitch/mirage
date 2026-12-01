@@ -85,7 +85,7 @@ __device__ __forceinline__ void hcp_cnt_add_relaxed(uint32_t *c, uint32_t v) {
 }
 #endif
 
-template <size_t SOFF, int H, int HC, int Q, bool NORM>
+template <size_t SOFF, int H, int HC, int Q, bool NORM, bool CHECK_WORDS = false>
 __device__ HC_TASK_INLINE void
     hc_post_combine_task(G const &g,
                          float const *coef,
@@ -178,7 +178,16 @@ __device__ HC_TASK_INLINE void
     }
     float s[8];
     if (real) {
-      allreduce_land_bf16<S_RANK>(g, row, v, s);
+      allreduce_land_bf16<S_RANK, CHECK_WORDS>(g, row, v, s);
+#ifdef STATIC_HOP_DIAG
+      if constexpr (CHECK_WORDS) {
+        if (g.rank == 0 && t == 0 && v == 0 && c == 0) {
+          printf("[hop-land] sum=%08x,%08x,%08x coef=%08x,%08x off=%llu\n",
+                 __float_as_uint(s[0]), __float_as_uint(s[1]), __float_as_uint(s[2]),
+                 __float_as_uint(pre[0]), __float_as_uint(post[0]), (unsigned long long)SOFF);
+        }
+      }
+#endif
 #if defined(HCP_FAST_END) || defined(HCP_FAST_REARM)
       if constexpr (REARM) { // this thread's slots, read: 0xFF for launch n + 2
         asm volatile("" ::: "memory"); // (after the polled loads)
@@ -484,7 +493,9 @@ __device__ __forceinline__ void run_hc_post_combine(
     x = buf_at<__nv_bfloat16>(g, slot_at<BUF_SLOTS, 3>());
     ssq = buf_at<float>(g, slot_at<BUF_SLOTS, 4>());
   }
-  hc_post_combine_task<exchange_offset[SEND::buf], H, HC, SELF::x, NORM>(
+  // GEMM publishers describe N in parameter 2; sum_store has only N and optional RK.
+  constexpr bool GEMM_PUBLISH = param_or0<SEND, 2>() == H;
+  hc_post_combine_task<exchange_offset[SEND::buf], H, HC, SELF::x, NORM, GEMM_PUBLISH>(
       g,
       buf_at<float const>(g, COEF::buf),
       cnt_now(g) + COEF::counter,
