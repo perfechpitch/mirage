@@ -44,7 +44,7 @@ for r in range(8):
     rel = float(np.linalg.norm(c.astype(np.float64) - gg) / np.linalg.norm(gg))
     if NODE in ("o_q", "o_inv"):
         ex = ((gg.view(np.uint32) >> 23) & 0xFF).astype(np.int64) - 127
-        ulp = np.ldexp(1.0, (ex - 8).astype(np.int32))
+        ulp = np.ldexp(1.0, (ex - 7).astype(np.int32))
         keep = np.abs(gg) >= 0.25 * np.sqrt((gg.astype(np.float64) ** 2).mean())
         frac = 100 * float((np.abs(c - gg) / ulp)[keep].mean() > 1.5)
         frac = 100 * float(((np.abs(c - gg) / ulp)[keep] > 1.5).mean())

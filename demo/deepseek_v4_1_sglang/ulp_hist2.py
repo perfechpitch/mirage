@@ -15,11 +15,11 @@ for thr in (0.0, 0.25, 0.5):
         g = T.frombuffer(Path(REF / f"L00_r{r:02d}_o_rope.bin").read_bytes(),
                          dtype=T.uint16).view(T.bfloat16).float().numpy()
         ex = ((np.abs(g).view(np.uint32) >> 23) & 0xFF).astype(np.int64) - 127
-        ulp = np.ldexp(1.0, (ex - 8).astype(np.int32))
+        ulp = np.ldexp(1.0, (ex - 7).astype(np.int32))
         u = np.abs(o - g) / ulp
         keep = np.abs(g) >= thr * np.sqrt((g ** 2).mean())
-        hist += np.histogram(u[keep], bins=[0, 0.1, 0.5, 1.5, 2.5, np.inf])[0]
+        hist += np.histogram(u[keep], bins=[0, 0.5, 1.5, 2.5, 3.5, np.inf])[0]
         tot += int(keep.sum())
     print("|g| >= %.2f rms_rms  (%d values):" % (thr, tot))
-    for name, n in zip(("<0.1", "0.1-0.5", "0.5-1.5", "1.5-2.5", ">2.5"), hist):
+    for name, n in zip(("0", "1", "2", "3", ">=4"), hist):
         print("   %-9s %5.1f%%" % (name, 100.0 * n / tot))

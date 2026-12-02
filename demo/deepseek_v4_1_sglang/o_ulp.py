@@ -23,7 +23,7 @@ for LL in (int(a) for a in sys.argv[2:]):
         o = (np.fromfile(p, np.uint16).astype(np.uint32) << 16).view(np.float32)
         gg = (np.fromfile(g, np.uint16).astype(np.uint32) << 16).view(np.float32)
         ex = ((gg.view(np.uint32) >> 23) & 0xFF).astype(np.int64) - 127
-        ulp = np.ldexp(1.0, (ex - 8).astype(np.int32))
+        ulp = np.ldexp(1.0, (ex - 7).astype(np.int32))
         keep = np.abs(gg) >= 0.25 * np.sqrt((gg.astype(np.float64) ** 2).mean())
         u = (np.abs(o - gg) / ulp)[keep]
         hist += np.histogram(u, bins=BINS)[0]

@@ -8660,3 +8660,29 @@ That also explains why the compensated pass is worth less on `o` than on the log
 (4.732% -> 3.383%) for 1-2% on a single layer's `o` means the improvement is not a per-layer accuracy gain but a
 change in the *direction* of the error, which then accumulates differently over forty layers. Both statements are
 measurements of the same run pair.
+
+
+### Correction: the residual on `o` is one bf16 ulp, not two
+
+Every histogram above that reports "ulp" used `2**(exponent-8)`. bfloat16 has 7 explicit mantissa bits, so the
+spacing at 2^e is `2**(e-7)` -- `nextafter(1.0) - 1.0 == 0.0078125 == 2**-7`. The denominator was half the true ulp,
+so every difference read as twice its size, and the 0.5-1.5 bucket was empty by construction (a difference of two
+bf16 values is an integer multiple of the ulp, so with a half-ulp denominator the values land at 0, 2, 4, ...).
+
+Re-measured with the correct ulp, all eight ranks, elements above a quarter of the row rms (`o_ulp_fix.py`):
+
+| | 0 | 1 ulp | 2 | 3 | >= 4 |
+|---|---|---|---|---|---|
+| L0, `p_hi` only | 73.3% | 20.3% | 3.5% | 1.2% | 1.6% |
+| L0, hi + lo | 71.9% | 21.8% | 3.5% | 1.2% | 1.6% |
+| L1, `p_hi` only | 24.6% | 35.3% | 17.6% | 9.2% | 13.3% |
+| L1, hi + lo | 27.3% | 34.5% | 16.8% | 8.5% | 12.9% |
+
+So at L0 nearly three quarters of `o`'s elements are bit-identical to the golden and essentially all the rest are
+off by exactly one ulp: the smallest difference two distinct bf16 values can have. At L1 the distribution widens
+(the layer's attention is more diffuse, `o` itself is 8x smaller), but the mode is still one ulp. This is a stronger
+statement than the one it corrects: not "two ulps, i.e. a small multiple of the representable step" but "at the
+representable step", which is the floor for any implementation that stores `o` in bf16.
+
+Everything else in this file stands -- the compensated-PV measurement, the per-rank comparison against float64, the
+acceptance band, the MoE isolation -- but where it says "2 ulp" it means "1 ulp".
