@@ -1788,10 +1788,6 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
             }
             uint32_t a[4];
             sa_ldsm_x4(pa + k * 32, a);
-#if DSV41_SA_PV_COMPENSATE
-            uint32_t alo[4];
-            sa_ldsm_x4(pal + k * 32, alo);
-#endif
 #pragma unroll
             for (int jj = 0; jj < 4; jj++) {
               uint32_t b[4];
@@ -1807,13 +1803,28 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
               }
               sa_mma(acc[2 * jj], a, b[0], b[1]);
               sa_mma(acc[2 * jj + 1], a, b[2], b[3]);
-#if DSV41_SA_PV_COMPENSATE
-              // the same V tile carries P's residual into the same fp32
-              // accumulator (a second pass of the reference's two tcgen05 mmas)
-              sa_mma(acc[2 * jj], alo, b[0], b[1]);
-              sa_mma(acc[2 * jj + 1], alo, b[2], b[3]);
-#endif
             }
+#if DSV41_SA_PV_COMPENSATE
+            // P's residual through the same V tiles into the same fp32 accumulator: the reference's second
+            // (COMPENSATE) PV pass. The A operand's four registers are reused, not held beside `a`.
+            sa_ldsm_x4(pal + k * 32, a);
+#pragma unroll
+            for (int jj = 0; jj < 4; jj++) {
+              uint32_t b[4];
+#ifdef DSV41_SA_V4_SWAPAB_TILE
+              if constexpr (V4_TILE) {
+                int const row = k * 16 + (((l >> 3) & 1) * 8 + (l & 7));
+                int const c = 64 * w + 16 * jj + (l >> 4) * 8;
+                sa_ldsm_x4_t(su32(sm + SA_TILE_K) + sa_v4_tile_offset(128, row, c), b);
+              } else
+#endif
+              {
+                sa_ldsm_x4_t(vb + (k * 16 * SA_QLD + 16 * jj) * 2, b);
+              }
+              sa_mma(acc[2 * jj], a, b[0], b[1]);
+              sa_mma(acc[2 * jj + 1], a, b[2], b[3]);
+            }
+#endif
           }
         }
       }

@@ -313,9 +313,11 @@ if MEGA_FUSE_CHAIN or MEGA_GRAPH_SLOTS:
             _flags_to_remove.add("DSV41_SA_V4_SWAPAB_PV")
     else:
         _flags_to_remove = set()
-    # P's bf16 hi/lo pair through the PV product, as the reference's COMPENSATE
-    # pass carries it (off only to price the second mma).
-    if os.environ.get("DSV41_SA_PV_COMPENSATE", "1") == "1":
+    # P's bf16 hi/lo pair through the PV product, as the reference's COMPENSATE pass carries it. Opt-in: it is a
+    # second full PV pass over every key tile, and at T = 1 the step is attention-bound, so 40 layers go
+    # 4.67 ms -> 10.16 ms for logits 4.73% -> 3.38%. The arithmetic is the reference's; the 2.2x is the caller's
+    # call. (A pure window layer with one pair shows no cost: 136 us -> 137 us.)
+    if os.environ.get("DSV41_SA_PV_COMPENSATE", "0") == "1":
         _mega_defines.add("DSV41_SA_PV_COMPENSATE")
     else:
         _flags_to_remove.add("DSV41_SA_PV_COMPENSATE")
