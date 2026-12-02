@@ -8544,3 +8544,35 @@ is sparse (L4 6.4e-2 -> 3.2e-2, L6 5.0e-2 -> 3.4e-2); L0 is unchanged at 7.4e-3 
 at the two deterministic layers this was not the dominant term. The `PV=tile` (tcgen05) path is not usable for
 this measurement: with the same flag it lands at 87% and a wrong argmax, so the comparison above is
 warp-PV against warp-PV.
+
+
+### The two deterministic layers, against exact arithmetic
+
+`attn64.py` rebuilds the attention sublayer in float64 from the checkpoint's own weights (dequantised exactly: an
+e4m3/e2m1 value times 2^k has at most 4 significant bits), on the golden's own input and the golden's own K pool, and
+rounds to bf16 only where the model does. Three numbers, same input and same coefficients:
+
+| layer | fp64 exact vs SGLang | fp64 exact vs chain | chain vs SGLang |
+|---|---|---|---|
+| L0 | 9.56e-3 | 1.056e-2 | **7.44e-3** |
+| L1 | 8.66e-3 | 1.232e-2 | 1.304e-2 |
+
+At L0 the chain is *closer to SGLang than exact arithmetic is* (7.44e-3 < 9.56e-3): both pipelines carry ~1% of
+bf16/e4m3 rounding, they round the same rounding points the same way more often than not, and exactness is a third
+opinion neither of them holds. That closes L0 -- there is no consistent target within 7.4e-3 of `/tmp/dec_ref2` for a
+correct implementation to aim at, because the reference is 9.6e-3 away from the truth itself.
+
+L1 is the one layer with room left: the chain sits 1.42x further from exact (1.232e-2) than SGLang does (8.66e-3),
+while at L0 the two are 1.10x apart. So L1 carries an excess ~4e-3 that is ours, in a layer the reference reproduces
+bit-for-bit between launches. Finding it needs a trustworthy `o` for that layer: the module `bufs` slot the `--dump`
+writes (`attn{ll}_buf_o_q.bin`) is aliased scratch -- in the 1-layer runs it reads corr +0.75, in the 40-layer run
+corr +0.99999 -- so it cannot be used for a per-slot attribution.
+
+Reproduce: link the chain's layer outputs under the names attn64 expects, then run it.
+```
+mkdir -p /tmp/ch_c && cd <run>/dump
+for f in attn*_streams_out.bin moe*_streams_out.bin; do
+  ln -sf $PWD/$f /tmp/ch_c/$(echo $f | sed -E 's/^(attn|moe)0*([0-9]+)_/\1\2_/'); done
+for f in /tmp/chain40/*_coef.bin; do ln -sf $f /tmp/ch_c/; done
+python attn64.py --layer 0 --chain /tmp/ch_c
+```
