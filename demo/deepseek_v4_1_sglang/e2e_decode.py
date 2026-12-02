@@ -313,10 +313,14 @@ if MEGA_FUSE_CHAIN or MEGA_GRAPH_SLOTS:
             _flags_to_remove.add("DSV41_SA_V4_SWAPAB_PV")
     else:
         _flags_to_remove = set()
-    # P's bf16 hi/lo pair through the PV product, as the reference's COMPENSATE pass carries it. Opt-in: it is a
-    # second full PV pass over every key tile, and at T = 1 the step is attention-bound, so 40 layers go
-    # 4.67 ms -> 10.16 ms for logits 4.73% -> 3.38%. The arithmetic is the reference's; the 2.2x is the caller's
-    # call. (A pure window layer with one pair shows no cost: 136 us -> 137 us.)
+    # P's bf16 hi/lo pair through the PV product, as the reference's COMPENSATE pass carries it. Opt-in, and the
+    # record says why (FINDINGS 13.ab): measured over 40 layers against three reference launches, it does not move
+    # anything that can be resolved. The step goes 9.94 ms (e2e40_b) -> 10.10 ms (e2e40_rep), about 1.7%, while the
+    # logits it produces are 0.04444 from the reference's cloud against the base run's 0.04396 -- a difference smaller
+    # than the spread among the reference's own launches, with the same argmax. At L0 and L1, the two layers where the
+    # reference reproduces itself bit for bit and a gap is therefore real error, it makes no difference either
+    # (7.438e-3 / 1.304e-2 against the base run's 7.390e-3 / 1.337e-2). The arithmetic is the reference's; the
+    # measurement does not justify the 1.7%. (A pure window layer with one pair shows no cost at all: 136 us -> 137 us.)
     if os.environ.get("DSV41_SA_PV_COMPENSATE", "0") == "1":
         _mega_defines.add("DSV41_SA_PV_COMPENSATE")
     else:

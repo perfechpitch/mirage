@@ -8955,3 +8955,27 @@ model's operand encodings; this is the same conclusion at the tail).
 **Reproduction.** `bash dump_golden2.sh` twice with `OUT=/tmp/dec_rep_a|b MF=0.46` (the mem fraction had to rise above
 0.44 because another tenant held ~55 GB on these GPUs at the time; the fraction sizes the KV pool and does not touch the
 arithmetic, and both launches used the same one), then `ref_self.py`, `band3.py`, `band_ratio.py`.
+
+### 13.ab.1 The configuration this settles: the K-row patch in, `p_lo` out
+
+The two switches can now be decided on measurement rather than on a single dump, because the layers where the reference
+reproduces itself bit for bit (L0, L1) are exactly the layers where a difference between configurations is real error
+and not a draw:
+
+| configuration | L0 | L1 | logits: mean distance to the three references | step |
+|---|---|---|---|---|
+| base (`e2e40_b`) | 7.390e-3 | 1.337e-2 | 0.04396 (0.875 of the band) | 9.94 ms |
+| `+ p_lo` (`e2e40_rep`) | 7.438e-3 | 1.304e-2 | 0.04444 (0.885) | 10.10 ms |
+| `+ p_lo + DSV41_SA_KNEW_LEGACY` (`e2e40_knew2`) | **3.275e-3** | **9.824e-3** | 0.05097 (1.015) | 10.18 ms |
+
+* `p_lo` buys **nothing** that can be resolved: at L0 it is 7.438e-3 against 7.390e-3 (0.6% worse), at L1 1.304e-2
+  against 1.337e-2 (2.5% better), and on the logits its mean distance is 0.5e-3 further from the cloud than the base
+  run while its step is 1.7% slower. Two of the three layers that can grade it say no, and the third says nothing. It
+  stays **off by default**, and `e2e_decode.py`'s comment now quotes this measurement instead of the old single-dump
+  "4.73% -> 3.38%" line, which 13.ab showed was a draw.
+* `DSV41_SA_KNEW_LEGACY` is the one that shows: **L0 halved to 3.275e-3 and L1 down 1.33x to 9.824e-3**, both
+  deterministic layers, both in the same direction as the L0-L7 table in 13.z, for 0.8% of the step. It stays **on by
+  default**.
+
+That leaves the L0/L1 table as the acceptance criterion this work should be graded on: the logits cannot distinguish
+implementations (13.ab), and these two layers can.
