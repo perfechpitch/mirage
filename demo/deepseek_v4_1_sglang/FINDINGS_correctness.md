@@ -8442,29 +8442,36 @@ SGLang's runtime kernel to well under 0.1 bf16 ulp -- bit-for-bit, against a ker
 Triton's `tl.dot` over the same `mma.sync`, and against a reference that is not bit-repeatable past L1 (§12.13's band:
 0 at L0/L1, 5.7e-3 at L2, 1.06e-1 by L15). There is no rounding bug left to remove; the remaining 9x is kernel identity.
 
-### The shape of what is left: 78% of `o` is bit-identical, ~20% sits two ulps away
+### The shape of what is left: 73% of `o` is bit-identical, and the rest sit at exactly one ulp
 
-`ulp_map.py` / `ulp_hist2.py` (L0, all 8 ranks, `o` vs the golden's `o_rope`, elements above 0.25 of the row's rms so a
-near-zero value's ulp does not fake the histogram):
+`o_ulp_fix.py` (L0, all 8 ranks, `o` vs the golden's `o_rope`, elements above 0.25 of the row's rms so a near-zero
+value's ulp does not fake the histogram). The ulp is `2**(e-7)`: bfloat16 has 7 explicit mantissa bits, so
+`nextafter(1.0) - 1.0 == 0.0078125 == 2**-7`. (This section first reported the same histogram with `2**(e-8)`, half the
+true spacing, hence the 77.5% / 18.2% / 4.3% it quoted: a difference of two bf16 values is an integer multiple of the
+ulp, so against a half-ulp denominator it can only land on 0, 2, 4 ... -- which is where the empty 0.5-1.5 bucket and
+the doubled 1.5-2.5 one came from. `ulp_map.py`, `ulp_hist2.py`, `o_ulp.py` and `attn_io_golden.py` all had it.)
 
 | error, in bf16 ulps of the golden's value | share |
 |---|---|
-| < 0.1 (bit-identical) | **77.5%** |
-| 0.1 - 1.5 | 0.1% |
-| 1.5 - 2.5 | **18.2%** |
-| > 2.5 | 4.3% |
+| 0 (bit-identical) | **73.3%** |
+| 1 | **20.3%** |
+| 2 | 3.5% |
+| 3 | 1.2% |
+| >= 4 | 1.6% |
 
-So it is not "everything is one ulp off": four fifths of the elements are exactly right and the rest are wrong by ~2
-ulps. The map says that is not a code path: the share is flat in the columns (20-29% per 32-column block, 35-41% in the
-rope block) and follows the *head* (h6 11%, h4 18%, h3 20%, h5 26%, h1 28%, h7 33%, h2 37%, h0 40%), in the same order
-as the heads' relative errors (1.5e-3 ... 1.0e-2). A head whose softmax is peaked reproduces the golden almost exactly;
+So it is not "everything is a ulp or two off": nearly three quarters of the elements are exactly right and essentially
+all the rest are off by exactly one ulp -- the smallest difference two distinct bf16 values can have, i.e. the floor
+for any implementation that stores `o` in bf16. The map (`head_map.py`, same per-rank dump, share off by >= 1 ulp) says
+that is not a code path: the share is flat in the columns (22-30% per 32-column block, 37-42% in the rope block) and
+follows the *head* (h6 13%, h4 20%, h3 21%, h5 28%, h1 31%, h7 34%, h2 37%, h0 41%; mean 0.14 to 0.79 ulps), in the
+same order as the heads' relative errors (1.5e-3 ... 1.0e-2). A head whose softmax is peaked reproduces the golden almost exactly;
 a diffuse head -- 128 comparable terms, output much smaller than the terms' scale -- does not. That is the signature of
 two different accumulation trees over the same terms, not of a wrong term: the terms are the same bf16 `P` and the same
 dequantized `K`, and a change in the order of a 64- or 128-term fp32 sum is the only degree of freedom left.
 
 (A structural change in the combine cannot be the cause: `Σ_t p_t·e^(m_t-m)` and `O·sc + p` differ by one fp32 rounding
 of the *denominator-free* value, i.e. ~1e-7 relative, which would flip ~0.003% of the bf16 roundings -- three orders of
-magnitude below the 22.5% measured. The numpy replay above is simply underpowered: it is 6.4e-3 from the golden because
+magnitude below the 26.7% measured. The numpy replay above is simply underpowered: it is 6.4e-3 from the golden because
 it has no `mma.sync` tree at all, including when it replays the structure our kernel actually uses.)
 
 ### The one concrete numeric difference left: the reference's PV keeps a bf16 hi/lo pair, ours keeps only `p_hi`
@@ -8486,9 +8493,9 @@ product, while the denominator is the exact fp32 sum. `sparse_attn.cuh` (and the
 computes `K^T·bf16(P)` only: the rounding error of `P` goes straight into `o`, deterministic and one-sided per element,
 ~0.17% of each term's scale. That is the size and the shape of everything measured above:
 
-* the absolute error is ~`1.7e-3 × (Σ|P·K|)/denom`, which is below half an ulp of `o` for most elements (77.5%
-  bit-identical) and 1-2 ulps for the rest, more so for a diffuse head (where 128 terms are comparable and the errors
-  add coherently) and almost never for a peaked one -- the exact per-head ordering the ulp map shows;
+* the absolute error is ~`1.7e-3 × (Σ|P·K|)/denom`, which is below one ulp of `o` for most elements (73.3%
+  bit-identical) and exactly one ulp for the rest, more so for a diffuse head (where 128 terms are comparable and the
+  errors add coherently) and almost never for a peaked one -- the per-head ordering the ulp map shows;
 * it is 3.5e-3 on `o` at L0, i.e. 3.6x smaller than the reference's own 9.6e-3 distance from an exact computation, and
   the two are *different in kind*: the reference's is bf16 rounding of a 16-bit `P`, ours is bf16 rounding of an 8-bit
   `P`.
