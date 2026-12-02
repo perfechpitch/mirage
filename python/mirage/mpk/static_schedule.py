@@ -300,14 +300,15 @@ def task_tables(schedules: List[dict]) -> List[str]:
     return lines
 
 
-def task_args(node: dict) -> str:
+def task_args(node: dict, *, with_maps: bool = True) -> str:
     """A node's template arguments: the node (StaticNode: grid, counter, buffer slot), its params, its own buffer slots and map slots, and per input
     the node that writes it (with its params; StaticNode<0, 0, 0> for a graph input)."""
     def snode(grid, counter, buf, params=()):
         return "StaticNode<%s>" % ", ".join(str(v) for v in list(grid) + [counter, buf] + list(params))
     args = [snode(node["grid"], node["counter"], node["buf"]), "StaticParams<%s>" % ", ".join(str(p) for p in node["params"]),
-            "StaticBufSlots<%s>" % ", ".join(str(v) for v in node["buf_slots"]),
-            "StaticMapSlots<%s>" % ", ".join(str(v) for v in node["map_slots"])]
+            "StaticBufSlots<%s>" % ", ".join(str(v) for v in node["buf_slots"])]
+    if with_maps:
+        args.append("StaticMapSlots<%s>" % ", ".join(str(v) for v in node["map_slots"]))
     args += [snode(i["grid"], i["counter"], i["buf"], i["params"]) if i else "StaticNode<0, 0, 0>" for i in node["inputs"]]
     return ", ".join(args)
 
@@ -341,7 +342,16 @@ def case_code(idx: str, node: dict) -> str:
     return f"      case {idx}: {run[:-1]}, warm_{idx}); warm_{idx} = true; break;"
 
 
-def kernel_code(nodes: Dict[str, dict], profile: bool = False) -> List[str]:
+def mega_attention_node(nodes: Dict[str, dict]):
+    matches = [(int(idx), n) for idx, n in nodes.items()
+               if n["name"] == "sparse_attn" and tuple(n["params"][8:9]) == (6,)]
+    if len(matches) > 1:
+        raise ValueError("a static layer supports only one dedicated Mega attention stage")
+    return matches[0] if matches else None
+
+
+def kernel_code(nodes: Dict[str, dict], profile: bool = False, *, name="layer_kernel",
+                resume=False, stage_filter=None) -> List[str]:
     """layer_kernel:
         __global__ void __launch_bounds__(256, 1) layer_kernel(const __grid_constant__ static_mk::Maps maps, static_mk::G g, StaticTask const *static_tasks) {
           static_mk::KernelLocals L; static_mk::kernel_begin(g, L);
@@ -365,9 +375,10 @@ def kernel_code(nodes: Dict[str, dict], profile: bool = False) -> List[str]:
                   f"#define STATIC_TIME(ti) (static_times + ((size_t)blockIdx.x * (static_mk::MAX_TASKS_PER_SM) + (ti)) * {TIME_SLOTS})"]
     extra = ", unsigned long long *static_times" if profile else ""
     maps_param = "static_mk::Maps const *static_maps" if MAPS_PTR else "const __grid_constant__ static_mk::Maps maps"
-    lines += [f"__global__ void __launch_bounds__({THREADS}, 1) layer_kernel({maps_param}, static_mk::G g, "
+    entry = "kernel_resume" if resume else "kernel_begin"
+    lines += [f"__global__ void __launch_bounds__({THREADS}, 1) {name}({maps_param}, static_mk::G g, "
               f"StaticTask const *static_tasks{extra}) {{",
-              "  static_mk::KernelLocals L; static_mk::kernel_begin(g, L);"]
+              f"  static_mk::KernelLocals L; static_mk::{entry}(g, L);"]
     if MAPS_PTR:
         # (STATIC_MAPS_PTR) the task code below is unchanged: every task takes `Maps const &`, and the maps are in device
         # memory (static_maps_upload, refreshed on a rebind) instead of in the launch's parameter block.
@@ -379,6 +390,9 @@ def kernel_code(nodes: Dict[str, dict], profile: bool = False) -> List[str]:
              "  for (int ti = 0; ti < static_mk::MAX_TASKS_PER_SM; ti++) {",
              "    StaticTask const tk = my[ti];",
              "    if (tk.node < 0) break;"]
+    if stage_filter is not None:
+        op = ">=" if not resume else "<="
+        lines.append(f"    if (tk.node {op} {stage_filter}) continue;")
     if profile:
         lines.append("    if (threadIdx.x == 0) STATIC_TIME(ti)[0] = static_now();")
         lines.append(f"    L.stage_stamps = STATIC_TIME(ti) + {STAGE_SLOT};   // e.g. GEMM tasks: [0] first load issued, [1] first stage landed")
@@ -393,9 +407,7 @@ def kernel_code(nodes: Dict[str, dict], profile: bool = False) -> List[str]:
 
 
 def launch_code(cs: int) -> str:
-    """The kernel launch in static_launch. cs = the schedules' info "cluster_size" (compiler.compile_plan decides; 1: the plain
-    launch; 2: pairs of CTAs 2k, 2k + 1 that share their shared memory (DSMEM), for sum_rmsnorm's on-chip swap; all 148 CTAs stay
-    resident)."""
+    """Launch the static grid with the schedule's hardware cluster size (1: plain; 2 or 8: DSMEM groups)."""
     if cs == 1:
         return "layer_kernel<<<static_mk::NSM, @THREADS@, (int)(@SMEM@), s.stream>>>(@LAUNCH_ARGS@, s.tasks STATIC_TIMES_ARG);"
     return "\n    ".join([
@@ -421,7 +433,14 @@ def cluster_size(schedules: List[dict]) -> int:
     sizes = {int(s["info"]["cluster_size"]) for s in schedules}
     if len(sizes) != 1:
         raise ValueError(f"the GPUs' schedules have different cluster sizes {sorted(sizes)}")
-    return sizes.pop()
+    cs = sizes.pop()
+    if cs not in (1, 2, 8):
+        raise ValueError(f"unsupported static cluster size {cs}")
+    for g, schedule in enumerate(schedules):
+        n = len(schedule["worker_task_queues"])
+        if not n or n % cs:
+            raise ValueError(f"GPU {g}: cluster size {cs} requires a nonzero multiple of {cs} CTA lists, got {n}")
+    return cs
 
 
 def host_code(pk, schedules: List[dict], profile: bool = False) -> List[str]:
@@ -430,9 +449,25 @@ def host_code(pk, schedules: List[dict], profile: bool = False) -> List[str]:
     args = pk.host_slot_args()
     args_code = ", ".join('{"%s", "%s"}' % (k, v) for k, v in args.items())
     num_gpus = len(schedules)
+    cs = cluster_size(schedules)
+    mega = mega_attention_node(schedules[0]["nodes"])
+    stage_launch = ""
+    if mega:
+        stage_launch = ("launch_mega_attention(s.stream, static_host::g_gpus[gpu].g);\n    " +
+                        launch_code(cs).replace("layer_kernel", "layer_kernel_resume"))
     fill = {
-        "@LAUNCH@": launch_code(cluster_size(schedules)),     # first: its text has the other @NAME@s in it
-        "@CLUSTER@": str(cluster_size(schedules)),
+        "@LAUNCH@": launch_code(cs) + ("\n    " + stage_launch if mega else ""),
+        "@MEGA_CODE@": "\n".join(mega_stage_code(mega[1])) if mega else "",
+        "@MEGA_SETUP@": "setup_mega_attention();" if mega else "",
+        "@MEGA_CHECK@": 'if (pdl) return "staged Mega attention requires stream ordering (PDL off)";' if mega else "",
+        "@MEGA_STREAM@": stage_launch.replace("s.stream", "stream"),
+        "@MEGA_RESUME_OCCUPANCY@": (
+            "int resume_clusters = 0;\n    "
+            "ST_CK(cudaOccupancyMaxActiveClusters(&resume_clusters, "
+            "reinterpret_cast<const void *>(layer_kernel_resume), &cfg));\n    "
+            "resident_clusters = std::min(resident_clusters, resume_clusters);" if mega else ""
+        ),
+        "@CLUSTER@": str(cs),
         "@INIT@": f"static_host_init(g_ctx, std::map<std::string, std::string>{{{args_code}}});",
         "@ARGS@": f"std::map<std::string, std::string>{{{args_code}}}",
         "@LAUNCH_ARGS@": "g_st[gpu].maps_dev, static_host::g_gpus[gpu].g" if MAPS_PTR
@@ -450,6 +485,52 @@ def host_code(pk, schedules: List[dict], profile: bool = False) -> List[str]:
     return [code]
 
 
+def mega_stage_code(node: dict) -> List[str]:
+    tokens, heads, splits = node["grid"]
+    if heads != 1 or splits not in (2, 10) or splits != (10 if node["params"][5] > 0 else 2):
+        raise ValueError(f"invalid Mega attention grid {node['grid']}")
+    kernel = f"static_mk::sparse_attn_mega_kernel<{task_args(node, with_maps=False)}>"
+    smem = f"static_mk::sa_mega_smem<StaticParams<{', '.join(map(str, node['params']))}>>()"
+    return [f"static auto const mega_attention = {kernel};", f"""
+static cudaLaunchConfig_t mega_attention_config(cudaStream_t stream, cudaLaunchAttribute &attr) {{
+  attr = {{}};
+  attr.id = cudaLaunchAttributeClusterDimension;
+  attr.val.clusterDim.x = {splits};
+  attr.val.clusterDim.y = attr.val.clusterDim.z = 1;
+  cudaLaunchConfig_t cfg = {{}};
+  cfg.gridDim = dim3({splits}, {tokens}, 1);
+  cfg.blockDim = dim3(static_mk::SA_MEGA_THREADS);
+  cfg.dynamicSmemBytes = {smem};
+  cfg.stream = stream;
+  cfg.attrs = &attr;
+  cfg.numAttrs = 1;
+  return cfg;
+}}
+static void setup_mega_attention() {{
+  cudaLaunchAttribute attr;
+  auto cfg = mega_attention_config(nullptr, attr);
+  ST_CK(cudaFuncSetAttribute(mega_attention, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             (int)cfg.dynamicSmemBytes));
+  if ({splits} > 8) {{
+    ST_CK(cudaFuncSetAttribute(mega_attention, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
+  }}
+  ST_CK(cudaFuncSetAttribute(layer_kernel_resume, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             STATIC_SMEM_BYTES));
+  int active = 0;
+  ST_CK(cudaOccupancyMaxActiveClusters(&active, reinterpret_cast<const void *>(mega_attention), &cfg));
+  if (active < 1) {{
+    fprintf(stderr, "Mega attention requires a resident {splits}-CTA cluster\\n");
+    exit(1);
+  }}
+}}
+static void launch_mega_attention(cudaStream_t stream, static_mk::G const &g) {{
+  cudaLaunchAttribute attr;
+  auto cfg = mega_attention_config(stream, attr);
+  ST_CK(cudaLaunchKernelEx(&cfg, mega_attention, g));
+}}
+"""]
+
+
 def generate_code(pk, schedules: List[dict], profile: bool = False) -> str:
     """layer.cu for pk's graph and one schedule per GPU. All GPUs run the same kernel, so their nodes (grids, params) and number
     of SM lists must be the same; only their task tables differ. profile: the timing build (kernel_code)."""
@@ -462,9 +543,28 @@ def generate_code(pk, schedules: List[dict], profile: bool = False) -> str:
         if len(schedule["worker_task_queues"]) != len(schedules[0]["worker_task_queues"]):
             raise ValueError("every GPU needs the same number of task lists")
     lines = header_code(pk, nodes, len(schedules), len(schedules[0]["worker_task_queues"]), profile, schedules)
-    lines += smem_code(nodes)
-    lines += task_tables(schedules)
-    lines += kernel_code(nodes, profile)
+    mega = mega_attention_node(nodes)
+    if mega:
+        idx, _ = mega
+        if profile:
+            raise ValueError("dedicated Mega attention has no per-task profile layout")
+        for schedule in schedules:
+            tasks = schedule["all_tasks"]
+            for task in tasks:
+                side = (task["node"] > idx) - (task["node"] < idx)
+                if any(((tasks[d]["node"] > idx) - (tasks[d]["node"] < idx)) > side
+                       for d in task["deps"]):
+                    raise ValueError("Mega attention launch cut crosses a reverse dependency")
+        pre = {k: n for k, n in nodes.items() if int(k) < idx}
+        post = {k: n for k, n in nodes.items() if int(k) > idx}
+        lines += smem_code({**pre, **post})
+        lines += task_tables(schedules)
+        lines += kernel_code(pre, stage_filter=idx)
+        lines += kernel_code(post, name="layer_kernel_resume", resume=True, stage_filter=idx)
+    else:
+        lines += smem_code(nodes)
+        lines += task_tables(schedules)
+        lines += kernel_code(nodes, profile)
     lines += host_code(pk, schedules, profile)
     return "\n".join(lines)
 
@@ -503,6 +603,7 @@ struct StaticGpu {
 #endif
 static size_t const static_times_count = (size_t)static_mk::NSM * (@MAX_TASKS@) * @SLOTS@;   // timing build: per SM, per list entry
 static std::vector<StaticGpu> g_st;
+@MEGA_CODE@
 static StaticContext g_ctx;
 static unsigned long long g_launches = 0;
 static int g_dev0 = 0;   // the CUDA device of GPU 0 (set_device_func; GPU g = device g_dev0 + g)
@@ -544,6 +645,33 @@ static void static_setup_gpu(int g, int lists, std::map<std::string, void *> con
   ST_CK(cudaEventCreate(&g_st[g].start));
   ST_CK(cudaEventCreate(&g_st[g].end));
   ST_CK(cudaFuncSetAttribute(layer_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)(@SMEM@)));
+  @MEGA_SETUP@
+#if @CLUSTER@ == 8
+  {
+    // The persistent schedule (including kernel_begin's grid-wide reset barrier) needs one resident wave.
+    cudaLaunchAttribute at = {};
+    at.id = cudaLaunchAttributeClusterDimension;
+    at.val.clusterDim.x = @CLUSTER@;
+    at.val.clusterDim.y = 1;
+    at.val.clusterDim.z = 1;
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = dim3(static_mk::NSM);
+    cfg.blockDim = dim3(@THREADS@);
+    cfg.dynamicSmemBytes = (size_t)(@SMEM@);
+    cfg.stream = g_st[g].stream;
+    cfg.attrs = &at;
+    cfg.numAttrs = 1;
+    int resident_clusters = 0;
+    ST_CK(cudaOccupancyMaxActiveClusters(&resident_clusters, reinterpret_cast<const void *>(layer_kernel), &cfg));
+    @MEGA_RESUME_OCCUPANCY@
+    if (static_mk::NSM / @CLUSTER@ > resident_clusters) {
+      fprintf(stderr, "layer: GPU %d: %d CTA lists need %d resident 8-CTA clusters, device supports %d; "
+                      "rebuild the graph and plan for at most %d CTA lists\n",
+              lists, static_mk::NSM, static_mk::NSM / @CLUSTER@, resident_clusters, resident_clusters * @CLUSTER@);
+      exit(1);
+    }
+  }
+#endif
   int const max_tasks = (int)(@MAX_TASKS@);
   std::vector<StaticTask> table((size_t)static_mk::NSM * max_tasks, StaticTask{-1, 0, 0, 0});
   for (int sm = 0; sm < static_mk::NSM; sm++) {
@@ -654,6 +782,7 @@ static const char *static_launch_stream(cudaStream_t stream, bool pdl) {
   int const gpu = 0;
   StaticGpu &s = g_st[0];
   ST_CK(cudaSetDevice(g_dev0));
+  @MEGA_CHECK@
   static_maps_flush();
   cudaLaunchConfig_t cfg = {};
   cfg.gridDim = dim3(static_mk::NSM);
@@ -677,6 +806,7 @@ static const char *static_launch_stream(cudaStream_t stream, bool pdl) {
   cfg.attrs = at;
   cfg.numAttrs = na;
   ST_CK(cudaLaunchKernelEx(&cfg, layer_kernel, @LAUNCH_ARGS@, (StaticTask const *)s.tasks STATIC_TIMES_ARG));
+  @MEGA_STREAM@
   g_launches++;
   return nullptr;
 #endif

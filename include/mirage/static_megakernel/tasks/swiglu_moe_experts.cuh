@@ -8,11 +8,13 @@
 //            weight multiplies the expert's W2 output (SGLang's and vLLM's
 //            order: their trtllm-gen MoE applies it in the finalize after W2;
 //            the official model.py applies it to h, before the bf16 rounding
-//            and act_quant for W2)
-// This task follows moe_experts.cuh (K3: MXFP4 x MXFP8 too, SiTU) and reuses
-// its routing table (ExpertSlots, table_poll, build_table), its queue
-// (QueueEntry and the order below), its warp roles and its W13 ring jobs
-// (runtime.cuh load_job, issue_job_warp). What differs:
+//            and act_quant for W2). DSV41_MOE_MEGA_SWIGLU=1 uses the Mega
+//            GEMM1's FP32-to-MXFP8 epilogue in place of the BF16 path.
+// This task uses Mirage's expert queue and weight/activation ring. Batches
+// through eight rows use the Mega expert-major route record and ordered
+// GEMM1 accumulation; wider batches use the generic ExpertSlots path.
+// The W13 packing option changes weight and scale row order inside each piece.
+// The following contracts hold in both paths:
 //   1. x_q is act_quant's node buffer, waited on through its counter (K3: z_q
 //      in the exchange region, two sets).
 //   2. W13 epilogue (an item = expert slot, 64 features: 64 gate rows + 64 up
@@ -29,9 +31,9 @@
 // The intermediate on this GPU is I (the node's params[0]; TP4: 576 = 9 W13
 // items); W2's K is I padded to IRP = whole K tiles of 128 (640): h_q's columns
 // [I, IRP) are never written (zeroed scratch) and W2's weight columns there are
-// zero. The queue: all W13 items, then W2 entries of 2 tiles, the last NSM
-// tiles in 1-tile entries (K3's order). R's row (t, k): the pairs are sorted by
-// expert id (topk_route, the DeepSeek-V4 gate), so k counts the token's experts
+// zero. The queue contains all W13 items followed by W2 entries, in expert
+// order. Small-batch W2 claims end at expert boundaries. R's row (t, k): the
+// pairs are sorted by expert id (topk_route), so k counts the token's experts
 // in ascending id. TMEM columns: 0..63 accumulators, 72 + 4 kt x_q's KT_LAT
 // scale chunks (phase switch), 232 + 4 (2 st + at) the weight scales of ring
 // stage st, piece at, 272 + 4 (2 st + at) a W2 stage's h_q scales. T > 8
@@ -50,6 +52,34 @@
 
 namespace static_mk {
 namespace swiglu_moe {
+
+// DSV41_MOE_MEGA_SWIGLU=1 selects the routed GEMM1 epilogue arithmetic
+// of Mega's sm103/moe/src/gemm1.cu. The h_q / HSF layouts and queue
+// protocol remain the Mirage ones. The legacy BF16 path is the default.
+#if defined(DSV41_MOE_MEGA_SWIGLU) && DSV41_MOE_MEGA_SWIGLU
+__device__ __forceinline__ float mega_swiglu(float gate, float up, float limit) {
+  if (up > limit) up = limit;
+  if (up < -limit) up = -limit;
+  if (gate > limit) gate = limit;
+  if (gate < -0x1.fffffep127f) gate = -0x1.fffffep127f;
+  float const arg = -__fmul_rn(gate, __uint_as_float(0x3fb8aa3bu)); // log2(e)
+  float e, r;
+  asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(arg));
+  float const den = __fadd_rn(1.f, e);
+  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(den));
+  return __fmul_rn(__fmaf_rn(up, 1.f, 0.f), __fmul_rn(gate, r));
+}
+
+__device__ __forceinline__ uint32_t mega_swiglu_scale(float amax) {
+  // No floor for a nonzero group. An all-zero group gets a scale of 1.
+  uint32_t const bits = __float_as_uint(__fmul_rn(
+      amax == 0.f ? 448.f : amax, __uint_as_float(0x3b124925u)));
+  uint32_t const ex = (bits >> 23) & 255u, mantissa = bits & 0x7fffffu;
+  if (ex == 0) return mantissa > 0x400000u;
+  if (ex >= 254u) return ex;
+  return ex + (mantissa != 0);
+}
+#endif
 
 // what the bodies below use of the layer state (run_swiglu_moe_experts fills it
 // from the node's slots): ExpertSlots' (its ZQ / ZQ_KT / ZQ_SF are x_q's maps,
@@ -78,7 +108,8 @@ template <int HQ_,
           int K_,
           int LAT_,
           int I_,
-          int LIMIT_BITS_>
+          int LIMIT_BITS_,
+          bool MEGA_W2_PACK_>
 struct Slots : ExpertSlots<HQ_,
                            HSF_,
                            CNT_,
@@ -103,6 +134,60 @@ struct Slots : ExpertSlots<HQ_,
   static constexpr int HQ_A8 = HQ_A8_, HQ_SF2 = HQ_SF2_, I = I_,
                        IRP = (I_ + 127) / 128 * 128, LIMIT_BITS = LIMIT_BITS_;
   static constexpr int MT13 = I_ / 64;         // W13 items per expert
+  // Mega's small-batch record: one eight-row tile per selected expert.
+  // The tables keep Mirage's slot -> start/count and entry -> (t,k,weight) ABI.
+#if defined(DSV41_MEGA_PARITY_WIP) && DSV41_MEGA_PARITY_WIP
+  static constexpr bool MEGA_ROUTE = T <= 8 && NE_ <= 384 && NE_ % 32 == 0 && T * K_ <= 256;
+#else
+  static constexpr bool MEGA_ROUTE = false;
+#endif
+#if defined(DSV41_MOE_MEGA_W13_PACK) && DSV41_MOE_MEGA_W13_PACK
+  static constexpr bool MEGA_W13_PACK = true;
+#else
+  static constexpr bool MEGA_W13_PACK = false;
+#endif
+  static constexpr bool MEGA_W2_PACK = MEGA_W2_PACK_;
+  static_assert(!MEGA_W2_PACK || (TW == 8 && T <= 8),
+                "FlashInfer W2 requires an M128 x N8 MMA tile");
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 1030
+  static_assert(!MEGA_W2_PACK, "FlashInfer W2 is staged for SM103");
+#endif
+  static constexpr int ROUTE_TILE = 8;
+  static constexpr int ROUTE_ENTRIES = T * K_ * ROUTE_TILE;
+  using Legacy = ExpertSlots<HQ_, HSF_, CNT_, W13_, W13X2_, W13SF_, W13SFX2_,
+                             W2_, W2X2_, W2SF_, W2SFX2_, ZQ_, ZQ_KT_, ZQ_SF_,
+                             HQ_KT_, HQ_SF_, 0, NE_, K_, LAT_, (I_ + 127) / 128 * 128>;
+  static __device__ __forceinline__ int *tok() {
+    if constexpr (MEGA_ROUTE) {
+      __shared__ int a[ROUTE_ENTRIES];
+      return a;
+    } else {
+      return Legacy::tok();
+    }
+  }
+  static __device__ __forceinline__ float *wt() {
+    if constexpr (MEGA_ROUTE) {
+      __shared__ float a[ROUTE_ENTRIES];
+      return a;
+    } else {
+      return Legacy::wt();
+    }
+  }
+  static __device__ __forceinline__ unsigned char *kk() {
+    if constexpr (MEGA_ROUTE) {
+      __shared__ unsigned char a[ROUTE_ENTRIES];
+      return a;
+    } else {
+      return Legacy::kk();
+    }
+  }
+  static __device__ __forceinline__ unsigned int *present() {
+    __shared__ unsigned int a[NE_ / 32];
+    return a;
+  }
+  static __device__ __forceinline__ unsigned int *route_rows() {
+    return reinterpret_cast<unsigned int *>(Legacy::cnt_e());
+  }
   static constexpr int NST2 = (IRP / 128 + 1) / 2; // ring stages of a W2 tile
   static_assert(I_ % 64 == 0 && NST2 >= 2,
                 "swiglu_moe_experts: whole 64-feature W13 items; a W2 tile of "
@@ -132,6 +217,85 @@ struct Smem {
                              TM_ZQ + 4 * RES::KT_LAT <= 512,
                 "swiglu_moe_experts: the TMEM columns of the scales");
 };
+
+// Consume the packed topk_route word and build the two masks from Mega's
+// sm103/moe/src/route.cuh. Each token selects distinct expert IDs.
+template <class RES>
+__device__ __forceinline__ void poll_route_pair(const unsigned long long *pairs,
+                                                 int pair) {
+  if constexpr (RES::MEGA_ROUTE) {
+    unsigned long long v;
+    do {
+      asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];"
+                   : "=l"(v) : "l"(pairs + pair) : "memory");
+    } while (v == ~0ull);
+    int const expert = (int)(v >> 32);
+    if (expert < 0 || expert >= RES::NE) {
+      // A pair is only published once; any other word here is a value no
+      // writer of this launch produced.
+      if (blockIdx.x % 20 == 0) {
+        printf("[poll] blk %u thr %u pair %d v %016llx expert %d\n",
+               blockIdx.x, threadIdx.x, pair, v, expert);
+      }
+      RES::sel()[pair] = 0;
+      RES::wsel()[pair] = 1.f;
+      return;
+    }
+    RES::sel()[pair] = expert;
+    RES::wsel()[pair] = __uint_as_float((uint32_t)v);
+    atomicOr(RES::present() + (expert >> 5), 1u << (expert & 31));
+    atomicOr(RES::route_rows() + expert, 1u << (pair / RES::K));
+  } else {
+    table_poll<RES>(pairs, pair);
+  }
+}
+
+// CTA-local projection of Mega's record. One entry per expert/tile and one
+// row per (expert, token), in ascending token order. Padding has no consumers;
+// the row limit is start + count. The original k is the inverse scatter key.
+template <class RES>
+__device__ __forceinline__ void build_route_record(int group) {
+  int const thr = threadIdx.x;
+  if (thr < RES::NPAIR) {
+    int const raw = RES::sel()[thr];
+    int const expert = raw < 0 || raw >= RES::NE ? 0 : raw, token = thr / RES::K;
+    if (raw != expert && blockIdx.x < 3) {
+      printf("[brr2] blk %u sel %p wsel %p present %p\n", blockIdx.x,
+             (void *)RES::sel(), (void *)RES::wsel(), (void *)RES::present());
+      printf("[brr] blk %u thr %u raw %d group %d nraw %d %d %d %d %d %d\n", blockIdx.x,
+             thr, raw, group, RES::sel()[0], RES::sel()[1], RES::sel()[2], RES::sel()[3],
+             RES::sel()[4], RES::sel()[5]);
+    }
+    int ordinal = 0, count = 0;
+#pragma unroll
+    for (int w = 0; w < RES::NE / 32; ++w) {
+      unsigned int const mask = RES::present()[w];
+      int const n = __popc(mask);
+      count += n;
+      if (w < (expert >> 5)) ordinal += n;
+      if (w == (expert >> 5))
+        ordinal += __popc(mask & ((1u << (expert & 31)) - 1u));
+    }
+    if (thr == 0) {
+      s_ints[1] = group < 0 ? count : (count + 1 - group) / 2;
+    }
+    if (group < 0 || (ordinal & 1) == group) {
+      int const slot = group < 0 ? ordinal : ordinal / 2;
+      unsigned int const rows = RES::route_rows()[expert];
+      int const rank = __popc(rows & ((1u << token) - 1u));
+      int const base = slot * RES::ROUTE_TILE, row = base + rank;
+      if (rank == 0) {
+        RES::eid()[slot] = expert;
+        RES::start()[slot] = base;
+        RES::ntok()[slot] = __popc(rows);
+      }
+      RES::tok()[row] = token;
+      RES::wt()[row] = RES::wsel()[thr];
+      RES::kk()[row] = thr % RES::K;
+    }
+  }
+  __syncthreads();
+}
 
 // loader: arm the stages of W2 tile (slot, ot) with s % 2 == par (two loaders
 // split the stages, as load_job): wait for the ring slot, load the weight
@@ -163,13 +327,16 @@ __device__ __forceinline__ void load_w2_job(Maps const &maps,
                      sf_dst = base + OFF_WSF + st * 2 * SF_CHUNK,
                      hsf_dst = base + Smem<RES>::OFF_HSF + st * 2 * SF_CHUNK;
       mbar_expect(full, na * (8192 + SF_CHUNK + TW * 128 + SF_CHUNK));
-      if (na == 2) {
-        tma3(&maps.m[RES::W2X2], full, dst, 0, 0, p0 + 2 * s, EVICT_FIRST);
-        tma3(&maps.m[RES::W2SFX2], full, sf_dst, 0, 0, p0 + 2 * s, EVICT_FIRST);
+      auto const *wmap = &maps.m[na == 2 ? RES::W2X2 : RES::W2];
+      if constexpr (RES::MEGA_W2_PACK) {
+        tma4(wmap, full, dst, 0, ot * 128, 2 * s, ex, EVICT_FIRST);
       } else {
-        tma3(&maps.m[RES::W2], full, dst, 0, 0, p0 + 2 * s, EVICT_FIRST);
-        tma3(&maps.m[RES::W2SF], full, sf_dst, 0, 0, p0 + 2 * s, EVICT_FIRST);
+        tma3(wmap, full, dst, 0, 0, p0 + 2 * s, EVICT_FIRST);
       }
+      // FlashInfer block_scale_interleave already has the ring's 512-byte
+      // chunk order. W2 scales keep the flat piece coordinate in both paths.
+      tma3(&maps.m[na == 2 ? RES::W2SFX2 : RES::W2SF],
+           full, sf_dst, 0, 0, p0 + 2 * s, EVICT_FIRST);
       if (slot != chk) {
         cnt_wait(g.cnt + RES::CHQ + slot, RES::MT13);
         asm volatile("fence.proxy.async.global;" ::: "memory");
@@ -213,18 +380,19 @@ __device__ __forceinline__ void load_w2_job(Maps const &maps,
   }
 }
 
-// issuer iss of a W2 tile (issue_job_warp's protocol: the stages with s % 2 ==
-// iss into accumulator half iss of stage a; a whole warp, one elected lane
-// issues), with the h_q scales of each (stage, piece) copied to TMEM too
+// Legacy W2 splits even/odd stages across the two accumulators. FlashInfer
+// W2 follows Mega's K order in one accumulator; issuer 1 only acknowledges
+// each full stage and the completed tile, preserving the ring's arrive counts.
+// In both paths, copy h_q scales to TMEM alongside W2 scales.
 template <class RES>
 __device__ __forceinline__ void
     issue_w2_job(uint32_t base, uint32_t tb, int iss, int &g, int a) {
   constexpr int KT2 = RES::KT2, NST = RES::NST2;
   uint32_t const acc =
-      tb + TW * a + ACC_STAGES * TW * iss; // (TW = 8: 8 a + 32 iss)
+      tb + TW * a + (RES::MEGA_W2_PACK ? 0 : ACC_STAGES * TW * iss);
   bool first = true;
   for (int s = 0; s < NST; s++, g++) {
-    bool const mine = (s & 1) == iss;
+    bool const mine = RES::MEGA_W2_PACK ? iss == 0 : (s & 1) == iss;
     int const st = g % SMAX;
     mbar_wait(rt.full0 + 8 * st, (g / SMAX) & 1);
     fence_after();
@@ -243,6 +411,9 @@ __device__ __forceinline__ void
         cp_sf(sfa, base + OFF_WSF + (st * 2 + at) * SF_CHUNK);
         cp_sf(sfb, base + Smem<RES>::OFF_HSF + (st * 2 + at) * SF_CHUNK);
       }
+      // SM103 GEMM2's A is MXFP4 W2; B is the MXFP8 intermediate.
+      // The TMA atom has a 16 KiB expanded A stride and, for N8, a 1 KiB B
+      // stride. The four successive K32 ops use descriptor offsets 0,2,4,6.
       uint64_t const dw = mkdesc(base + st * FSTAGE + at * 16384);
       uint64_t const db =
           mkdesc(base + st * FSTAGE + W_STAGE + at * (TW * 128));
@@ -259,8 +430,71 @@ __device__ __forceinline__ void
     }
   }
   if (issuer_lane<true>()) {
-    tc_commit(rt.acc_full0 + 8 * a); // `acc_full` count 2: both issuers
+    if (RES::MEGA_W2_PACK && iss != 0) mbar_arrive(rt.acc_full0 + 8 * a);
+    else tc_commit(rt.acc_full0 + 8 * a);
   }
+}
+
+// Mega GEMM1 uses a single ordered accumulator (gemm1.cu's MMA warp).
+// Mirage's paired loaders still fill the shared ring; warp 6 witnesses each
+// full phase, so the existing two-arrival stage-reuse handshake is retained.
+template <class RES>
+__device__ __forceinline__ void issue_w13_ordered(
+    uint32_t base, uint32_t tb, int iss, int &g, int a STAGE_STAMP_PARAM) {
+  uint32_t const acc = tb + TW * a;
+  for (int s = 0; s < (RES::KT_LAT + 1) / 2; ++s, ++g) {
+    int const st = g % SMAX;
+    mbar_wait(rt.full0 + 8 * st, (g / SMAX) & 1);
+    fence_after();
+    STAGE_STAMP(s == 0)
+    if (issuer_lane<true>()) {
+      if (iss != 0) {
+        mbar_arrive(rt.empty0 + 8 * st);
+      } else {
+        int const na = min(2, RES::KT_LAT - 2 * s);
+        for (int at = 0; at < na; ++at) {
+          uint32_t const sfa = tb + TM_W13_SF + 4 * (st * 2 + at),
+                         sfb = tb + TM_ZQ + 4 * (2 * s + at);
+          cp_sf(sfa, base + OFF_WSF + (st * 2 + at) * SF_CHUNK);
+          uint64_t const dw = mkdesc(base + st * FSTAGE + at * 16384),
+                         db = mkdesc(base + st * FSTAGE + W_STAGE + at * (TW * 128));
+          mma_mx(acc, dw, db, idesc_mx(0), (s | at) != 0, sfa, sfb);
+          mma_mx(acc, dw + 2, db + 2, idesc_mx(1), 1u, sfa, sfb);
+          mma_mx(acc, dw + 4, db + 4, idesc_mx(2), 1u, sfa, sfb);
+          mma_mx(acc, dw + 6, db + 6, idesc_mx(3), 1u, sfa, sfb);
+        }
+        tc_commit(rt.empty0 + 8 * st);
+      }
+    }
+  }
+  if (issuer_lane<true>()) {
+    if (iss == 0) tc_commit(rt.acc_full0 + 8 * a);
+    else mbar_arrive(rt.acc_full0 + 8 * a);
+  }
+}
+
+__device__ __forceinline__ int drain_ordered(uint32_t tb, int a,
+                                              int parity, float *v) {
+  int const group = (threadIdx.x >> 5) & 3;
+  mbar_wait(rt.acc_full0 + 8 * a, parity);
+  fence_after();
+  tmem_ld_cols_nw<TW>(tb + TW * a + ((uint32_t)(group * 32) << 16), v);
+  tmem_keep_cols<TW>(v);
+  fence_before();
+  mbar_arrive(rt.acc_empty0 + 8 * a);
+  return group * 32 + (threadIdx.x & 31);
+}
+
+// The 32x32b TMEM drain returns physical M rows; invert FlashInfer's
+// 32-row shuffle (epilogue tile M=128) before a logical output store.
+__device__ __forceinline__ int w2_logical_row(int physical) {
+  return (physical & ~31) + ((physical & 7) << 2) + ((physical & 31) >> 3);
+}
+
+// W13 adds the [up,gate] interleave within each 128-row tile.
+__device__ __forceinline__ int w13_logical_row(int physical) {
+  int const interleaved = w2_logical_row(physical);
+  return (interleaved >> 1) + ((interleaved & 1) ? 0 : 64);
 }
 
 // all 8 warps of the SM, until the queue is empty (moe_experts.cuh
@@ -320,7 +554,27 @@ __device__ __forceinline__ void run_dynamic(G const &g,
       e.kind = QE_W13;
       e.a = idx / MT13;
       e.b = idx % MT13;
-    } else if (idx < n13 + n2e) {
+      return;
+    }
+    if constexpr (RES::MEGA_ROUTE) {
+      // Mega's raster is output tiles within an expert tile. Keep every
+      // Mirage multi-tile claim inside that expert, including partial tails.
+#if defined(STATIC_SWIGLU_FINE) && STATIC_SWIGLU_FINE
+      constexpr int claim = 1;
+#elif defined(STATIC_SWIGLU_COARSE) && STATIC_SWIGLU_COARSE > 2
+      constexpr int claim = STATIC_SWIGLU_COARSE;
+#else
+      constexpr int claim = 2;
+#endif
+      constexpr int claims_per_slot = (OT2 + claim - 1) / claim;
+      int const work = idx - n13, slot = work / claims_per_slot;
+      int const output_tile = (work % claims_per_slot) * claim;
+      e = slot < n_live
+              ? QueueEntry{QE_W2, slot * OT2 + output_tile, min(claim, OT2 - output_tile)}
+              : QueueEntry{QE_END, 0, 0};
+      return;
+    }
+    if (idx < n13 + n2e) {
 #if defined(STATIC_SWIGLU_COARSE) && STATIC_SWIGLU_COARSE > 2
       constexpr int CB = STATIC_SWIGLU_COARSE;
       int const i0 = CB * (idx - n13);
@@ -440,6 +694,10 @@ __device__ __forceinline__ void run_dynamic(G const &g,
         }
         if (e.kind == QE_W2) {
           issue_w2_job<RES>(baseu, tbu, iss, gi, a);
+        } else if constexpr (RES::MEGA_ROUTE) {
+          issue_w13_ordered<RES>(baseu, tbu, iss, gi, a
+                                 STAGE_STAMP_ARG((iss == 0 && qn == 0) ? stamp
+                                                                      : nullptr));
         } else {
           TileJob j;
           w13_job(e, j);
@@ -506,7 +764,12 @@ __device__ __forceinline__ void run_dynamic(G const &g,
                     w = e.a + item, slot = w / OT2, ot = w - slot * OT2,
                     nt = ntok_s[slot];
           float v[TW];
-          int const row = drain_acc(tb, a, par, v); // both issuers' halves
+          int row;
+          if constexpr (RES::MEGA_W2_PACK) {
+            row = w2_logical_row(drain_ordered(tb, a, par, v));
+          } else {
+            row = drain_acc(tb, a, par, v);
+          }
           for (int i = 0; i < nt; i++) {
             int const e_ = start_s[slot] + i; // the slot's i-th routing entry
             int const t = tok_s[e_];
@@ -515,6 +778,10 @@ __device__ __forceinline__ void run_dynamic(G const &g,
             for (int k = 1; k < T; k++) {
               vt = (t == k) ? v[k] : vt;
             }
+#if defined(DSV41_MOE_MEGA_FINALIZE) && DSV41_MOE_MEGA_FINALIZE
+            // Mega's deferred finalize consumes BF16 GEMM2 rows.
+            vt = bf16r(vt);
+#endif
             racc[((size_t)t * K + kk_s[e_]) * LAT + ot * 128 + row] =
                 w_s[e_] * vt;
           }
@@ -525,20 +792,25 @@ __device__ __forceinline__ void run_dynamic(G const &g,
                   a = ACC_STAGES == 4 ? (wtt0 & 3) : acc_slot(wtt0),
                   par = (ACC_STAGES == 4 ? (wtt0 >> 2) : acc_round(wtt0)) & 1;
         float v[TW];
-        int const row = drain_acc(tb, a, par, v);
+        int const physical_row = RES::MEGA_ROUTE ? drain_ordered(tb, a, par, v)
+                                                 : drain_acc(tb, a, par, v);
+        int const store_row = RES::MEGA_W13_PACK ? w13_logical_row(physical_row)
+                                                 : physical_row;
         if constexpr (T == 1) {
           // B=1 decode fastpath: only one valid token column.
-          acc_s[row * TW] = v[0];
+          acc_s[store_row * TW] = v[0];
 #pragma unroll
           for (int t = 1; t < TW; t++) {
-            acc_s[row * TW + t] = 0.f;
+            acc_s[store_row * TW + t] = 0.f;
           }
         } else {
           for (int t = 0; t < TW; t++) { // TW columns; past T the MMA's pad, zero
-            acc_s[row * TW + t] = t < T ? v[t] : 0.f;
+            acc_s[store_row * TW + t] = t < T ? v[t] : 0.f;
           }
         }
         asm volatile("bar.sync 1, 128;" ::: "memory");
+        // Quantization keeps contiguous feature groups across warp lanes.
+        int const row = physical_row;
         if (row < 64) { // a warp's 32 lanes: one 32-feature group of h
           int const f = mt * 64 + row, kt2 = f >> 7, kb = (f >> 5) & 3;
           // 8 tokens at a time (the registers of 8; T = 8: once, t0 = 0)
@@ -546,10 +818,15 @@ __device__ __forceinline__ void run_dynamic(G const &g,
             float h[8], am[8];
 #pragma unroll
             for (int t = 0; t < 8; t++) {
+#if defined(DSV41_MOE_MEGA_SWIGLU) && DSV41_MOE_MEGA_SWIGLU
+              h[t] = mega_swiglu(acc_s[row * TW + t0 + t],
+                                  acc_s[(64 + row) * TW + t0 + t], lim);
+#else
               float const gt = fminf(bf16r(acc_s[row * TW + t0 + t]), lim);
               float const up = fminf(
                   fmaxf(bf16r(acc_s[(64 + row) * TW + t0 + t]), -lim), lim);
               h[t] = bf16r(gt / (1.0f + expf(-gt)) * up);
+#endif
               am[t] = fabsf(h[t]);
             }
 #pragma unroll
@@ -560,19 +837,28 @@ __device__ __forceinline__ void run_dynamic(G const &g,
               }
 #pragma unroll
             for (int t = 0; t < 8; t++) {
-              int const ex = xq_exponent(am[t]), tt = t0 + t;
+              int const tt = t0 + t;
               if (tt >= T) { // T < 8: the group's pad rows (nothing to write)
                 continue;
               }
+#if defined(DSV41_MOE_MEGA_SWIGLU) && DSV41_MOE_MEGA_SWIGLU
+              uint32_t const sf = mega_swiglu_scale(am[t]);
+              float const inv = __uint_as_float(sf == 254u ? 0x00400000u
+                                                          : (254u - sf) << 23);
+              float const scaled = __fmul_rn(h[t], inv);
+#else
+              int const ex = xq_exponent(am[t]);
+              uint32_t const sf = (uint32_t)(ex + 127);
+              float const scaled = h[t] * __uint_as_float((uint32_t)(127 - ex) << 23);
+#endif
               buf_at<uint8_t>(g, RES::HQ)[((size_t)slot * T + tt) * IRP + f] =
-                  cvt_e4m3_nv(h[t] *
-                              __uint_as_float((uint32_t)(127 - ex) << 23));
+                  cvt_e4m3_nv(scaled);
               if (lane == 0) { // row tt of the chunk: byte 16 (tt % 32) + 4 (tt
                                // / 32) + kb
                 buf_at<uint8_t>(
                     g, RES::HSF)[((size_t)slot * KT2 + kt2) * SF_CHUNK +
                                  (tt % 32) * 16 + 4 * (tt / 32) + kb] =
-                    (uint8_t)(ex + 127);
+                    (uint8_t)sf;
               }
             }
           };
@@ -611,6 +897,9 @@ __device__ __forceinline__ void phase_switch(unsigned long long const *pairs,
                                              int &gi1) {
   constexpr int KT_LAT = RES::KT_LAT, OFF_ZQ_SF = Smem<RES>::OFF_ZQ_SF;
   int const warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  // The phase before may still have ring work in flight, and ring_reinit
+  // invalidates these barriers: every thread reaches this point first.
+  __syncthreads();
   if (threadIdx.x == 0) {
     ring_reinit(false);
   }
@@ -627,7 +916,7 @@ __device__ __forceinline__ void phase_switch(unsigned long long const *pairs,
   // Bit-exact: it moves a wait, it does not change a value.
   if (warp >= 2 && warp <= 5) {
     for (int i = threadIdx.x - 64; i < RES::NPAIR; i += 128) {
-      table_poll<RES>(pairs, i);
+      poll_route_pair<RES>(pairs, i);
     }
   }
 #endif
@@ -642,7 +931,7 @@ __device__ __forceinline__ void phase_switch(unsigned long long const *pairs,
 #if !SWIGLU_SWITCH_POLL_EARLY
   if (warp >= 2 && warp <= 5) { // one pair per epilogue thread (more: in turn)
     for (int i = threadIdx.x - 64; i < RES::NPAIR; i += 128) {
-      table_poll<RES>(pairs, i);
+      poll_route_pair<RES>(pairs, i);
     }
   }
 #endif
@@ -657,7 +946,7 @@ __device__ __forceinline__ void phase_switch(unsigned long long const *pairs,
 // w13 x2, w13 scales, x2, w2, w2 x2, w2 scales, x2, x_q, x_q x2 K tiles, x_q's
 // scale chunks, h_q x2 K tiles, h_q's scales, h_q one K tile, h_q's scales x2),
 // its counter, the sizes: NE and K from topk_route's params (PAIRS), LAT from
-// act_quant's (XQ), I and L its own params
+// act_quant's (XQ), I, clamp bits, and optional W2 layout in its own params
 template <class SELF,
           class PARAMS,
           class BUF_SLOTS,
@@ -686,12 +975,13 @@ using SwigluSlotsOf = swiglu_moe::Slots<slot_at<BUF_SLOTS, 0>(),
                                         PAIRS::v[1],
                                         XQ::v[0],
                                         PARAMS::v[0],
-                                        PARAMS::v[1]>;
+                                        PARAMS::v[1],
+                                        param_or0<PARAMS, 2>() != 0>;
 
 // swiglu_moe_experts task (one per SM, task x on SM x): wait for x_q (its
 // node's counter: all of act_quant's tasks), phase switch, routing table, then
 // the queue -> the routed rows [T][K][LAT] in the node's output buffer; its
-// counter counts the SMs done. PARAMS {I, L as fp32 bits}
+// counter counts the SMs done. PARAMS {I, clamp as fp32 bits[, W2 layout]}
 template <class SELF,
           class PARAMS,
           class BUF_SLOTS,
@@ -706,7 +996,7 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
   static_assert(SELF::buf >= 0 && SELF::counter >= 0 && PAIRS::buf >= 0 &&
                     param_or0<PAIRS, 6>() == 1,
                 "swiglu_moe_experts: its output rows, its counter, the pairs "
-                "of topk_route's DeepSeek-V4 gate (sorted by expert id)");
+                "of topk_route's DeepSeek-V4 gate");
   static_assert(XQ::buf >= 0 && exchange_bytes[XQ::buf] == 0 &&
                     XQ::counter >= 0,
                 "swiglu_moe_experts: x_q, act_quant's node buffer");
@@ -723,6 +1013,9 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
   }
   for (int i = threadIdx.x; i < RES::NE; i += 256) {
     RES::cnt_e()[i] = 0;
+  }
+  if constexpr (RES::MEGA_ROUTE) {
+    if (threadIdx.x < RES::NE / 32) RES::present()[threadIdx.x] = 0u;
   }
   if (threadIdx.x == 0) { // x_q: all act_quant tasks (acquire)
     cnt_wait(g.cnt + XQ::counter, XQ::x * XQ::y * XQ::z);
@@ -758,17 +1051,14 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
   if (threadIdx.x == 0) {
     g.stamps[sm_id * NSTAMP + STAMP_TASK0] = gtime();
   }
-  if (!L.ring_relaid) {
-    swiglu_moe::phase_switch<RES>(
-        buf_at<unsigned long long const>(g, PAIRS::buf),
-        maps,
-        L.base,
-        L.tb,
-        L.gl,
-        L.gi0,
-        L.gi1);
-    L.ring_relaid = true;
-  }
+  // Always: this establishes the ring, the stage counters (gl / gi0 / gi1) and
+  // loads the routing pairs and x_q's scales. It is a CTA-wide step (it
+  // contains a barrier), so a per-thread "already re-laid" flag must not guard
+  // it: a warp that skipped it kept the previous ring user's stage counter, and
+  // the two loaders then armed one ring slot for different stages.
+  swiglu_moe::phase_switch<RES>(
+      buf_at<unsigned long long const>(g, PAIRS::buf), maps, L.base, L.tb, L.gl, L.gi0, L.gi1);
+  L.ring_relaid = true;
 #if defined(STATIC_SWIGLU_PHASE) && STATIC_SWIGLU_PHASE
   if (threadIdx.x == 0) ph[2] = gtime(); // phase switch done
 #endif
@@ -783,33 +1073,47 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
 #if defined(DSV41_MOE_BALANCED_EP) && DSV41_MOE_BALANCED_EP
   static_assert(GPUS == 8 && RES::NPAIR == 6 && RES::K == 6 && RES::I == 576,
                 "balanced EP expects B=1, TP8 world, TP4 expert weights and top-6 routing");
-  // topk_route sorts by global expert ID. Both 4-rank groups hold all
-  // experts; deal alternate IDs to the two groups, keeping the original
-  // routed-row index so sum_store can keep the existing TP8 reduction.
+  // Deal ascending expert IDs to alternating groups; retain the router's k.
   int const group = g.rank / 4;
-  if (threadIdx.x < 3) {
-    int const slot = threadIdx.x, k = 2 * slot + group;
-    RES::eid()[slot] = RES::sel()[k];
-    RES::ntok()[slot] = 1;
-    RES::start()[slot] = slot;
-    RES::tok()[slot] = 0;
-    RES::wt()[slot] = RES::wsel()[k];
-    RES::kk()[slot] = k;
-  }
-  if (threadIdx.x == 0) {
-    s_ints[1] = 3;
+  __shared__ int pair_of_id_rank[RES::K];
+  if constexpr (RES::MEGA_ROUTE) {
+    swiglu_moe::build_route_record<RES>(group);
+    if (threadIdx.x < RES::K) {
+      int const k = threadIdx.x;
+      int ordinal = 0;
+#pragma unroll
+      for (int j = 0; j < RES::K; ++j) ordinal += RES::sel()[j] < RES::sel()[k];
+      pair_of_id_rank[ordinal] = k;
+    }
+    __syncthreads();
+  } else {
+    if (threadIdx.x < 3) {
+      int const slot = threadIdx.x, k = 2 * slot + group;
+      RES::eid()[slot] = RES::sel()[k];
+      RES::ntok()[slot] = 1;
+      RES::start()[slot] = slot;
+      RES::tok()[slot] = 0;
+      RES::wt()[slot] = RES::wsel()[k];
+      RES::kk()[slot] = k;
+    }
+    if (threadIdx.x == 0) s_ints[1] = 3;
   }
   // Publish zeros for the three remote rows on every replay, including
   // the MOE_ROWS_POLL variant. Each CTA owns a disjoint range of columns.
   auto *const rows = reinterpret_cast<float4 *>(buf_at<float>(g, SELF::buf));
   constexpr int VEC = RES::LAT / 4;
   for (int i = sm_id * blockDim.x + threadIdx.x; i < 3 * VEC; i += NSM * blockDim.x) {
-    int const k = 2 * (i / VEC) + (group ^ 1);
+    int const ordinal = 2 * (i / VEC) + (group ^ 1);
+    int const k = RES::MEGA_ROUTE ? pair_of_id_rank[ordinal] : ordinal;
     rows[k * VEC + i % VEC] = make_float4(0.f, 0.f, 0.f, 0.f);
   }
   __syncthreads();
 #else
-  build_table<RES>();
+  if constexpr (RES::MEGA_ROUTE) {
+    swiglu_moe::build_route_record<RES>(-1);
+  } else {
+    build_table<RES>();
+  }
 #endif
 #if defined(STATIC_SWIGLU_PHASE) && STATIC_SWIGLU_PHASE
   if (threadIdx.x == 0) ph[3] = gtime(); // table built

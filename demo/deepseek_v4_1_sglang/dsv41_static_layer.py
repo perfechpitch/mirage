@@ -199,6 +199,20 @@ def _build_shared(build, *args, **kw):
     return sk, bufs, info, None
 
 
+def _fresh_buffer(nbytes: int, reset: int, dev):
+    """A new buffer holding the declaration's reset pattern: one byte repeated, or the 16-bit Lamport mailbox
+    sentinel 0x8000 (little-endian bytes 00 80; host.cuh fill_buf_reset, cuMemsetD16Async)."""
+    if reset == 0x8000:
+        buf = torch.empty(nbytes, dtype=torch.uint8, device=dev)
+        buf[0::2] = 0x00
+        buf[1::2] = 0x80
+        return buf
+    if reset > 0:
+        return torch.full((nbytes,), reset, dtype=torch.uint8, device=dev)
+    return torch.zeros(nbytes, dtype=torch.uint8, device=dev)
+
+
+
 def _exchange_region(nbytes: int, dev, group):
     """nbytes of torch symmetric memory over the process group, zero-filled (as SGLang's custom_all_reduce_v2 allocates its
     push buffers): (the tensor, its rendezvous handle, the multicast address)."""
@@ -245,7 +259,11 @@ def _routed_weights(read, layer, tp, rank, dev):
         # Both EP groups store all experts, with identical TP4 shard layouts.
         # The selected experts are dealt between groups in the CUDA task.
         tp, rank = 4, rank % 4
-    return moe_weights.routed_tensors(read, layer, tp, [rank], dev)[0]
+    return moe_weights.routed_tensors(
+        read, layer, tp, [rank], dev,
+        mega_w13_pack=moe_weights.mega_w13_pack_enabled(flags),
+        mega_w2_pack=moe_weights.mega_w2_pack_enabled(flags),
+    )[0]
 
 
 class PrefetchedWeights:
@@ -475,6 +493,8 @@ class Sources:
             if self.kv is None:
                 raise RuntimeError(f"layer {layer}: its KV source layer is not static (replace the group together)")
             out["compress_cache"] = self.kv["compress_cache"]
+            if "compress_cache_data" in self.kv:
+                out["compress_cache_data"] = self.kv["compress_cache_data"]
         if variant == "reuse":
             if self.index is None:
                 raise RuntimeError(f"layer {layer}: its top-k source layer is not static")
@@ -503,6 +523,19 @@ class StepTables:
         z = lambda *shape, dt=torch.int32: torch.zeros(*shape, dtype=dt, device=dev)
         self.t = {"positions": z(T), "window_rows": z(T, attn_demo.W), "window_loc": z(T), "req_slots": z(T, dt=torch.int64)}
         self.pages = {r: z(T, cap // 128) for r, cap in caps.items()}   # by compress ratio, entries of 128 rows
+        self.compress_lengths = {r: z(T) for r in caps} if attn_demo.mega_dsm_enabled() else {}
+        if attn_demo.mega_dsm_enabled():
+            self.t["window_lengths"] = z(T)
+
+    def _fill_lengths(self, core, n):
+        if "window_lengths" not in self.t:
+            return
+        wlen = self.t["window_lengths"]
+        wlen[:n].copy_(core.swa_topk_lengths.reshape(-1)[:n])
+        wlen[n:].zero_()
+        for ratio, length in self.compress_lengths.items():
+            length[:n].copy_(((self.t["positions"][:n] + 1) // ratio).clamp(0, attn_demo.NC))
+            length[n:].zero_()
 
     def fill(self, core, positions, req_pool_indices, n: int = T):
         """SGLang's metadata core (DSV4AttnMetadata) of this step of n <= T rows (n < T, DSV41_STATIC_ROWS: rows n .. T - 1
@@ -512,6 +545,7 @@ class StepTables:
             sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
             import fill_tables
             fill_tables.fill(self, core, positions, req_pool_indices, T, n)
+            self._fill_lengths(core, n)
             if os.environ.get("DSV41_FILL_CHECK", "0") != "0" and not torch.cuda.is_current_stream_capturing():
                 got = {k: v.clone() for k, v in self.t.items()}
                 gp = {r: p.clone() for r, p in self.pages.items()}
@@ -541,6 +575,7 @@ class StepTables:
             e = (pt[:, :, None] * 2 + torch.arange(2, device=pt.device, dtype=torch.int32)).flatten(1) if r == 1 else pt
             m = min(e.shape[1], pages.shape[1])
             pages[:, :m].copy_(e[:, :m])
+        self._fill_lengths(core, n)
 
 
 def _launch(layer) -> None:
@@ -631,6 +666,8 @@ class StaticAttn(MhcMixin):
             w.update(shared)
             if "compress_pages" in w:
                 w["compress_pages"] = tables.pages[ratio]
+            if "compress_lengths" in w:
+                w["compress_lengths"] = tables.compress_lengths[ratio]
         if mhc or stats:
             w.update(mhc_tensors(reader(ckpt), layer, "attn", f"layers.{layer}.ffn_norm.weight" if mhc else None, dev, stats,
                                  sw))
@@ -707,6 +744,8 @@ class StaticAttn(MhcMixin):
     def bind_pools(self, pool):
         """The caches are SGLang's: its pools' rows have the kernels' bytes and stride (the module comment)."""
         L, v = self.layer, self.variant
+        if attn_demo.mega_dsm_enabled():
+            raise ValueError("DSV41_SA_MEGA_DSM requires Mirage V4 584-byte pages; use the native KV state path")
         assert pool.kv_layout.value == "v41_new", f"{pool.kv_layout}: run SGLang with SGLANG_DSV4_KV_LAYOUT=v41_new"
         self._rb("window_cache", pool.get_swa_raw_buffer(L).data_ptr())
         if v != "swa":
@@ -729,6 +768,7 @@ class StaticAttn(MhcMixin):
             self.w["x"].copy_(xs[:, i])
             self.w["positions"].copy_(ps[:, i])
             attn_demo.window_tables(self.w)
+            attn_demo.compress_lengths(self.w, self.ratio)
             self._launch()
         self.filled += L
 
@@ -754,6 +794,7 @@ class StaticAttn(MhcMixin):
                 # per-layer call writes the same 132 values 40 times: measured 105 us of host time each).
                 self.w["positions"].copy_(positions.view(-1))
                 attn_demo.window_tables(self.w)
+                attn_demo.compress_lengths(self.w, self.ratio)
         if R is not None:
             self.bind_streams(R)
         if emb is not None:   # (DSV41_ENGRAM=2) the next layer's n-gram rows, [T, 6144] bf16 (SGLang's gather)
@@ -1318,7 +1359,8 @@ def _balance(per_sm: list, tasks: list, nodes: list, groups: list, num_sms: int,
         return False
     # HOIST-only path (BALANCE=0, HOIST set): skip cross-SM moves, still run the in-SM hoist below.
     move_allow = MOVE if BALANCE else ()
-    pinned = {n.graph_idx for n in nodes if n.info["one_task_per_sm"]}
+    pinned = {n.graph_idx for n in nodes if n.info["one_task_per_sm"] or compiler.wo_a_cluster_requested(n)
+              or n.info.get("cluster_rank_axes")}
     # EVERY GPU's task graph: the plan's lists are shared by the ranks, but a rows_split_over_gpus node's deps are not
     # (GPU 0 waits for its own part, GPU 5 for another), so a move legal on GPU 0's graph can be a circle on GPU 5's --
     # measured on L3: accepted by GPU 0's check, 424 of 579 tasks in a circle by the compiler's per-GPU one.
@@ -1593,6 +1635,7 @@ class StaticFusedLayer:
         mpk._floor("maps", 96)            # (config.cuh's 32 is one sublayer's)
         mpk._floor("counter_lines", 48)   # (config.cuh's 16 is one sublayer's)
         mpk.moe_rows_poll = "-DMOE_ROWS_POLL" in sm.flags
+        w2_pack = moe_weights.mega_w2_pack_enabled(sm.flags)
         captured = {}
         # the attention's graph, with the flags its own build chose (IS_TCGEN05, I1C_*, SA_DRY): the fused layer must run
         # the same arithmetic, and a flag that changes a task body changes the bits
@@ -1620,7 +1663,8 @@ class StaticFusedLayer:
         os.environ["HC_DRY"] = os.environ.get("HC_DRY_MOE", "1")
         mpk.max_bufs = 96                 # (dsv41_mhc_nodes lowered it to the slots in use: the second sublayer needs it back)
         with _Scoped(mpk, "m.", captured):
-            moe_demo.build_graph(mpk, sm.w, bind=lambda k, t: x_out if k == "x" else (a_streams if k == "streams" else None))
+            moe_demo.build_graph(mpk, sm.w, bind=lambda k, t: x_out if k == "x" else (a_streams if k == "streams" else None),
+                                 mega_w2_pack=w2_pack)
         # PRODUCER_ALIAS stays until this layer is compiled: the compiler resolves each node's producers then
         # (compiler.gpu_tasks), so clearing it here leaves the MoE's act_quant reading x_out with no producer -- no
         # counter wait, and it takes whatever the previous launch left (measured: that task's dependency list came out
@@ -1687,7 +1731,8 @@ class StaticFusedLayer:
                     _t = compiler.gpu_tasks(mpk, nodes, _g, tp)
                     compiler.add_dependencies(_t)
                     _ft.append(_t)
-                per_sm = _balance(per_sm, _ft, nodes, compiler.concurrent_groups(_ft[0], nodes), sms,
+                per_sm = _balance(per_sm, _ft, nodes,
+                                  compiler.concurrent_groups(_ft[0], nodes, proposed_clusters=True), sms,
                                   f"fused{self.layer}")
             except Exception as e:                       # noqa: BLE001 (a bad plan must not kill the demon)
                 import traceback
@@ -1712,6 +1757,21 @@ class StaticFusedLayer:
             plan["lists"] = plain_lists
             paths, self.info = compiler.compile_plan(mpk, plan, os.path.join(self.out, "schedules"),
                                                      validate_grids=False)
+        # The fused graph's cluster contract comes from whichever node asks for the widest cluster: wo_a's split-K
+        # epilogue (8), native wo_b's 2x4 rank map (8), or hc_post_combine's data ranks (8). When all three are off
+        # the contract is the 2-CTA wo_b/window/hcp pair, and a 2-CTA launch can hold every SM on the device.
+        _eights = (os.environ.get("DSV41_WOA_CLUSTER", "1") != "0"
+                   or os.environ.get("DSV41_WOB_CLUSTER", "1") not in ("0", "")
+                   or os.environ.get("DSV41_ATTN_HCP_CLUSTER", "1") != "0")
+        # With the three reductions off nothing asks for a cluster at all: the 2-CTA window group is already on its
+        # global-memory path under MEGA_FUSE_CHAIN (2-CTA barriers cannot share an 8-CTA launch contract), so the
+        # plan settles at width 1, a plain launch. The invariant is only that no 8-CTA cluster is launched.
+        _ok = self.info["cluster_size"] == 8 if _eights else self.info["cluster_size"] != 8
+        if (attn_demo.mega_dsm_enabled() or os.environ.get("DSV41_MEGA_FUSE_CHAIN", "0") == "1") and not _ok:
+            raise RuntimeError(f"Mega FUSE layer {self.layer} selected cluster width "
+                               f"{self.info['cluster_size']}, the plan needs "
+                               f"{'8' if _eights else 'no 8-CTA cluster'} "
+                               f"(wo_a/wo_b/hcp clusters {'on' if _eights else 'off'})")
         # ---- the buffers, from the kernel's OWN declaration --------------------------------------------------------
         # The generated layer.cu names every buffer of every GPU ("buf.N", "<kind> <name> <bytes> <reset> <by_reader>").
         # A fused graph gets two buffer slots under one tensor name more readily than one sublayer does (a GEMM's
@@ -1719,8 +1779,12 @@ class StaticFusedLayer:
         # the wrong size -- and its init memsets that size into it. The declaration is what the kernel will do.
         os.makedirs(os.path.join(self.out, "build"), exist_ok=True)
         cu = os.path.join(self.out, "build", "layer.cu")
+        schedules = []
+        for path in paths:
+            with open(path) as f:
+                schedules.append(json.load(f))
         with open(cu, "w") as f:
-            f.write(generate_code(mpk, [json.load(open(p)) for p in paths], False))
+            f.write(generate_code(mpk, schedules, False))
         decl, kinds = {}, {}
         fill = {}                     # the declaration's reset BYTE: what the harness memsets into a new buffer
         for m in re.finditer(r'"buf\.\d+", "(out|tensor|exchange|scratch) ([^" ]+) (\d+) (-?\d+)', open(cu).read()):
@@ -1754,8 +1818,7 @@ class StaticFusedLayer:
             # zeroed fresh buffer therefore feeds a PARTIAL sum of squares (measured at L1: the MoE's post normalised
             # with a 1-ulp-different rsqrt, parts 1..3 of 4, x_out 88% equal, and L2 diverged behind it). The
             # declaration's own reset byte is what the two-kernel fills use -- use it here too.
-            fresh[nm] = (torch.full((nbytes,), fill[nm], dtype=torch.uint8, device=dev) if fill.get(nm, 0) > 0
-                         else torch.zeros(nbytes, dtype=torch.uint8, device=dev))
+            fresh[nm] = _fresh_buffer(nbytes, fill.get(nm, 0), dev)
         missing = sorted(set(decl) - set(self.w) - set(fresh))
         assert not missing, f"fused L{self.layer}: buffers the declaration names but nothing provides: {missing}"
         self.bufs = [fresh]
@@ -1779,7 +1842,11 @@ class StaticFusedLayer:
             flags = [f for f in flags if f not in ("-DHCP_FAST_END", "-DHCP_FAST_REARM")]
             flags += ["-DSTATIC_X_FLAG", "-DSTATIC_NO_START_BARRIER"]
         self.flags = flags
-        self.per_sm = per_sm                  # (task attribution: per SM, the (graph_idx, pos) its list runs)
+        # Cluster placement and balance can reorder queues after the fused plan is assembled.
+        schedule = schedules[rank]
+        tasks = schedule["all_tasks"]
+        self.per_sm = [[(tasks[t]["node"], tuple(tasks[t]["pos"])) for t in queue]
+                       for queue in schedule["worker_task_queues"]]
         self.node_names = {n.graph_idx: n.name for n in nodes}
         _ex = exchange_pool.take(mpk.exchange_region_bytes())
         self.exchange_view = exchange_pool.last_view
@@ -1851,6 +1918,7 @@ class StaticFusedLayer:
             # rebound on that tensor, so there is nothing to copy here -- StaticAttn.run's own branch
             sa.w["positions"].copy_(positions.view(-1))
             attn_demo.window_tables(sa.w)
+            attn_demo.compress_lengths(sa.w, sa.ratio)
         if sa.w.get("positions") is not None:
             self._rb("a.positions", sa.w["positions"].data_ptr())
         if _ht:
@@ -1906,6 +1974,7 @@ class StaticFusedPostMoE:
         mpk._floor("maps", 96)
         mpk._floor("counter_lines", 48)
         mpk.moe_rows_poll = "-DMOE_ROWS_POLL" in sm.flags
+        w2_pack = moe_weights.mega_w2_pack_enabled(sm.flags)
         captured = {}
         os.environ["HC_DRY"] = os.environ.get("HC_DRY_ATTN", "0")
         with _Scoped(mpk, "p.", captured):
@@ -1915,7 +1984,8 @@ class StaticFusedPostMoE:
         os.environ["HC_DRY"] = os.environ.get("HC_DRY_MOE", "1")
         mpk.max_bufs = 96
         with _Scoped(mpk, "m.", captured):
-            moe_demo.build_graph(mpk, sm.w, bind=lambda k, t: x_out if k == "x" else (p_streams if k == "streams" else None))
+            moe_demo.build_graph(mpk, sm.w, bind=lambda k, t: x_out if k == "x" else (p_streams if k == "streams" else None),
+                                 mega_w2_pack=w2_pack)
         for k in ("bufs", "maps", "counter_lines"):
             mpk.__dict__.pop("_floor_" + k, None)
         mpk.max_bufs, mpk.max_maps = len(mpk._bufs), len(mpk._maps)
@@ -1960,8 +2030,7 @@ class StaticFusedPostMoE:
                 continue
             if nm in self.w and nb(self.w[nm]) == nbytes:
                 continue
-            fresh[nm] = (torch.full((nbytes,), fill[nm], dtype=torch.uint8, device=dev) if fill.get(nm, 0) > 0
-                         else torch.zeros(nbytes, dtype=torch.uint8, device=dev))
+            fresh[nm] = _fresh_buffer(nbytes, fill.get(nm, 0), dev)
         missing = sorted(set(decl) - set(self.w) - set(fresh))
         assert not missing, f"postmoe L{self.layer}: missing buffers {missing}"
         self.bufs = [fresh]

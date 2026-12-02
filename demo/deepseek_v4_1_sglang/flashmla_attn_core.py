@@ -19,8 +19,12 @@ WLEN = 128
 
 
 class FlashMlaWoA:
-    def __init__(self, device: torch.device, max_pos: int = 65536):
+    def __init__(self, device: torch.device, max_pos: int = 65536, mega_swapab: bool = False):
         self.device = device
+        self._swapab = None
+        if mega_swapab:
+            from sgl_nvidia_mega.deepseek_v41.sm103.attention.swapab import swapab_attention
+            self._swapab = swapab_attention
         self.meta = FlashMLASchedMeta()
         self.scale = D ** -0.5
         self.q = torch.zeros(1, 1, H_PAD, D, dtype=torch.bfloat16, device=device)
@@ -57,6 +61,13 @@ class FlashMlaWoA:
         self._include_oq = False
         self._oq = None
         self._tactic = None
+        self._einsum_rope = None
+        self._compressed = None
+
+    def enable_stock_einsum(self):
+        from sglang.kernels.ops.attention.dsv4 import fused_rope_inplace
+        self._einsum_rope = fused_rope_inplace
+        self._freqs_complex = torch.view_as_complex(self.freqs.view(-1, RD // 2, 2))
 
     def _wa(self):
         if self._WA is None:
@@ -121,6 +132,68 @@ class FlashMlaWoA:
         self.topk_length.fill_(n)
         self._idx_ptr, self._idx_n = wr.data_ptr(), n
 
+    def bind_compressed(self, cache, indices, pages):
+        # Keep live references: the preceding static kernel can update both the
+        # compressed row and the selected indices during each graph replay.
+        if cache.shape[-1] == 584:
+            assert self._swapab is not None
+            # The fixed-position harness owns a compact pool whose page table is
+            # identity. Keep the live top-k tensor, including its -1 padding.
+            page_ids = pages.view(-1)
+            assert torch.equal(page_ids, torch.arange(page_ids.numel(), device=pages.device, dtype=pages.dtype))
+            self._compressed = (cache.view(-1, 128, 1, 584), None, None)
+            self.extra_indices = indices.view(1, 1, -1)
+            self.extra_topk = torch.full((1,), indices.numel(), device=self.device, dtype=torch.int32)
+            return
+        self._compressed = (cache.view(-1, 288), indices.view(-1), pages.view(-1))
+        n = indices.numel()
+        assert n % 128 == 0, n
+        self._extra_slots = torch.arange(n, device=self.device, dtype=torch.int32).view(1, 1, n)
+        self.extra_indices = torch.empty_like(self._extra_slots)
+        self.extra_topk = torch.full((1,), n, device=self.device, dtype=torch.int32)
+        self._fp4_values = torch.tensor([0., .5, 1., 1.5, 2., 3., 4., 6.,
+                                         0., -.5, -1., -1.5, -2., -3., -4., -6.], device=self.device)
+
+    def _pack_compressed(self):
+        cache, selected, pages = self._compressed
+        # Gather selected FP4 rows and convert only these to FlashMLA's FP8 KV.
+        # This bridge is included in timed replay; it is not Mega's native pager.
+        logical = selected.clamp_min(0).long()
+        row = pages[logical // 128].long() * 128 + logical % 128
+        raw = torch.where(selected[:, None] >= 0, cache[row], 0)
+        packed = raw[:, :256]
+        codes = torch.stack((packed & 15, packed >> 4), dim=-1).reshape(-1, 32, 16).long()
+        scale = raw[:, 256:].contiguous().view(torch.float8_e4m3fn).float()
+        kv = (self._fp4_values[codes] * scale[..., None]).reshape(-1, 16, 32)
+        self.extra_indices.copy_(torch.where(selected.view_as(self.extra_indices) >= 0, self._extra_slots, -1))
+        if self._swapab is not None:
+            return self._pack_mega_kv(kv.reshape(-1, D))
+        exp = torch.ceil(torch.log2(kv.abs().amax(-1).clamp_min(1e-4) / 448.0))
+        data = (kv * torch.exp2(-exp)[..., None]).clamp(-448, 448).to(torch.float8_e4m3fn)
+        return torch.cat((data.view(torch.uint8).reshape(-1, 512), (exp + 127).to(torch.uint8)),
+                         dim=-1).view(-1, 128, 1, 528)
+
+    @staticmethod
+    def _pack_mega_kv(kv):
+        # Mega V4 pages store all data rows first, then all scale rows.
+        nope = kv[:, :448].reshape(-1, 7, 64)
+        exp = torch.ceil(torch.log2(nope.abs().amax(-1).clamp_min(1e-4) / 448.0))
+        fp8 = (nope * torch.exp2(-exp)[..., None]).clamp(-448, 448).to(torch.float8_e4m3fn)
+        rope = kv[:, 448:].to(torch.bfloat16).contiguous().view(torch.uint8)
+        data = torch.cat((fp8.view(torch.uint8).reshape(-1, 448), rope), dim=-1)
+        scales = torch.nn.functional.pad((exp + 127).to(torch.uint8), (0, 1))
+        return torch.cat((data.reshape(-1, 128 * 576), scales.reshape(-1, 128 * 8)), dim=-1).view(-1, 128, 1, 584)
+
+    def _mega_window(self, cache):
+        # Mirage's 528-byte SWA rows are packed per token, not per page.
+        raw = cache.view(-1, 528)
+        codes = raw[:, :512].contiguous().view(torch.float8_e4m3fn).float()
+        scales = torch.exp2(raw[:, 512:].float() - 127)
+        kv = (codes.reshape(-1, 16, 32) * scales[..., None]).reshape(-1, D)
+        if kv.shape[0] % 128:
+            kv = torch.nn.functional.pad(kv, (0, 0, 0, -kv.shape[0] % 128))
+        return self._pack_mega_kv(kv)
+
     def _prep_q(self):
         """In-place wq_b sum + RoPE + pad into self.q/self.sink. No new allocations.
         self._fr must already hold freqs[position] (baked when position is set; constant in e2e)."""
@@ -154,17 +227,44 @@ class FlashMlaWoA:
             tile_scheduler_metadata=self.meta, softmax_scale=self.scale, causal=False,
             is_fp8_kvcache=True, indices=self.indices, attn_sink=self.sink,
             topk_length=self.topk_length, use_legacy=False)
+        if self._compressed is not None:
+            extra_k_cache = self._compressed[0] if self._compressed[1] is None else self._pack_compressed()
         if extra_k_cache is not None and self.extra_indices is not None:
             kw["extra_k_cache"] = extra_k_cache
             kw["extra_indices_in_kvcache"] = self.extra_indices
             kw["extra_topk_length"] = self.extra_topk
-        o, _lse = flash_mla.flash_mla_with_kvcache(**kw)
-        self.x.copy_(o[0, 0, :H_LOCAL].reshape(1, 1, GROUP_K))
+        if self._swapab is None:
+            o, _lse = flash_mla.flash_mla_with_kvcache(**kw)
+            live = o[0, 0, :H_LOCAL]
+        else:
+            live = self._swapab(
+                self.q[:, 0, :H_LOCAL],
+                k_cache.view(-1, 128, 1, 584) if k_cache.shape[-1] == 584 else self._mega_window(k_cache),
+                self.indices.view(1, -1), self.topk_length, self.sink[:H_LOCAL],
+                extra_kv=extra_k_cache,
+                extra_indices=self.extra_indices.view(1, -1) if extra_k_cache is not None else None,
+                extra_lengths=self.extra_topk if extra_k_cache is not None else None,
+                narrow_combine=True, cluster_merge=True,
+            ).view(H_LOCAL, D)
+        if self._einsum_rope is not None:
+            out = live.view(1, H_LOCAL, D)
+            self._einsum_rope(out[..., -RD:], None, self._freqs_complex,
+                              positions=self.positions, inverse=True)
+            y = torch.einsum("tgd,grd->tgr", out.view(1, 1, GROUP_K), self.weight).view(1, -1)
+            mx = self._mxfp8()
+            codes, scales = mx.quantize(y)
+            a_q = codes.view(torch.uint8) if codes.dtype == torch.float8_e4m3fn else codes
+            mx.linear(a_q, scales, self._w_q, self._w_s, out=self._out, tactic=self._tactic)
+            return codes, scales
         if self._include_oq:
-            self._oq.copy_(o[0, 0, :H_LOCAL].reshape(1, H_LOCAL * D).to(dtype=self._oq.dtype))
+            self._oq.copy_(live.view(1, GROUP_K))
             return None, None
+        x = live.view(1, 1, GROUP_K)
+        if self._swapab is None:
+            self.x.copy_(x)
+            x = self.x
         codes, scales = WA.fused_rope_wo_a(
-            self.x, self.weight, self.freqs, self.positions, early_trigger=False)
+            x, self.weight, self.freqs, self.positions, early_trigger=False)
         if self._include_wob and self._wob_in_graph:
             mx = self._mxfp8()
             a_q = codes.view(torch.uint8) if codes.dtype == torch.float8_e4m3fn else codes

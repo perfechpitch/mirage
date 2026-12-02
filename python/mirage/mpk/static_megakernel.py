@@ -143,7 +143,7 @@ class StaticMegakernel(PersistentKernel):
                   changeable_grid_dims: dict = None, rows_split_over_gpus: bool = False, one_task_per_sm: bool = False,
                   concurrent_along_axis: int = None, cluster_pair_params: list = None, out_buffer=None, exchange: bool = False,
                   counters: int = 0, buf_slots: tuple = (), map_slots: tuple = (), dry: bool = False,
-                  cost_inputs: tuple = ()):
+                  cost_inputs: tuple = (), cluster_rank_axes: tuple = ()):
         """Add one node, as MPK's layers do (customized + register_task), and keep for compiler.py what the graph does not hold:
           input_maps              input_maps[i] = which dimension of tensors[i] each grid axis cuts (MPK's input_map,
                                   TBGraph.new_input: (1, -1, -1) = grid x cuts dim 1); a task's slices follow from the input
@@ -163,6 +163,8 @@ class StaticMegakernel(PersistentKernel):
           cluster_pair_params     when such a group has 2 tasks, the compiler may put them on the 2 CTAs of one cluster (CTAs 2k,
                                   2k + 1; the kernel then launched in clusters of 2) and give the node these params (the task body
                                   that swaps through shared memory); compiler.compile_plan decides
+          cluster_rank_axes       ordered (grid axis, radix) pairs for an explicitly placed 8-CTA group;
+                                  the mixed-radix remainder is the CTA rank (compiler.cluster_group_rank)
           out_buffer              the node's output lives in a buffer slot (G::buf; StaticNode::buf): a function node -> (bytes,
                                   reset byte before each launch or -1, re-armed by its reader), evaluated with the node's grid
                                   when the layer is built (host_slot_args); its consumers read it through the slot. Re-armed by
@@ -203,6 +205,7 @@ class StaticMegakernel(PersistentKernel):
             name=name, input_maps=list(input_maps), changeable_grid_dims=dict(changeable_grid_dims or {}),
             rows_split_over_gpus=rows_split_over_gpus, gpu_split_blocks=grid_dim[0], one_task_per_sm=one_task_per_sm,
             concurrent_along_axis=concurrent_along_axis, cluster_pair_params=cluster_pair_params,
+            cluster_rank_axes=tuple(cluster_rank_axes),
             buf=buf, out_buffer=out_buffer, exchange=exchange, counter=counter, buf_slots=list(buf_slots), map_slots=list(map_slots),
             dry=dry,
             cost_inputs=list(cost_inputs))
@@ -384,6 +387,9 @@ class StaticMegakernel(PersistentKernel):
         skip_seq: tuple = None,   # (seq_lens [T] int32, L): in a launch where every token has seq_lens <= L, each task only
                                   # counts itself (its readers read nothing then, e.g. the indexer q of dsa_index_score skip_k)
         block_dim: tuple = (256, 1, 1),
+        output_mxfp8: bool = False,  # B=1: the last K part publishes the quantized output tile
+        inverse_rope: tuple = None,  # (positions, freqs), applied while staging the polled BF16 input
+        staged_rotated: bool = False,  # mode-6 attention completed; use its BF16 node buffer via TMA
     ):
         """Task (x, y) = weight rows [R x, R x + R) times K part y. Default grid: R = 128 rows, K in 1 part (polled: the fewest K
         parts with at most RING_STAGES K tiles per task); the compiler may change grid x to R = 64 rows (the kernel template has a
@@ -396,17 +402,25 @@ class StaticMegakernel(PersistentKernel):
         assert input.num_dims == 2 and weight.num_dims == 2 and weight.dim(1) == input.dim(1)
         assert output.num_dims == 2 and output.dim(1) == weight.dim(0) and weight.dim(0) % 128 == 0 and weight.dim(1) % 128 == 0
         mode, N, K, T, GPUS = COMBINE[combine], weight.dim(0), weight.dim(1), self._tokens(input.dim(0)), self.num_gpus
+        assert inverse_rope is None or (output_mxfp8 and input_polled and K == 4096)
+        assert not output_mxfp8 or (T == 1 and combine == "slots" and input_polled == (inverse_rope is not None)
+                                    and not rows_split_over_gpus and skip_seq is None)
+        if staged_rotated and not (output_mxfp8 and not input_polled and inverse_rope is None
+                                   and (GPUS, K, N) == (8, 4096, 1024)):
+            raise ValueError("staged rotated wo_a requires TP8 and clustered 1024 x 4096 BF16-to-MXFP8")
         self._dtypes("gemm_tile_layer", input=(input, bfloat16), weight=(weight, bfloat16),
-                     output=(output, {"add": int64, "store_bf16": bfloat16}.get(combine, float32)))
+                     output=(output, uint8 if output_mxfp8 else {"add": int64, "store_bf16": bfloat16}.get(combine, float32)))
         if input_polled:
             from .compiler import graph_nodes, producer_of
             p = producer_of(input, graph_nodes(self))
-            if p is None or p.info["buf"] < 0 or p.info["out_buffer"](p)[1] != 0xFF:
-                raise ValueError(f"gemm_tile_layer: a polled input must be a node's 0xFF-prefilled output buffer; it comes from "
+            ready = (inverse_rope is not None and p is not None and p.name == "sparse_attn"
+                     and len(p.params) > 9 and p.params[9] == 1)
+            if p is None or p.info["buf"] < 0 or (not ready and p.info["out_buffer"](p)[1] != 0xFF):
+                raise ValueError(f"gemm_tile_layer: a polled input needs a 0xFF-prefilled buffer or share-ready attention; it comes from "
                                  f"{p.name if p else 'the graph inputs'}")
             assert combine == "slots", "polled: the K parts in slots"
         assert skip_seq is None or (combine == "add" and not input_polled), "skip_seq: an \"add\" GEMM, not polled"
-        if combine == "slots" and input_polled:   # this GPU's rows only: [K parts][T][N / GPUS] fp32 (gemm_tile.cuh, run_gemm_tile)
+        if combine == "slots" and input_polled and inverse_rope is None:   # this GPU's rows only: [K parts][T][N / GPUS] fp32 (gemm_tile.cuh, run_gemm_tile)
             assert rows_split_over_gpus and N % (128 * GPUS) == 0, "polled: the rows split over the GPUs, whole 128-row blocks"
             out_buffer = lambda n: (n.grid[1] * T * (N // GPUS) * 4, 0xFF, True)
         elif combine == "slots":   # [K parts][T][N] fp32, 0xFF (the reader polls the slots and re-arms them)
@@ -425,19 +439,57 @@ class StaticMegakernel(PersistentKernel):
             changeable = {1: (128, 2, ring_stages(T))}
         else:
             parts = 1
-            # (the activation's box: the MMA's N rows = config.cuh TW; T < 8: 8, the rows past the tensor read as 0)
-            params, map_slots = [mode, K, N, 0], [self._gemm_map(weight, (128, 64)), self._gemm_map(input, (max(T, 8),))]
+            # The dedicated DSM stage writes the rotated BF16 activation to its node buffer.
+            from .compiler import graph_nodes, producer_of
+            p = producer_of(input, graph_nodes(self)) if os.environ.get("DSV41_SA_MEGA_DSM", "0") == "1" else None
+            dsm_input = p is not None and p.name == "sparse_attn" and p.params[8:9] == [6]
+            if staged_rotated and not (dsm_input and p.info["buf"] >= 0 and p.info["counter"] >= 0):
+                raise ValueError("staged rotated wo_a requires a mode-6 attention producer")
+            w_map = self._gemm_map(weight, (128, 64))
+            a_map = (self._map("bf16", ("b", p.info["buf"], 0), (T, K, max(T, 8))) if dsm_input
+                     else self._gemm_map(input, (max(T, 8),)))
+            params, map_slots = [mode, K, N, 0], [w_map, a_map]
             changeable = {"store": {}, "store_bf16": {0: (64, 1, 2)}}.get(combine, {0: (64, 1, 2), 1: (128, 2, None)})
+        buf_slots = []
+        mx_cluster = staged_rotated or (output_mxfp8 and os.environ.get("DSV41_WOA_CLUSTER", "0") == "1")
+        cluster_params = None
+        counters = {"slots": 0, "add": N // 128, "store": 1, "store_bf16": 1}[combine]
         if skip_seq is not None:
             self._dtypes("gemm_tile_layer", seq_lens=(skip_seq[0], int32))
             params = params + [skip_seq[1]]
+            buf_slots = [self._tensor_slot(skip_seq[0])]
+        if output_mxfp8:
+            params += [0, 1]
+            changeable = {1: (128, 2, ring_stages(T) if input_polled else None)}
+            counters = 1 + N // 128
+            stage_ready = staged_rotated or os.environ.get("DSV41_WOB_STAGE_READY", "0") == "1"
+            share_ready = inverse_rope is not None and os.environ.get("DSV41_WOA_SHARE_READY", "0") == "1"
+            params += [int(stage_ready), int(share_ready)]
+            if stage_ready:
+                counters += N // 128  # individual MXFP8 tile counters
+            out_buffer = lambda n: (zq_bytes(T, N), -1, False)
+            buf_slots = [] if staged_rotated else [self._scratch("woa_mx_parts", lambda n: n.grid[1] * N * 4)]
+            if mx_cluster:
+                assert (staged_rotated or share_ready) and stage_ready and GPUS == 8 and N == 1024
+                parts, changeable = 8, {}
+                if not staged_rotated:
+                    map_slots[1] = self._map("bf16", ("b", p.info["buf"], 0), (T, K, 8))
+                cluster_params = params + [2 if staged_rotated else 1]
+                if staged_rotated:
+                    params += [3]  # Invalid for execution: the compiler must select the clustered variant.
+        if inverse_rope is not None:
+            pos, freqs = inverse_rope
+            self._dtypes("gemm_tile_layer", positions=(pos, int32), freqs=(freqs, float32))
+            buf_slots += [self._tensor_slot(pos), self._tensor_slot(freqs)]
         self._add_node("gemm_tile", (N // 128, parts, 1), block_dim, [input, weight, output],
                        [(-1, 1, -1), (0, 1, -1), (1, -1, -1)], params,
                        # K: at least 2 tiles of 128 per task (the two MMA issuers take the stages in turn, runtime.cuh issue_job;
                        # with one stage issuer 1 has no MMA and its stale accumulator would be added)
                        changeable_grid_dims=changeable, rows_split_over_gpus=rows_split_over_gpus, out_buffer=out_buffer,
-                       counters={"slots": 0, "add": N // 128, "store": 1, "store_bf16": 1}[combine], map_slots=map_slots,
-                       buf_slots=[] if skip_seq is None else [self._tensor_slot(skip_seq[0])])
+                       concurrent_along_axis=1 if mx_cluster else None, cluster_pair_params=cluster_params,
+                       counters=counters, map_slots=map_slots, buf_slots=buf_slots)
+        if staged_rotated:
+            self._static_nodes[self.kn_graph.get_num_operators() - 1]["requires_cluster"] = True
 
     def scaled_gemm_tile_layer(
         self,
@@ -685,6 +737,7 @@ class StaticMegakernel(PersistentKernel):
         block_dim: tuple = (256, 1, 1),
         tap: DTensor = None,      # fused act_quant: a graph tensor that gets x_q in act_quant's layout (for the checks)
         publish: bool = False,    # output is the peer mailbox [num_gpus * T, N] bf16
+        warp_mxfp8: bool = False, # B=1 wo_b: fragment-packed weight, register MMA, same mailbox
     ):
         """Task (x, y) = weight rows [128 x, 128 x + 128) times K part y: DeepSeek-V4.1's fp8_gemm (e4m3 x e4m3, a weight scale per
         32 x 32 block and an activation scale per token and 32 columns, applied by the MMA; fp32 accumulation). Default grid: K in
@@ -708,7 +761,9 @@ class StaticMegakernel(PersistentKernel):
         # fused act_quant: x is a GEMM node's K parts in slots (fp32, wo_a's before wo_b; gemm_fp8_tile's, or gemm_tile's when
         # wo_a runs in bf16 -- §10 of FINDINGS_correctness.md, the same [K parts][T][N] fp32 layout and the same params[0]/[2]):
         # each task adds and quantizes its own K slice of x (tasks/gemm_fp8_tile.cuh fp8_fused_act) instead of an act_quant node
-        fused = p is not None and p.name in ("gemm_fp8_tile", "gemm_tile") and p.params[0] == COMBINE["slots"]
+        mx_epilogue = p is not None and p.name == "gemm_tile" and len(p.params) > 5 and p.params[5] == 1
+        fused = (p is not None and p.name in ("gemm_fp8_tile", "gemm_tile")
+                 and p.params[0] == COMBINE["slots"] and not mx_epilogue)
         self._dtypes("gemm_fp8_tile_layer", input=(input, float32 if fused else uint8), weight=(weight, uint8),
                      weight_scales=(weight_scales, uint8),
                      output=(output, bfloat16 if publish else int64 if combine == "add" else float32))
@@ -721,7 +776,7 @@ class StaticMegakernel(PersistentKernel):
         width = {"act_quant": lambda: p.params[0], "q_norm": lambda: p.params[0],
                  "sparse_attn": lambda: p.params[0] * p.params[1], "gemm_fp8_tile": lambda: p.params[2],
                  "gemm_tile": lambda: p.params[2]}   # bf16 wo_a's K parts: the same params[0]/[2] meanings
-        if p is None or p.name not in width or (p.name in ("gemm_fp8_tile", "gemm_tile") and not fused) or width[p.name]() != KA:
+        if p is None or p.name not in width or (p.name in ("gemm_fp8_tile", "gemm_tile") and not (fused or mx_epilogue)) or width[p.name]() != KA:
             raise ValueError(f"gemm_fp8_tile_layer: x_q must be an act_quant, q_norm or sparse_attn node's output of width {KA}, "
                              f"or a gemm_fp8_tile node's K parts in slots; it comes from {p.name if p else 'the graph inputs'}")
         assert tap is None or (fused and tap.num_dims == 1 and tap.dim(0) == zq_bytes(T, KA)), \
@@ -745,9 +800,14 @@ class StaticMegakernel(PersistentKernel):
             assert GPUS == 8 and T == 1 and combine == "slots"
             assert output.dim(0) == GPUS * T, "mailbox output: [num_gpus * T, N] bf16"
             out_buffer = lambda n: (GPUS * T * N * 2, 0xFF, True)   # re-armed by hc_post_combine
-        map_slots = [self._map("w8kt", ("t", weight), (K, N, 2)), self._map("sf", ("t", weight_scales), ((N // 128) * (K // 128), 2))]
-        if not fused:
-            map_slots += [self._map("act8kt", ("t", input), (KA, T, 2)), self._map("sf", ("b", p.info["buf"], T * KA), (KA // 128, 2))]
+        if warp_mxfp8:
+            assert publish and not fused and groups == 1 and (p.name == "act_quant" or mx_epilogue) and tap is None
+            # Graph dimensions stay logical; the device reads fragment-packed weight bytes.
+            map_slots = []
+        else:
+            map_slots = [self._map("w8kt", ("t", weight), (K, N, 2)), self._map("sf", ("t", weight_scales), ((N // 128) * (K // 128), 2))]
+            if not fused:
+                map_slots += [self._map("act8kt", ("t", input), (KA, T, 2)), self._map("sf", ("b", p.info["buf"], T * KA), (KA // 128, 2))]
         # the scales: grid x cuts their row blocks; grid y not (its unit of 256 columns does not cut K / 128 chunks), and as a
         # graph input they have no producer to wait for. x_q: a task waits for all of its producer's tasks (its counter), so
         # that it depends on all of them (x_q whole); fused: on the K parts of its own K slice (polled)
@@ -767,22 +827,35 @@ class StaticMegakernel(PersistentKernel):
                     todo += q.inputs
             assert pa.graph_idx in seen, "weights_after: a node this GEMM depends on"
             wafter = pa.info["counter"] + 1
-        params = [mode, K, N, groups] + ([wafter, 1] if fused else [wafter] if wafter else [])
-        self._add_node("gemm_fp8_tile", (N // 128, 1, 1), block_dim, [input, weight, weight_scales, output],
-                       [(-1, -1, -1) if whole else (-1, 1, -1), (0, 1, -1), (0, -1, -1), (1, -1, -1)], params,
-                       # fused: at most RING_STAGES / 2 stages per task (two jobs' x_q in the ring at once)
-                       changeable_grid_dims={1: (256, 2, RING_STAGES // 2 if fused else None)} if combine != "store" else {},
+        params = [mode, K, N, groups] + ([0, 0, 1] if warp_mxfp8 else [wafter, 1] if fused else [wafter] if wafter else [])
+        weight_ptrs = [self._tensor_slot(weight), self._tensor_slot(weight_scales)] if warp_mxfp8 else []
+        wob_cluster = int(os.environ.get("DSV41_WOB_CLUSTER", "0")) if warp_mxfp8 else 0
+        if wob_cluster not in (0, 1, 2) or (wob_cluster == 2 and (N, K) != (5120, 1024)):
+            raise ValueError(f"unsupported wo_b cluster mode {wob_cluster} for N={N}, K={K}")
+        native_wob = wob_cluster == 2
+        grid = (N // 64, 4, 1) if native_wob else (N // 128, 1, 1)
+        self._add_node("gemm_fp8_tile", grid, block_dim, [input, weight, weight_scales, output],
+                       [(-1, -1, -1) if whole else (-1, 1, -1), (0, 1, -1),
+                        (-1 if native_wob else 0, -1, -1), (1, -1, -1)], params,
+                       # Native wo_b has a fixed four-way split and packs scales in 128-row chunks.
+                       changeable_grid_dims={1: (256, 2, RING_STAGES // 2 if fused else None)}
+                       if combine != "store" and not native_wob else {},
+                       cluster_pair_params=params + [wob_cluster] if wob_cluster else None,
+                       cluster_rank_axes=((0, 2), (1, 4)) if native_wob else ((0, 4), (1, 2)) if wob_cluster else (),
                        out_buffer=out_buffer, exchange=publish,
                        counters=N // 128 if publish else {"slots": 0, "add": N // 128, "store": 1}[combine],
                        map_slots=map_slots,
                        # Publish reserves slot 0 for the optional fused-activation tap.
                        buf_slots=([self._tensor_slot(tap) if tap is not None else -1] if tap is not None or publish else []) +
                                  ([self._scratch("wob_parts", lambda n: (n.grid[1] - 1) * T * N * 4)]
-                                  if publish else []),
+                                  if publish else []) + weight_ptrs,
                        cost_inputs=[0] if fused else [],   # fused: adds x's K parts
                        dry=fused)   # fused: `warm` lets a task copy the previous one's x_q
         if publish:
-            self._static_nodes[self.kn_graph.get_num_operators() - 1]["publish_split_k"] = True
+            info = self._static_nodes[self.kn_graph.get_num_operators() - 1]
+            info["publish_split_k"] = True
+            if native_wob:
+                info["requires_cluster"] = True
 
     def q_norm_layer(
         self,
@@ -841,10 +914,13 @@ class StaticMegakernel(PersistentKernel):
         assert D == 512 and RD == 64   # tasks/kv_post.cuh: 8 columns per thread (threads 0..63); RoPE on threads 56..63
         assert gamma.num_dims == 1 and gamma.dim(0) == D
         assert positions.num_dims == 1 and positions.dim(0) == T and freqs.num_dims == 3 and freqs.dim(2) == 2
-        assert output.num_dims == 3 and (output.dim(0), output.dim(2)) == (T, D + D // 32) and W >= 1
+        mega = output.dim(2) == 584
+        assert output.num_dims == 3 and (output.dim(0), output.dim(2)) in ((T, D + D // 32), (T, 584)) and W >= 1
+        assert not mega or W == 128
         assert window_loc.num_dims == 1 and window_loc.dim(0) == T
         self._add_node("kv_post", (T, 1, 1), block_dim, [input, gamma, positions, freqs, output],
-                       [(0, -1, -1), (-1, -1, -1), (0, -1, -1), (-1, -1, -1), (0, -1, -1)], [D, W, RD, float_bits(eps)],
+                       [(0, -1, -1), (-1, -1, -1), (0, -1, -1), (-1, -1, -1), (0, -1, -1)],
+                       [D, W, RD, float_bits(eps)] + ([1] if mega else []),
                        counters=T, buf_slots=[self._tensor_slot(gamma), self._tensor_slot(positions), self._tensor_slot(freqs),
                                               self._tensor_slot(output), self._tensor_slot(window_loc)], cost_inputs=[0])   # adds wkv's K parts
 
@@ -870,6 +946,8 @@ class StaticMegakernel(PersistentKernel):
         compress_idx: DTensor = None,     # [T, NC] int32: the compressed rows each token attends to after its window, in the
                                           # list's order (the indexer's: ascending), -1 padded; a graph tensor
         block_dim: tuple = (256, 1, 1),
+        window_lengths: DTensor = None,   # mode 6: [T] int32, valid prefix of window_rows
+        compress_lengths: DTensor = None, # mode 6 sparse: [T] int32, prefix bound for compress_idx
     ):
         """Task (t, g): token t, heads [16 g, 16 g + 16): DeepSeek-V4.1's attention in a decode step: sparse_attn over the
         window, then (compress_cache and compress_idx, the compressed layers) the NC = 512 compressed rows of compress_idx (the
@@ -902,7 +980,14 @@ class StaticMegakernel(PersistentKernel):
         HL = min(H, 16, _flag_int("SA_HEAD_TASK", 16))
         assert q.num_dims == 2 and N == H * D and H % HL == 0 and attn_sink.num_dims == 1
         assert D == 512 and W == 128 and RD == 64   # tasks/sparse_attn.cuh: 8 warps of 64 columns, of 16 window positions
-        assert window_cache.num_dims == 3 and (window_cache.dim(0), window_cache.dim(2)) == (T, D + D // 32)
+        v4 = window_cache.dim(2) == 584
+        mega_dsm = os.environ.get("DSV41_SA_MEGA_DSM", "0") == "1"
+        raw_bf16 = not mega_dsm and os.environ.get("DSV41_WOA_INVERSE_ROPE", "0") == "1"
+        if mega_dsm and not (H == HL == 8 and v4 and output_bf16):
+            raise ValueError("DSV41_SA_MEGA_DSM requires 8 local heads, V4 KV pools and BF16 output")
+        raw_share_ready = raw_bf16 and os.environ.get("DSV41_WOA_SHARE_READY", "0") == "1"
+        assert not raw_bf16 or (output_bf16 and T == 1 and H == 8 and v4)
+        assert window_cache.num_dims == 3 and (window_cache.dim(0), window_cache.dim(2)) in ((T, D + D // 32), (T, 584))
         assert window_rows.num_dims == 2 and (window_rows.dim(0), window_rows.dim(1)) == (T, W)
         self._dtypes("sparse_attn_layer", window_rows=(window_rows, int32))
         assert positions.num_dims == 1 and positions.dim(0) == T and freqs.num_dims == 3 and freqs.dim(2) == 2
@@ -915,7 +1000,7 @@ class StaticMegakernel(PersistentKernel):
             assert compress_cache is not None and compress_idx is not None, "the compressed cache and its ids together"
             self._dtypes("sparse_attn_layer", compress_cache=(compress_cache, uint8), compress_idx=(compress_idx, int32))
             NC, CAP = compress_idx.dim(1), compress_cache.dim(1)
-            assert compress_cache.num_dims == 3 and (compress_cache.dim(0), compress_cache.dim(2)) == (T, D // 2 + D // 16)
+            assert compress_cache.num_dims == 3 and (compress_cache.dim(0), compress_cache.dim(2)) == (T, 584 if v4 else D // 2 + D // 16)
             assert compress_idx.num_dims == 2 and compress_idx.dim(0) == T and NC % 128 == 0 and 0 < NC <= 512
             assert compress_pages is not None and (compress_pages.dim(0), compress_pages.dim(1)) == (T, CAP // 128)
             self._dtypes("sparse_attn_layer", compress_pages=(compress_pages, int32))
@@ -923,7 +1008,9 @@ class StaticMegakernel(PersistentKernel):
                                        self._tensor_slot(compress_pages)]
             ctensors = [compress_cache, compress_idx]   # inputs: a node that writes them this launch is waited for
             nodes = graph_nodes(self)
-            if producer_of(compress_cache, nodes) is None and producer_of(compress_idx, nodes) is None and H // HL >= NC // 128:
+            if mega_dsm:
+                assert CAP > 0 and CAP % 128 == 0 and compress_pages.num_dims == 2
+            elif producer_of(compress_cache, nodes) is None and producer_of(compress_idx, nodes) is None and H // HL >= NC // 128:
                 # a Reuse layer (both ready at the launch) with a task per pair or more (sparse_attn.cuh sa_bf16k, the same
                 # test; H 64): the compressed K dequantized once per token while q is on its way, by the token's tasks (pair
                 # c by task (t, c)), into a bf16 buffer [T][NC][520] the pairs copy from; a counter per (token, pair) says it
@@ -937,21 +1024,71 @@ class StaticMegakernel(PersistentKernel):
                 # partials (fp32: O [T][H / 16][splits][16][D], 0xFF: polled by the share's one reader, which re-arms it;
                 # maxima and sums [..][16][4]), and each combines its share of the columns. They run at the same time
                 # (concurrent_along_axis 2)
-                splits = 1 + NC // 128
-                # (the tile's 16 rows a group, not HL: sparse_attn.cuh indexes [T][G][NS][16][..])
-                tiles = (H // HL) * 16
-                slots.append(self._scratch("sparse_attn_part", T * tiles * splits * D * 4, reset=0xFF, by_reader=True))
+                compressed64 = T == 1 and H == HL == 8 and os.environ.get("DSV41_SA_COMPRESSED64", "0") == "1"
+                splits = 1 + NC // (64 if compressed64 else 128)
+                compact = (not compressed64 and T == 1 and H == HL == 8
+                           and os.environ.get("DSV41_SA_COMPACT_PARTIALS", "0") == "1")
+                tiles = (H // HL) * 16  # Softmax metadata still uses the 16-row MMA tile.
+                part_rows = H if compact else tiles
+                slots.append(self._scratch("sparse_attn_part", T * part_rows * splits * D * 4, reset=0xFF, by_reader=True))
                 slots.append(self._scratch("sparse_attn_ml", T * tiles * splits * 4 * 4, reset=0xFF))
                 counters, concurrent = 1, 2
-        self._add_node("sparse_attn", (T, H // HL, splits), block_dim, [q, window_cache, positions, freqs, attn_sink] + ctensors + [output],
+                if compressed64:
+                    extra.append(3)
+                elif compact:
+                    extra.append(4)
+                elif T == 1 and H == HL == 8 and os.environ.get("DSV41_SA_LOCAL_SOFTMAX", "0") == "1":
+                    extra.append(2)  # compressed split-local max; one merge after PV
+        elif not mega_dsm and T == 1 and H == HL == 8 and os.environ.get("DSV41_SA_WINDOW64", "0") == "1":
+            # Two 64-key CTAs, with the existing in-FUSE partial reduction and output epilogue.
+            splits, concurrent = 2, 2
+            slots = [-1, -1, -1,
+                     self._scratch("sparse_attn_part", T * 16 * splits * D * 4, reset=0xFF, by_reader=True),
+                     self._scratch("sparse_attn_ml", T * 16 * splits * 4 * 4, reset=0xFF)]
+        if mega_dsm:
+            lengths = [("window_lengths", window_lengths)]
+            if ctensors:
+                lengths.append(("compress_lengths", compress_lengths))
+            elif compress_lengths is not None:
+                raise ValueError("DSM window-only attention has no compressed lengths")
+            for name, tensor in lengths:
+                if tensor is None or tensor.num_dims != 1 or tensor.dim(0) != T:
+                    raise ValueError(f"sparse_attn_layer: {name} must have shape ({T},)")
+                self._dtypes("sparse_attn_layer", **{name: (tensor, int32)})
+            slots = (slots if ctensors else [-1, -1, -1]) + [self._tensor_slot(window_lengths),
+                                                             self._tensor_slot(compress_lengths) if ctensors else -1]
+            splits = 10 if ctensors else 2
+            extra.append(6)
+        length_inputs = [tensor for _, tensor in lengths] if mega_dsm else []
+        stage_ready = (T == 1 and H == HL == 8 and not output_bf16 and bool(ctensors)
+                       and splits > 1 and len(extra) == 3
+                       and os.environ.get("DSV41_SA_WOA_STAGE_READY", "0") == "1")
+        if stage_ready:
+            extra.append(5)
+            counters += splits  # aggregate completion followed by one counter per output share
+        if raw_share_ready:
+            assert splits > 1 and (extra[3:] == [2] if ctensors else splits == 2)
+            counters += splits
+        params = [H, D, W, RD, float_bits(D ** -0.5)] + extra
+        if raw_share_ready:
+            if len(params) == 8:
+                params.append(0)  # split mode; the compiler can select window clustering
+            params.append(1)
+        window_cluster_params = params[:8] + [1] + params[9:]
+        self._add_node("sparse_attn", (T, H // HL, splits), block_dim,
+                       [q, window_cache, positions, freqs, attn_sink] + ctensors + length_inputs + [output],
                        [(0, 1, -1), (0, -1, -1), (0, -1, -1), (-1, -1, -1), (-1, -1, -1)]
-                       + [(0, -1, -1)] * len(ctensors) + [(0, 1, -1)],
-                       [H, D, W, RD, float_bits(D ** -0.5)] + extra,
-                       out_buffer=lambda n: (T * N * 2 if output_bf16 else zq_bytes(T, N), -1, False), counters=counters,
+                       + [(0, -1, -1)] * (len(ctensors) + len(length_inputs)) + [(0, 1, -1)],
+                       params,
+                       out_buffer=lambda n: (T * N * 2 if output_bf16 else zq_bytes(T, N),
+                                             0xFF if raw_bf16 and not raw_share_ready else -1, False), counters=counters,
                        concurrent_along_axis=concurrent,
+                       cluster_pair_params=(window_cluster_params
+                                            if not mega_dsm and not ctensors and splits == 2
+                                            and os.environ.get("DSV41_SA_WINDOW64_CLUSTER", "0") == "1" else None),
                        buf_slots=[self._tensor_slot(window_cache), self._tensor_slot(positions), self._tensor_slot(freqs),
                                   self._tensor_slot(attn_sink), self._tensor_slot(window_rows)] + slots,
-                       dry=os.environ.get("SA_DRY", "1") != "0")   # its first task on an SM runs S .. the tail once on stand-ins while its inputs are on their way (SA_DRY=0, measurement: no dry pass)
+                       dry=not mega_dsm and os.environ.get("SA_DRY", "1") != "0")   # its first task on an SM runs S .. the tail once on stand-ins while its inputs are on their way (SA_DRY=0, measurement: no dry pass)
 
     def sum_store_layer(
         self,
@@ -1028,9 +1165,16 @@ class StaticMegakernel(PersistentKernel):
         if GPUS > 1:
             if sent is None:
                 raise ValueError("sum_store_layer: with num_gpus > 1, `sent` (the exchange buffer's tensor, [num_gpus x T, N])")
-            self._dtypes("sum_store_layer", sent=(sent, bfloat16))
+            fp32_mailbox = sent.dtype == float32
+            if fp32_mailbox and (not rk or output is not None):
+                raise ValueError("FP32 mailbox requires routed send-only sum_store")
+            self._dtypes("sum_store_layer", sent=(sent, float32 if fp32_mailbox else bfloat16))
             assert sent.num_dims == 2 and (sent.dim(0), sent.dim(1)) == (GPUS * T, N)
-            tp = dict(out_buffer=lambda n: (GPUS * T * N * 2, 0xFF, True), exchange=True)   # re-armed by its reader (the task)
+            element_bytes = 4 if fp32_mailbox else 2
+            lamport = bool(rk and output is None and not fp32_mailbox and
+                           os.environ.get("DSV41_MOE_LAMPORT", "0") == "1")
+            sentinel = 0x8000 if lamport else 0xFF
+            tp = dict(out_buffer=lambda n: (GPUS * T * N * element_bytes, sentinel, True), exchange=True)
         outputs = [t for t in ([sent, output] if GPUS > 1 else [output]) if t is not None]   # y an output: its readers wait
         tensors = [input] + ([routed] if rk else []) + outputs
         if external:
@@ -1278,12 +1422,13 @@ class StaticMegakernel(PersistentKernel):
                      output=(output, uint8))
         RD, CAP = 2 * freqs.dim(1), output.dim(1)
         assert D == 512 and RD == 64 and ratio == p.params[1]
-        assert output.num_dims == 3 and (output.dim(0), output.dim(2)) == (T, D // 2 + D // 16)
+        mega = output.dim(2) == 584
+        assert output.num_dims == 3 and (output.dim(0), output.dim(2)) in ((T, D // 2 + D // 16), (T, 584))
         # the latent whole: a task waits for all of the compressor's tasks (its counter)
         assert CAP % 128 == 0 and pages is not None and pages.num_dims == 2 and (pages.dim(0), pages.dim(1)) == (T, CAP // 128)
         self._dtypes("ckv_post_layer", pages=(pages, int32))
         self._add_node("ckv_post", (T, 1, 1), block_dim, [input, positions, freqs, output],
-                       [(-1, -1, -1), (0, -1, -1), (-1, -1, -1), (0, -1, -1)], [D, RD, ratio, CAP], counters=T,
+                       [(-1, -1, -1), (0, -1, -1), (-1, -1, -1), (0, -1, -1)], [D, RD, ratio, CAP] + ([1] if mega else []), counters=T,
                        buf_slots=[self._tensor_slot(positions), self._tensor_slot(freqs), self._tensor_slot(output),
                                   self._tensor_slot(pages)])
 
@@ -1479,6 +1624,7 @@ class StaticMegakernel(PersistentKernel):
         output: DTensor,    # R [T x K, L] fp32: this GPU's routed rows, one per (token, routed expert k)
         swiglu_limit: float,   # the SwiGLU clamp (model.py Expert: up to [-L, L], gate to <= L)
         block_dim: tuple = (256, 1, 1),
+        *, mega_w2_pack: bool = False,
     ):
         """Declare DeepSeek-V4.1's routed experts (tasks/swiglu_moe_experts.cuh): moe_experts' queue, table and roles, with
         h = bf16(silu(gate) up) after gate and up are rounded to bf16 and clamped, act_quant's formula for h_q, W2 through the
@@ -1492,7 +1638,9 @@ class StaticMegakernel(PersistentKernel):
           w13_scales [E, 2 I, L / 32] the chunks in the same order;
           w2 [E, L, IRP / 2]: per expert L / 128 output tiles, each in IRP / 128 K pieces (columns [I, IRP) zero);
           w2_scales [E, L, IRP / 32].
-        params = [I, L's fp32 bits]."""
+        mega_w2_pack selects FlashInfer's row-major shuffled W2 and the matching ordered 128x8 MMA path. Its scale
+        chunks use the same piece order, with the 32-row shuffle applied before interleave.
+        params = [I, clamp's fp32 bits, optional W2 layout]."""
         from .compiler import graph_nodes, producer_of
         T, K, L = self._tokens(pairs.dim(0)), pairs.dim(1), x_q.dim(1)
         E, I = w13.dim(0), w13.dim(1) // 2
@@ -1518,20 +1666,25 @@ class StaticMegakernel(PersistentKernel):
                 list(route.params[:2]) != [E, K] or route.params[6] != 1:   # (8: + idle rows on row 0's experts)
             raise ValueError(f"swiglu_moe_experts_layer: the pairs must be a topk_route node's with the DeepSeek-V4 gate "
                              f"(score_func 'sqrtsoftplus') over the {E} experts of w13")
+        if mega_w2_pack and T > 8:
+            raise ValueError("FlashInfer W2 requires at most eight token columns")
         hq = self._scratch("swiglu_moe_experts.h_q", NSLOT * T * IRP)              # zeroed once: columns [I, IRP) stay 0
         hsf = self._scratch("swiglu_moe_experts.h_q_scales", NSLOT * KT2 * SF_CHUNK)   # the chunks' unused bytes stay 0
         maps = []
-        for weight, scales in ((w13, w13_scales), (w2, w2_scales)):
+        for down, (weight, scales) in enumerate(((w13, w13_scales), (w2, w2_scales))):
             pieces = weight.dim(0) * weight.dim(1) * weight.dim(2) // 8192
-            maps += [self._map("wblk", ("t", weight), (pieces, 1)), self._map("wblk", ("t", weight), (pieces, 2)),
-                     self._map("sf", ("t", scales), (pieces, 1)), self._map("sf", ("t", scales), (pieces, 2))]
+            if down and mega_w2_pack:
+                maps += [self._map("mega_w2", ("t", weight), (E, L, IRP, n)) for n in (1, 2)]
+            else:
+                maps += [self._map("wblk", ("t", weight), (pieces, n)) for n in (1, 2)]
+            maps += [self._map("sf", ("t", scales), (pieces, n)) for n in (1, 2)]
         maps += [self._map("act8", ("t", x_q), (L, T)), self._map("act8kt", ("t", x_q), (L, T, 2)),
                  self._map("sf", ("b", xq.info["buf"], T * L), (KT_L, KT_L)),
                  self._map("act8kt", ("b", hq, 0), (IRP, NSLOT * T, 2)), self._map("sf", ("b", hsf, 0), (NSLOT * KT2, 1)),
                  self._map("act8", ("b", hq, 0), (IRP, NSLOT * T)), self._map("sf", ("b", hsf, 0), (NSLOT * KT2, 2))]
         tensors = [x_q, pairs, w13, w2, output]
         self._add_node("swiglu_moe_experts", (self._num_sms(), 1, 1), block_dim, tensors, [(-1, -1, -1)] * len(tensors),
-                       [I, float_bits(swiglu_limit)], one_task_per_sm=True,
+                       [I, float_bits(swiglu_limit)] + ([1] if mega_w2_pack else []), one_task_per_sm=True,
                        out_buffer=(lambda n: (T * K * L * 4, 0xFF, True)) if self.moe_rows_poll else   # (C12: polled, re-armed)
                        # (DSV41_HOP_GRAPH) reset even when not polled: the graph replay read a stale routed_rows at
                        # its third replay (only the MoE's sum_store reads these rows; the attention hop was stable).
@@ -2217,8 +2370,9 @@ class StaticMegakernel(PersistentKernel):
                                 # collapses the streams: Engram rewrites them first, or the head reads them)
         gamma: DTensor = None,  # [H] bf16: the next sublayer's RMSNorm weight
         norm_eps: float = 1e-20,
-        parts: int = 8,         # tasks per token, each H / parts columns
+        parts: int = 8,         # tasks per token, each H / parts columns outside cluster mode
         block_dim: tuple = (256, 1, 1),
+        cluster: bool = False,
     ):
         """Task (q, t): columns of token t: the sums over the GPUs, R', and with x the next sublayer's input (tasks of a token
         exchange their sums of squares, so they run at the same time). Its counter counts its tasks. params = [H, HC, NORM,
@@ -2234,14 +2388,27 @@ class StaticMegakernel(PersistentKernel):
         T, HC = sent.dim(0) // GPUS, residual.dim(1) // H
         norm = x is not None
         assert (gamma is not None) == norm and output.dim(1) == HC * H
-        self._dtypes("hc_post_combine_layer", sent=(sent, bfloat16), residual=(residual, bfloat16), coef=(coef, float32),
+        self._dtypes("hc_post_combine_layer", sent=(sent, float32 if sent.dtype == float32 else bfloat16), residual=(residual, bfloat16), coef=(coef, float32),
                      output=(output, bfloat16))
         slots = [self._tensor_slot(residual), self._tensor_slot(output)]
         if norm:
             self._dtypes("hc_post_combine_layer", x=(x, bfloat16), gamma=(gamma, bfloat16))
             slots += [self._tensor_slot(gamma), self._tensor_slot(x), self._scratch("hc_ssq", T * parts * 4, reset=0xFF)]
-        self._add_node("hc_post_combine", (parts, T, 1), block_dim, [sent, residual, coef, output],
-                       [(1, -1, -1), (-1, -1, -1), (-1, -1, -1), (-1, -1, -1)], [H, HC, int(norm), float_bits(norm_eps)],
+        cluster = cluster and norm
+        data_ranks = int(os.environ.get("DSV41_HCP_DATA_RANKS", "4")) if cluster else 0
+        if cluster and (data_ranks not in (4, 5) or H % (data_ranks * 8) or (data_ranks == 5 and H != 5120)):
+            raise ValueError(f"hc_post_combine: unsupported partition of H={H} over {data_ranks} data ranks")
+        params = [H, HC, int(norm), float_bits(norm_eps)]
+        if (os.environ.get("DSV41_MOE_LAMPORT", "0") == "1" and s.name == "sum_store"
+                and len(s.params) > 1 and s.params[1] > 0 and sent.dtype == bfloat16
+                and s.info["out_buffer"](s)[1] != 0x8000):
+            raise ValueError("Lamport mHC requires a send-only routed sum_store")
+        cluster_params = params + [8, data_ranks] if cluster else None
+        self._add_node("hc_post_combine", (8 if cluster else parts, T, 1), block_dim, [sent, residual, coef, output],
+                       # Each data rank reads H/4; conservatively model every rank as waiting on the full mailbox.
+                       [(-1 if cluster else 1, -1, -1), (-1, -1, -1), (-1, -1, -1), (-1, -1, -1)], params,
+                       cluster_pair_params=cluster_params,
+                       cluster_rank_axes=((0, 8),) if cluster else (),
                        counters=1, concurrent_along_axis=0 if norm else None, buf_slots=slots,
                        dry=os.environ.get("HC_DRY", "0") != "0")   # its first task on an SM runs once dry (the MoE gains, the attention loses)
 
@@ -2368,7 +2535,7 @@ class StaticMegakernel(PersistentKernel):
                        buf_slots=[self._tensor_slot(output), self._tensor_slot(ids)], counters=T,
                        out_buffer=lambda n: (T * parts * 8, -1, False))
 
-    def dsv41_mhc_nodes(self, a, w: dict, sent: DTensor):
+    def dsv41_mhc_nodes(self, a, w: dict, sent: DTensor, cluster: bool = False):
         """The mHC nodes of a DeepSeek-V4.1 sublayer whose tensors w holds them (the sublayer's sum_store only sends): a(name) =
         the graph tensor. streams, hc_fn, hc_small, h_pre, streams_out; gamma_next and x_out when the next sublayer's input is
         computed here. The buffer slots are then exactly the graph's."""
@@ -2381,7 +2548,8 @@ class StaticMegakernel(PersistentKernel):
         norm = "gamma_next" in w
         self.hc_post_combine_layer(sent=sent, residual=a("streams"), coef=coef, output=a("streams_out"),
                                    x=a("x_out") if norm else None, gamma=a("gamma_next") if norm else None,
-                                   parts=int(os.environ.get("HC_PARTS", 4)))
+                                   parts=8 if cluster and norm else int(os.environ.get("HC_PARTS", 4)),
+                                   cluster=cluster)
         self.max_bufs = len(self._bufs)
 
     def dsv41_mhc_stats_nodes(self, a, w: dict):

@@ -100,6 +100,7 @@ __device__ __forceinline__ void
 // barrier), so that their TMA loads come from L2. act_cnt == nullptr (fused
 // act_quant): the weights only, no wait (the task's warps 2..5 make x_q in
 // shared memory, fp8_fused_act)
+template <bool STAGE_READY, int MX_TILES = 0>
 __device__ __forceinline__ void
     load_fp8_job(Fp8Job const &j,
                  uint32_t base,
@@ -143,6 +144,23 @@ __device__ __forceinline__ void
          EVICT_FIRST);
   };
   auto activations = [&](int s, int st_) {
+    if constexpr (MX_TILES > 0) {
+      int const first = j.kt0 + 2 * s;
+      // The producer publishes codes and scales together, after its split-K sum.
+      cnt_wait(act_cnt + 1 + MX_TILES + first, 1);
+      cnt_wait(act_cnt + 1 + MX_TILES + first + 1, 1);
+      asm volatile("fence.proxy.async.global;" ::: "memory");
+    } else if constexpr (STAGE_READY) {
+      // Each attention CTA publishes a contiguous share of the 16-row tile.
+      // One TMA stage consumes two adjacent 128-column blocks of the live heads.
+      constexpr int blocks = 64;
+      int const first = j.kt0 + 2 * s;
+      int const lo = ((first + 1) * act_target - 1) / blocks;
+      int const hi = ((first + 2) * act_target - 1) / blocks;
+      cnt_wait(act_cnt + 1 + lo, 1);
+      if (hi != lo) cnt_wait(act_cnt + 1 + hi, 1);
+      asm volatile("fence.proxy.async.global;" ::: "memory");
+    }
     uint32_t const full = rt.full0 + 8 * st_;
     int const kt = j.kt0 + 2 * s;
     tma3(j.amap,
@@ -173,20 +191,22 @@ __device__ __forceinline__ void
     }
   }
   if (act_cnt) {
+    if constexpr (!STAGE_READY && MX_TILES == 0) {
 #ifdef DSV41_SA_QPOLL_DEBUG
-    int spin1 = 0;
+      int spin1 = 0;
 #endif
-    while (cnt_ld(act_cnt) < act_target) { // the poll interval: FP8_POLL_NS
-      poll_pause(FP8_POLL_NS);
+      while (cnt_ld(act_cnt) < act_target) { // the poll interval: FP8_POLL_NS
+        poll_pause(FP8_POLL_NS);
 #ifdef DSV41_SA_QPOLL_DEBUG
-      if (++spin1 == 40000000 && threadIdx.x == 0) {
-        printf("[g13] stuck in act_cnt: have %u need %u sm %d\n", cnt_ld(act_cnt), act_target,
-               (int)blockIdx.x);
+        if (++spin1 == 40000000 && threadIdx.x == 0) {
+          printf("[g13] stuck in act_cnt: have %u need %u sm %d\n", cnt_ld(act_cnt), act_target,
+                 (int)blockIdx.x);
+        }
+#endif
       }
-#endif
+      STAGE_STAMP(FP8_STAMP == 2)
+      asm volatile("fence.proxy.async.global;" ::: "memory");
     }
-    STAGE_STAMP(FP8_STAMP == 2)
-    asm volatile("fence.proxy.async.global;" ::: "memory");
     for (int s = 0; s < npre; s++) {
       activations(s, (g0 + s) % SMAX);
     }
@@ -289,6 +309,7 @@ __device__ __forceinline__ void pub_group16(G const &g, size_t off,
   }
 }
 
+template <bool STAGE_READY, int MX_TILES = 0>
 __device__ __noinline__ int
     gemm_fp8_task(G const &g,
                   Fp8Job const j,
@@ -313,7 +334,7 @@ __device__ __noinline__ int
             par = (ACC_STAGES == 4 ? (wt >> 2) : acc_round(wt)) & 1;
   if (warp == 0) {
     if (lane == 0) {
-      load_fp8_job(
+      load_fp8_job<STAGE_READY, MX_TILES>(
           j, base, rg, act_cnt, act_target, wait0 STAGE_STAMP_ARG(stamp));
     }
   } else if (warp == 1 || warp == 6) {
@@ -655,6 +676,286 @@ __device__ __forceinline__ Fp8Job fp8_job_of(Maps const &maps,
           tk.x / (N / GR / 128) * (K / 128)};
 }
 
+// Called by the 16 output lanes of each warp. Lanes 0 and 8 publish one
+// aligned pack each, using the same exchange layout on both reduction paths.
+__device__ __forceinline__ void wob_publish(G const &g, size_t off, int lane,
+                                           float sum) {
+  uint32_t const bits = __bfloat16_as_ushort(__float2bfloat16(sum));
+  uint32_t const word = bits | (__shfl_xor_sync(0xffffu, bits, 1) << 16);
+  uint32_t const b = __shfl_xor_sync(0xffffu, word, 2);
+  uint32_t const c = __shfl_xor_sync(0xffffu, word, 4);
+  uint32_t const d = __shfl_xor_sync(0xffffu, word, 6);
+  if ((lane & 7) == 0) push16(g, off, make_uint4(word, b, c, d));
+}
+
+__device__ __forceinline__ void wob_cluster_sync() {
+  asm volatile("barrier.cluster.arrive.release.aligned;\n\t"
+               "barrier.cluster.wait.acquire.aligned;" ::: "memory");
+}
+
+// Warp-level output projection, adapted from Mega's wo_b_split (NVIDIA,
+// Apache-2.0; derived from muLLM v0.4.1). One warp owns 16 output columns.
+// CLUSTER: every rank participates in both barriers for each group of four
+// tiles. Ranks (2p, 2p+1) run the same tk.x with tk.y = 0, 1 respectively.
+// The scheduler places cluster collectives in the same order on all ranks.
+// Otherwise the earlier split publishes its partial via global scratch.
+template <int K, int N, int SPLITS, bool MX_READY, bool CLUSTER>
+__device__ __noinline__ void wob_warp_task(
+    G const &g, StaticTask const &tk, unsigned char const *act,
+    unsigned char const *w, unsigned char const *sf, float *parts,
+    int act_counter, int act_target, int out_counter, size_t puboff) {
+  constexpr int SPANS = K / SPLITS / 64;
+  int const lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  uint32_t rank = 0;
+  if constexpr (CLUSTER) {
+    static_assert(SPLITS == 2);
+    uint32_t width;
+    asm volatile("mov.u32 %0, %%cluster_ctarank;" : "=r"(rank));
+    asm volatile("mov.u32 %0, %%cluster_nctarank;" : "=r"(width));
+    if (width != 8 || (rank & 1u) != static_cast<uint32_t>(tk.y)) {
+      asm volatile("trap;" ::: "memory");
+      return;
+    }
+  }
+  int const tile = tk.x * 8 + warp;
+  int const first = tk.y * SPANS;
+  auto const *frag = reinterpret_cast<uint4 const *>(
+      w + ((size_t)tile * (K / 64) + first) * 1024 + lane * 32);
+  // Issue the first weight span before the activation wait.
+  uint4 lo = frag[0], hi = frag[1];
+  asm volatile("" :: "r"(lo.x), "r"(lo.y), "r"(lo.z), "r"(lo.w),
+                     "r"(hi.x), "r"(hi.y), "r"(hi.z), "r"(hi.w) : "memory");
+  if constexpr (!MX_READY) {
+    if (lane == 0) cnt_wait(g.cnt + act_counter, act_target);
+    __syncwarp();
+  }
+  float acc0 = 0.f, acc8 = 0.f;
+#pragma unroll 2
+  for (int i = 0; i < SPANS; ++i) {
+    if (i != 0) {
+      lo = frag[i * 64];
+      hi = frag[i * 64 + 1];
+    }
+    int const span = first + i;
+    int const chunk = span / 2;
+    if constexpr (MX_READY) {
+      if (i == 0 || (span & 1) == 0) {
+        if (lane == 0) cnt_wait(g.cnt + act_counter + 1 + K / 128 + chunk, 1);
+        __syncwarp();
+      }
+    }
+    uint32_t as;
+    asm volatile("ld.global.cg.u32 %0, [%1];" : "=r"(as)
+                 : "l"(act + K + chunk * SF_CHUNK) : "memory");
+    uint32_t const ws = *reinterpret_cast<uint32_t const *>(
+        sf + ((size_t)tk.x * (K / 128) + chunk) * SF_CHUNK + 4 * (warp / 2));
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      uint32_t b0 = 0, b1 = 0;
+      if (lane < 4) {
+        asm volatile("ld.global.cg.v2.u32 {%0, %1}, [%2];"
+                     : "=r"(b0), "=r"(b1)
+                     : "l"(act + span * 64 + h * 32 + lane * 8) : "memory");
+      }
+      auto const a = h == 0 ? lo : hi;
+      float d0, d1, d2, d3;
+      asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                   "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
+                   : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+                   : "r"(a.x), "r"(a.z), "r"(a.y), "r"(a.w), "r"(b0), "r"(b1), "f"(0.f));
+      int const shift = 8 * (2 * (span & 1) + h);
+      float const scale = __uint_as_float(((as >> shift) & 255u) << 23) *
+                          __uint_as_float(((ws >> shift) & 255u) << 23);
+      acc0 = fmaf(d0, scale, acc0);
+      acc8 = fmaf(d2, scale, acc8);
+    }
+  }
+  int const src = 4 * (lane & 7);
+  float const lower = __shfl_sync(0xffffffffu, acc0, src);
+  float const upper = __shfl_sync(0xffffffffu, acc8, src);
+  float const v = lane & 8 ? upper : lower;
+  int const row = warp * 16 + (lane & 15);
+  int const col = tk.x * 128 + row;
+  size_t const off = puboff + ((size_t)g.rank * N + col) * 2;
+  if constexpr (CLUSTER) {
+    // Dedicated static DSM keeps the ring (including any in-flight work
+    // from preceding tasks) intact. Split 1 retains mailbox ownership.
+    __shared__ float partial[128];
+    if (tk.y == 0 && lane < 16) partial[row] = v;
+    wob_cluster_sync(); // split 0's stores are visible and the peer is live
+    if (tk.y == 1 && lane < 16) {
+      uint32_t remote;
+      float s;
+      asm volatile("mapa.shared::cluster.u32 %0, %1, %2;"
+                   : "=r"(remote) : "r"(su32(partial + row)), "r"(rank ^ 1u));
+      asm volatile("ld.shared::cluster.f32 %0, [%1];"
+                   : "=f"(s) : "r"(remote) : "memory");
+      wob_publish(g, off, lane, s + v);
+    }
+    wob_cluster_sync(); // all peer loads finish before scratch reuse or CTA exit
+  } else if (tk.y + 1 != SPLITS) {
+    if (lane < 16) parts[(size_t)tk.y * N + col] = v;
+    __syncthreads();
+    if (threadIdx.x == 0) cnt_add(g.cnt + out_counter + tk.x, 1);
+    __syncthreads();
+  } else if (lane < 16) {
+    if (lane == 0) cnt_wait(g.cnt + out_counter + tk.x, SPLITS - 1);
+    __syncwarp(0xffffu);
+    float s = parts[col];
+#pragma unroll
+    for (int p = 1; p < SPLITS - 1; ++p) s += parts[(size_t)p * N + col];
+    wob_publish(g, off, lane, s + v);
+  }
+}
+
+// Mega's wo_b_split load policy (NVIDIA, Apache-2.0; derived from muLLM v0.4.1).
+__device__ __forceinline__ uint4 wob_mega_load16(unsigned char const *p) {
+  uint64_t policy;
+  asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+  uint4 v;
+  asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v4.u32 "
+               "{%0, %1, %2, %3}, [%4], %5;"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+               : "l"(p), "l"(policy) : "memory");
+  return v;
+}
+
+// One 64-column tile and one 256-K split per CTA. Each width-8 Mirage
+// cluster runs two independent Mega reductions, with rank = 4*(tk.x%2)+tk.y.
+// Only query 0 is live; Mega's query-major partition gives its two output
+// warps to split 0. The other ranks provide their partials and keep DSM live.
+template <int N, bool MX_READY>
+__device__ __noinline__ void wob_mega_task(
+    G const &g, StaticTask const &tk, unsigned char const *act,
+    unsigned char const *w, unsigned char const *sf, int act_counter,
+    int act_target, size_t puboff, char *sm) {
+  constexpr int K = 1024, SPANS = K / 64, WARP_SPANS = 2, TILES = 4;
+  constexpr int PARTIAL_STRIDE = 32 * 5 + 1;
+  // Warp GEMV does not use the GEMM ring, so its partials fit in that workspace.
+  static_assert((8 * PARTIAL_STRIDE + 64) * sizeof(float) <= FP8_SMEM);
+  auto *const warp_partial = reinterpret_cast<float *>(sm);
+  auto *const cta_partial = warp_partial + 8 * PARTIAL_STRIDE;
+  int const tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  uint32_t rank, width;
+  asm volatile("mov.u32 %0, %%cluster_ctarank;" : "=r"(rank));
+  asm volatile("mov.u32 %0, %%cluster_nctarank;" : "=r"(width));
+  if (width != 8 || rank != static_cast<uint32_t>(4 * (tk.x & 1) + tk.y)) {
+    if (tid == 0) {
+      printf("[probe wob_mega] rank %u width %u tk (%d,%d) bidx %u grid (%u,%u,%u)\n",
+             rank, width, tk.x, tk.y, blockIdx.x, gridDim.x, gridDim.y, gridDim.z);
+    }
+    return;
+  }
+
+  int const tile = tk.x * TILES + warp % TILES;
+  int const first = tk.y * (2 * WARP_SPANS) + (warp / TILES) * WARP_SPANS;
+  auto const *frag = w + ((size_t)tile * SPANS + first) * 1024 + lane * 32;
+  uint4 low[WARP_SPANS], high[WARP_SPANS];
+  uint16_t wscale[WARP_SPANS];
+#pragma unroll
+  for (int i = 0; i < WARP_SPANS; ++i) {
+    int const span = first + i;
+    low[i] = wob_mega_load16(frag + i * 1024);
+    high[i] = wob_mega_load16(frag + i * 1024 + 16);
+    // Same two E8M0 bytes as Mega's compact [N/32][K/32] layout,
+    // addressed in Mirage's existing 512-byte weight-scale chunks.
+    auto const *p = sf + ((size_t)(tile / 8) * (K / 128) + span / 2) * SF_CHUNK +
+                    4 * ((tile / 2) & 3) + 2 * (span & 1);
+    asm volatile("ld.global.u16 %0, [%1];" : "=h"(wscale[i]) : "l"(p) : "memory");
+  }
+
+  // Static-kernel producer handoff: no per-task griddepcontrol. Each warp
+  // reads a full, aligned K=128 chunk, from the same producer as the tested path.
+  if (lane == 0) {
+    if constexpr (MX_READY) {
+      cnt_wait(g.cnt + act_counter + 1 + K / 128 + first / 2, 1);
+    } else {
+      cnt_wait(g.cnt + act_counter, act_target);
+    }
+  }
+  __syncwarp();
+  uint4 a[WARP_SPANS];
+  uint16_t act_scale[WARP_SPANS];
+#pragma unroll
+  for (int i = 0; i < WARP_SPANS; ++i) {
+    int const span = first + i;
+    a[i] = make_uint4(0, 0, 0, 0);
+    if (lane < 4) {
+      auto const *p = act + span * 64 + lane * 8;
+      asm volatile("ld.global.cg.v2.u32 {%0, %1}, [%2];"
+                   : "=r"(a[i].x), "=r"(a[i].y) : "l"(p) : "memory");
+      asm volatile("ld.global.cg.v2.u32 {%0, %1}, [%2];"
+                   : "=r"(a[i].z), "=r"(a[i].w) : "l"(p + 32) : "memory");
+    }
+    asm volatile("ld.global.cg.u16 %0, [%1];" : "=h"(act_scale[i])
+                 : "l"(act + K + (span / 2) * SF_CHUNK + 2 * (span & 1)) : "memory");
+  }
+
+  float acc0 = 0.f, acc8 = 0.f;
+#pragma unroll
+  for (int i = 0; i < WARP_SPANS; ++i) {
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      auto const f = h == 0 ? low[i] : high[i];
+      uint32_t const b0 = h == 0 ? a[i].x : a[i].z;
+      uint32_t const b1 = h == 0 ? a[i].y : a[i].w;
+      float d0, d1, d2, d3;
+      asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                   "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
+                   : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+                   : "r"(f.x), "r"(f.z), "r"(f.y), "r"(f.w), "r"(b0), "r"(b1), "f"(0.f));
+      float const ws = __uint_as_float(((wscale[i] >> (8 * h)) & 255u) << 23);
+      float const as = __uint_as_float(((act_scale[i] >> (8 * h)) & 255u) << 23);
+      float const scale = ws * as;
+      acc0 = fmaf(d0, scale, acc0);
+      acc8 = fmaf(d2, scale, acc8);
+    }
+  }
+
+  int const warp_slot = warp * PARTIAL_STRIDE + 5 * lane;
+  warp_partial[warp_slot] = acc0;
+  warp_partial[warp_slot + 2] = acc8;
+  __syncthreads();
+  if (tid < 64) {
+    int const within = tid & 15, source_lane = (within & 7) * 4;
+    int const tile_slot = (tid / 16) * PARTIAL_STRIDE + 5 * source_lane + 2 * (within / 8);
+    cta_partial[tid] = warp_partial[tile_slot] + warp_partial[tile_slot + TILES * PARTIAL_STRIDE];
+  }
+  asm volatile("fence.release.sync_restrict::shared::cta.cluster;\n\t"
+               "barrier.cluster.arrive.relaxed.aligned;\n\t"
+               "barrier.cluster.wait.aligned;\n\t"
+               "fence.acquire.sync_restrict::shared::cluster.cluster;" ::: "memory");
+  if (tk.y == 0 && tid < 64) {
+    uint32_t const local = su32(cta_partial + tid);
+    float parts[4];
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+      uint32_t remote;
+      asm volatile("mapa.shared::cluster.u32 %0, %1, %2;"
+                   : "=r"(remote) : "r"(local), "r"(rank + p));
+      asm volatile("ld.shared::cluster.f32 %0, [%1];"
+                   : "=f"(parts[p]) : "r"(remote) : "memory");
+    }
+    float sum = 0.f;
+#pragma unroll
+    for (int p = 0; p < 4; ++p) sum += parts[p];
+    uint32_t const bits = __bfloat16_as_ushort(__float2bfloat16_rn(sum));
+    uint32_t const word = bits | (__shfl_down_sync(0xffffffffu, bits, 1) << 16);
+    uint4 pack;
+    pack.x = word;
+    pack.y = __shfl_down_sync(0xffffffffu, word, 2);
+    pack.z = __shfl_down_sync(0xffffffffu, word, 4);
+    pack.w = __shfl_down_sync(0xffffffffu, word, 6);
+    if ((lane & 7) == 0) {
+      // Mirage's exchange generation and mailbox sentinel belong to the
+      // persistent kernel. No standalone y or ACTIVE_STAGE store here.
+      push16(g, puboff + ((size_t)g.rank * N + tk.x * 64 + tid) * 2, pack);
+    }
+  }
+  asm volatile("barrier.cluster.arrive.relaxed.aligned;\n\t"
+               "barrier.cluster.wait.aligned;" ::: "memory");
+}
+
 // GEMM tile (x, y): weight rows [128 x, 128 x + 128) times K part y of SELF::y
 // -> the node's output buffer (SELF::buf). PARAMS: {mode (Combine), K (the
 // weight's columns), N (the weight's rows), G (groups), W (weights_after: its
@@ -688,6 +989,55 @@ __device__ __forceinline__ void run_gemm_fp8_tile(Maps const &maps,
                 GR = PARAMS::v[3],
                 WAFTER = param_or0<PARAMS, 4>(), // weights_after's counter + 1
       FUSED = param_or0<PARAMS, 5>();            // act_quant in the task
+  // params[6] selects warp MXFP8. params[7] = 1 keeps the two-split
+  // width-8 path; = 2 requires (N/64, 4, 1) and rank axes ((0, 2), (1, 4)).
+  constexpr bool WARP_MXFP8 = param_or0<PARAMS, 6>() != 0;
+  constexpr int WARP_CLUSTER = param_or0<PARAMS, 7>();
+  static_assert(WARP_CLUSTER == 0 ||
+                    (WARP_MXFP8 && (WARP_CLUSTER == 1 || WARP_CLUSTER == 2)),
+                "clustered wo_b requires warp MXFP8 and params[7] = 1 or 2");
+  if constexpr (WARP_CLUSTER == 2) {
+    static_assert(T == 1 && GPUS == 8 && K == 1024 && N == SELF::x * 64 &&
+                  SELF::x % 2 == 0 && SELF::y == 4 && SELF::z == 1 &&
+                  !FUSED && GR == 1 && mode == COMBINE_SLOTS &&
+                  ACT::buf >= 0 && ACT::counter >= 0 && SELF::buf >= 0 &&
+                  exchange_bytes[SELF::buf] == (size_t)GPUS * N * 2,
+                  "Mega wo_b needs two four-split tiles per cluster and a bf16 mailbox");
+    constexpr int PACKED = slot_at<BUF_SLOTS, 2>(), SCALES = slot_at<BUF_SLOTS, 3>();
+    static_assert(PACKED >= 0 && SCALES >= 0);
+    constexpr bool MX_READY = ACT::v[0] == COMBINE_SLOTS &&
+                              param_or0<ACT, 5>() == 1 && param_or0<ACT, 6>() == 1 &&
+                              param_or0<ACT, 2>() == K;
+    constexpr size_t PUBOFF = exchange_offset[SELF::buf];
+    wob_mega_task<N, MX_READY>(g, tk, buf_at<unsigned char const>(g, ACT::buf),
+        buf_at<unsigned char const>(g, PACKED), buf_at<unsigned char const>(g, SCALES),
+        ACT::counter, ACT::x * ACT::y * ACT::z, PUBOFF, L.sm);
+    L.ring_relaid = true;
+    return;
+  } else if constexpr (WARP_MXFP8) {
+    constexpr bool CLUSTER = WARP_CLUSTER == 1;
+    static_assert(T == 1 && GPUS == 8 && N == SELF::x * 128 && K == 1024 &&
+                  SELF::y == 2 && !FUSED && GR == 1 && ACT::counter >= 0);
+    static_assert(!CLUSTER || (SELF::x % 4 == 0 && SELF::z == 1 &&
+                               mode == COMBINE_SLOTS && SELF::buf >= 0 &&
+                               exchange_bytes[SELF::buf] == (size_t)GPUS * N * 2),
+                  "clustered wo_b needs full four-tile groups and a bf16 mailbox");
+    constexpr int PARTS = slot_at<BUF_SLOTS, 1>(); // -1 is valid with CLUSTER
+    constexpr int PACKED = slot_at<BUF_SLOTS, 2>();
+    constexpr int SCALES = slot_at<BUF_SLOTS, 3>();
+    static_assert(CLUSTER || (PARTS >= 0 && SELF::counter >= 0),
+                  "nonclustered wo_b needs its partials and tile counters");
+    constexpr size_t PUBOFF = exchange_offset[SELF::buf];
+    constexpr bool MX_READY = ACT::v[0] == COMBINE_SLOTS &&
+                              param_or0<ACT, 5>() == 1 && param_or0<ACT, 6>() == 1 &&
+                              param_or0<ACT, 2>() == K;
+    wob_warp_task<K, N, SELF::y, MX_READY, CLUSTER>(g, tk,
+        buf_at<unsigned char const>(g, ACT::buf),
+        buf_at<unsigned char const>(g, PACKED),
+        buf_at<unsigned char const>(g, SCALES), CLUSTER ? nullptr : buf_at<float>(g, PARTS),
+        ACT::counter, ACT::x * ACT::y * ACT::z, SELF::counter, PUBOFF);
+    return;
+  } else {
   constexpr int WMAP = slot_at<MAP_SLOTS, 0>(), WSF = slot_at<MAP_SLOTS, 1>();
   static_assert(K % (256 * SELF::y) == 0 && K / 256 / SELF::y >= 2,
                 "params = {mode, K, N}; each K part is whole stages of 2 K "
@@ -713,11 +1063,20 @@ __device__ __forceinline__ void run_gemm_fp8_tile(Maps const &maps,
     constexpr int AMAP = slot_at<MAP_SLOTS, 2>(), ASF = slot_at<MAP_SLOTS, 3>();
     static_assert(AMAP >= 0 && ASF >= 0 && AMAP < MAX_MAPS && ASF < MAX_MAPS,
                   "map slots");
-    static_assert(ACT::x == T && ACT::counter >= 0 && ACT::buf >= 0 &&
-                      (ACT::v[0] == GR * K || ACT::v[0] * ACT::v[1] == GR * K),
+    constexpr bool MX_ACT = T == 1 && ACT::v[0] == COMBINE_SLOTS &&
+                            param_or0<ACT, 5>() == 1 && param_or0<ACT, 2>() == GR * K;
+    static_assert(ACT::counter >= 0 && ACT::buf >= 0 &&
+                      (MX_ACT || (ACT::x == T &&
+                                  (ACT::v[0] == GR * K || ACT::v[0] * ACT::v[1] == GR * K))),
                   "x_q: an act_quant, q_norm or sparse_attn node's output of "
                   "width G K, its tasks counted");
   }
+  constexpr int MX_TILES = !FUSED && T == 1 && GR == 1 &&
+                           param_or0<ACT, 5>() == 1 && param_or0<ACT, 6>() == 1 &&
+                           param_or0<ACT, 2>() == K ? K / 128 : 0;
+  constexpr bool STAGE_READY = !FUSED && T == 1 && GR == 1 && K == 4096 &&
+                               ACT::x == 1 && ACT::y == 1 && ACT::z > 1 &&
+                               ACT::v[0] == 8 && param_or0<ACT, 8>() == 5;
   Fp8Job const j = fp8_job_of<SELF, PARAMS, MAP_SLOTS>(maps, tk);
   // (12.62.112, hop) buf_slots[1] = the K parts' scratch: this node's LAST K
   // part publishes its tile's bf16 sums into the exchange buffer (SELF::buf),
@@ -747,7 +1106,7 @@ __device__ __forceinline__ void run_gemm_fp8_tile(Maps const &maps,
   int const warp = threadIdx.x >> 5;
   auto task = [&]() {
     int const rg =
-        gemm_fp8_task(g,
+        gemm_fp8_task<STAGE_READY, MX_TILES>(g,
                       j,
                       L.base,
                       L.tb,
@@ -874,6 +1233,7 @@ __device__ __forceinline__ void run_gemm_fp8_tile(Maps const &maps,
     task();
   }
   L.wt++;
+  }
 }
 
 // dynamic shared memory: the ring and the activation scale chunks after it

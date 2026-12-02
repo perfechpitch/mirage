@@ -5579,7 +5579,8 @@ int TaskRegister::register_gemm_tile_sm100_task(
   // counts the tasks)]} (static_megakernel/core.cuh Combine); the K split is
   // the grid's y; its tensor maps are the node's slots. inputs: activation [T,
   // K], weight [N, K]; output: [T, N] fp32 (mode 3: bf16).
-  assert(params.size() == 4 || params.size() == 5);
+  assert(params.size() == 4 || params.size() == 5 ||
+         ((params.size() == 8 || params.size() == 9) && params[5] == 1));
   assert(params[0] >= 0 && params[0] <= 3 &&
          (params[3] == 0 || params[3] == 1) &&
          (params[3] == 0 || params[0] == 0));
@@ -6062,7 +6063,8 @@ int TaskRegister::register_gemm_fp8_tile_sm100_task(
   // x_q [T, G K] (act_quant's, q_norm's or sparse_attn's output), weight
   // [N, K] e4m3 (G > 1: group g's N / G rows times x_q's columns of group g),
   // weight scales [N / 128, K / 128, 512]; output: [T, N] fp32.
-  assert(params.size() >= 4 && params.size() <= 6);
+  assert(params.size() >= 4 && (params.size() <= 6 ||
+         (params.size() == 7 && params[6] == 1)));
   assert(params[0] >= 0 && params[0] <= 2 && params[3] >= 1);
   std::vector<tb::TBInputOp *> input_ops, output_ops;
   static_split_ops(bgraph, 3, 1, input_ops, output_ops);
@@ -6092,9 +6094,10 @@ int TaskRegister::register_kv_post_sm100_task(threadblock::Graph const &bgraph,
   // wkv's K parts [T, D] fp32 (a gemm_fp8_tile node's output in slots), gamma
   // [D] bf16, positions [T] int32, freqs [rows, RD / 2, 2] fp32; output: the
   // window cache [T, W, D + D / 32] uint8 (a graph tensor). Grid (T).
-  assert(params.size() == 4 && params[0] == 512 && params[2] == 64);
+  assert((params.size() == 4 || (params.size() == 5 && params[4] == 1)) &&
+         params[0] == 512 && params[2] == 64);
   return register_static_task(
-      this, TASK_KV_POST_SM100, "kv_post", bgraph, params, 4, 4);
+      this, TASK_KV_POST_SM100, "kv_post", bgraph, params, 4, params.size());
 }
 
 int TaskRegister::register_sparse_attn_sm100_task(
@@ -6109,15 +6112,19 @@ int TaskRegister::register_sparse_attn_sm100_task(
   // int32; output: o [T, H * D] (bf16, or uint8: o_q then the scale chunks).
   // Grid (T, H / 16).
   int const ntensors = (int)bgraph.operators.size();
-  assert(params.size() == 8 && (ntensors == 6 || ntensors == 8) &&
-         params[0] % 16 == 0 && params[1] == 512 && params[2] == 128 &&
-         params[3] == 64);
+  assert(params.size() >= 8 && params.size() <= 10 && params[0] % 8 == 0 &&
+         params[1] == 512 && params[2] == 128 && params[3] == 64);
+  bool const compressed = params[5] > 0;
+  bool const dsm = params.size() >= 9 && params[8] == 6;
+  assert(ntensors == 6 + 2 * compressed + dsm * (1 + compressed));
+  assert(!dsm || (params[0] == 8 && params[7] == 1 && bgraph.grid_dim.y == 1 &&
+                  bgraph.grid_dim.z == (compressed ? 10 : 2)));
   return register_static_task(this,
                               TASK_SPARSE_ATTN_SM100,
                               "sparse_attn",
                               bgraph,
                               params,
-                              ntensors == 8 ? 7 : 5,
+                              ntensors - 1,
                               params.size());
 }
 
@@ -6214,9 +6221,10 @@ int TaskRegister::register_ckv_post_sm100_task(threadblock::Graph const &bgraph,
   // node's output), positions [T] int32, freqs [rows, RD / 2, 2] fp32; output:
   // the compressed KV cache [T, CAP, D / 2 + D / 16] uint8 (a graph tensor).
   // Grid (T).
-  assert(params.size() == 4 && params[0] == 512 && params[1] == 64);
+  assert((params.size() == 4 || (params.size() == 5 && params[4] == 1)) &&
+         params[0] == 512 && params[1] == 64);
   return register_static_task(
-      this, TASK_CKV_POST_SM100, "ckv_post", bgraph, params, 3, 4);
+      this, TASK_CKV_POST_SM100, "ckv_post", bgraph, params, 3, params.size());
 }
 
 int TaskRegister::register_swiglu_moe_experts_sm100_task(

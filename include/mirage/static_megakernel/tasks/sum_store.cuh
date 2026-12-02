@@ -37,7 +37,7 @@
 
 namespace static_mk {
 
-template <int N, int NC, int P, size_t XOFF, int RK = 0, bool SEND_ONLY = false, bool LOCAL_ONLY = false>
+template <int N, int NC, int P, size_t XOFF, int RK = 0, bool SEND_ONLY = false, bool LOCAL_ONLY = false, bool FP32_MAILBOX = false, bool LAMPORT = false>
 __device__ __forceinline__ void sum_store_task(G const &g,
                                                float const *part,
                                                float const *rows,
@@ -51,7 +51,7 @@ __device__ __forceinline__ void sum_store_task(G const &g,
                 "sum_store: a warp per token (T < 8: the first T), whole "
                 "128-column blocks");
   int const l = threadIdx.x & 31;
-  constexpr size_t XR = (size_t)T * N * 2; // one GPU's slot (bf16)
+  constexpr size_t XR = (size_t)T * N * (FP32_MAILBOX ? 4 : 2);
 #pragma unroll 1
   for (int pass = warm ? 1 : 0; pass < 2; pass++) {
     bool const real = pass == 1;
@@ -144,6 +144,21 @@ __device__ __forceinline__ void sum_store_task(G const &g,
           s.w += r.w;
         }
 #endif
+#if defined(DSV41_MOE_MEGA_FINALIZE) && DSV41_MOE_MEGA_FINALIZE
+        // Mega narrows the routed subtotal and the independently reduced shared output.
+        float4 shared = v[0];
+#pragma unroll
+        for (int p = 1; p < P; p++) {
+          shared.x += v[p].x;
+          shared.y += v[p].y;
+          shared.z += v[p].z;
+          shared.w += v[p].w;
+        }
+        s.x = __bfloat162float(__float2bfloat16_rn(s.x)) + __bfloat162float(__float2bfloat16_rn(shared.x));
+        s.y = __bfloat162float(__float2bfloat16_rn(s.y)) + __bfloat162float(__float2bfloat16_rn(shared.y));
+        s.z = __bfloat162float(__float2bfloat16_rn(s.z)) + __bfloat162float(__float2bfloat16_rn(shared.z));
+        s.w = __bfloat162float(__float2bfloat16_rn(s.w)) + __bfloat162float(__float2bfloat16_rn(shared.w));
+#else
 #pragma unroll
         for (int p = 0; p < P; p++) {
           s.x += v[p].x;
@@ -151,6 +166,7 @@ __device__ __forceinline__ void sum_store_task(G const &g,
           s.z += v[p].z;
           s.w += v[p].w;
         }
+#endif
       } else {
         s = v[0];
 #pragma unroll
@@ -164,11 +180,19 @@ __device__ __forceinline__ void sum_store_task(G const &g,
       __nv_bfloat162 const h0 = __floats2bfloat162_rn(s.x, s.y),
                            h1 = __floats2bfloat162_rn(s.z, s.w);
       if (real) {
-        uint32_t const w0 = *reinterpret_cast<uint32_t const *>(&h0),
-                       w1 = *reinterpret_cast<uint32_t const *>(&h1);
+        uint32_t w0 = *reinterpret_cast<uint32_t const *>(&h0),
+                 w1 = *reinterpret_cast<uint32_t const *>(&h1);
+        if constexpr (LAMPORT) {
+          w0 = bf16_lamport_sanitize(w0);
+          w1 = bf16_lamport_sanitize(w1);
+        }
         if constexpr (GPUS == 1 || LOCAL_ONLY) {
           *reinterpret_cast<uint2 *>(y + (size_t)t * N + c) =
               make_uint2(w0, w1);
+        } else if constexpr (FP32_MAILBOX) {
+          push16(g, XOFF + g.rank * XR + ((size_t)t * N + c) * 4,
+                 make_uint4(__float_as_uint(s.x), __float_as_uint(s.y),
+                            __float_as_uint(s.z), __float_as_uint(s.w)));
         } else { // the even lane of a pair: its 4 columns and the next 4
           uint32_t const o0 = __shfl_down_sync(~0u, w0, 1),
                          o1 = __shfl_down_sync(~0u, w1, 1);
@@ -297,10 +321,14 @@ __device__ __forceinline__ void run_sum_store(Maps const &,
   // B24: EXTERNAL when buf_slots[1] holds the host-filled part (params stay [N] so
   // register_task num_inputs=params.size()=1 and y_sent is an output).
   constexpr int EXTERNAL = slot_or<BUF_SLOTS, 1, -1>() >= 0 ? 1 : 0;
+  constexpr bool FP32_MAILBOX = SELF::buf >= 0 &&
+      exchange_bytes[SELF::buf < 0 ? 0 : SELF::buf] == (size_t)GPUS * T * N * 4;
+  static_assert(!FP32_MAILBOX || slot_at<BUF_SLOTS, 0>() < 0,
+                "FP32 mailbox is send-only");
   static_assert((GPUS == 1 || LOCAL_ONLY) ? SELF::buf < 0
                           : SELF::buf >= 0 &&
                                 exchange_bytes[SELF::buf < 0 ? 0 : SELF::buf] ==
-                                    (size_t)GPUS * T * N * 2,
+                                    (size_t)GPUS * T * N * (FP32_MAILBOX ? 4 : 2),
                 "sum_store: one GPU: no buffer (y a graph tensor); GPUS > 1: "
                 "its buffer [GPUS][T][N] bf16 in the exchange region");
   if constexpr (!EXTERNAL) {
@@ -314,6 +342,12 @@ __device__ __forceinline__ void run_sum_store(Maps const &,
   }
   constexpr int RK = param_or0<PARAMS, 1>(); // routed rows per token; 0: none
   static_assert(!(EXTERNAL && RK > 0), "sum_store EXTERNAL: no routed");
+#if defined(DSV41_MOE_LAMPORT) && DSV41_MOE_LAMPORT
+  constexpr bool LAMPORT = GPUS > 1 && RK > 0 && !LOCAL_ONLY && !FP32_MAILBOX &&
+                           slot_at<BUF_SLOTS, 0>() < 0;
+#else
+  constexpr bool LAMPORT = false;
+#endif
   float const *rows = nullptr;
   uint32_t const *rows_cnt = nullptr;
   uint32_t rows_target = 0;
@@ -334,11 +368,11 @@ __device__ __forceinline__ void run_sum_store(Maps const &,
   constexpr size_t XOFF =
       (GPUS > 1 ? exchange_offset[SELF::buf < 0 ? 0 : SELF::buf] : 0);
   if constexpr (EXTERNAL) {
-    sum_store_task<N, N / SELF::x, 1, XOFF, RK, SEND_ONLY, bool(LOCAL_ONLY)>(
+    sum_store_task<N, N / SELF::x, 1, XOFF, RK, SEND_ONLY, bool(LOCAL_ONLY), FP32_MAILBOX, LAMPORT>(
         g, buf_at<float const>(g, slot_at<BUF_SLOTS, 1>()), rows, rows_cnt,
         rows_target, y, g.cnt + SELF::counter, tk.x, warm);
   } else {
-    sum_store_task<N, N / SELF::x, OB::y, XOFF, RK, SEND_ONLY, bool(LOCAL_ONLY)>(
+    sum_store_task<N, N / SELF::x, OB::y, XOFF, RK, SEND_ONLY, bool(LOCAL_ONLY), FP32_MAILBOX, LAMPORT>(
         g, buf_at<float const>(g, OB::buf), rows, rows_cnt, rows_target, y,
         g.cnt + SELF::counter, tk.x, warm);
   }

@@ -15,7 +15,8 @@
 //     source: t:<tensor name> (a graph tensor or a node's output buffer by its
 //       tensor name) or b:<buffer slot>+<byte offset>.
 //     kind and dims: bf16 <rows> <K> <box rows> | wblk <pieces> <box pieces> |
-//       wblk8 <pieces> <box pieces> | sf <chunks> <box chunks> |
+//       wblk8 <pieces> <box pieces> | mega_w2 <experts> <rows> <K> <box pieces> |
+//       sf <chunks> <box chunks> |
 //       act8 <K bytes> <rows> | act8kt <K bytes> <rows> <K tiles> |
 //       w8kt <K bytes> <rows> <K tiles>
 // The node output buffers are allocated first, then the scratch buffers, then
@@ -56,7 +57,8 @@ using namespace static_mk;
     }                                                                          \
   } while (0)
 
-// a buffer filled with byte `value` before each launch; by_reader: its reader
+// A buffer filled with byte `value` (or the BF16 Lamport pattern 0x8000).
+// by_reader: its reader
 // re-arms it in the kernel, so a STATIC_RESET_IN_KERNEL host fills it only once
 // (the other buffers: kernel_begin fills them at each launch's start)
 struct BufReset {
@@ -66,6 +68,18 @@ struct BufReset {
   bool by_reader;
   size_t stride = 0; // STATIC_NO_START_BARRIER: the second set's offset
 };
+
+inline void fill_buf_reset(BufReset const &b, cudaStream_t stream = nullptr) {
+  if (b.value == 0x8000) {
+    MKS_CU(cuMemsetD16Async(reinterpret_cast<CUdeviceptr>(b.p), 0x8000,
+                             b.bytes / sizeof(uint16_t), stream));
+    if (!stream) MKS_CK(cudaStreamSynchronize(stream));
+  } else if (stream) {
+    MKS_CK(cudaMemsetAsync(b.p, b.value, b.bytes, stream));
+  } else {
+    MKS_CK(cudaMemset(b.p, b.value, b.bytes));
+  }
+}
 struct GpuState {
   G g;       // the kernel's parameter g (by value)
 #ifdef STATIC_NO_START_BARRIER
@@ -127,6 +141,25 @@ static void map_wblk(CUtensorMap *m,
                                 CU_TENSOR_MAP_INTERLEAVE_NONE,
                                 CU_TENSOR_MAP_SWIZZLE_128B,
                                 CU_TENSOR_MAP_L2_PROMOTION_NONE,
+                                CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
+}
+// FlashInfer W2: [expert][shuffled output row][K/2]. The 4-D box
+// lands each K128 piece as the same swizzled SMEM atom as map_wblk.
+static void map_mega_w2(CUtensorMap *m,
+                        void *base,
+                        uint64_t experts,
+                        uint64_t rows,
+                        uint64_t k,
+                        uint32_t chunks) {
+  cuuint64_t gd[4] = {128, rows, k / 128, experts};
+  cuuint64_t gs[3] = {k / 2, 64, rows * k / 2};
+  cuuint32_t bd[4] = {128, 128, chunks, 1}, es[4] = {1, 1, 1, 1};
+  MKS_CU(cuTensorMapEncodeTiled(m,
+                                CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN16B,
+                                4, base, gd, gs, bd, es,
+                                CU_TENSOR_MAP_INTERLEAVE_NONE,
+                                CU_TENSOR_MAP_SWIZZLE_128B,
+                                CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
                                 CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
 }
 // scale chunks of 512 B; box = bc chunks
@@ -485,6 +518,8 @@ static void build_map(Maps &maps,
     map_wblk(&maps.m[i], p, u(2), (uint32_t)u(3));
   } else if (kind == "wblk8" && m.size() == 4) {
     map_wblk(&maps.m[i], p, u(2), (uint32_t)u(3), true);
+  } else if (kind == "mega_w2" && m.size() == 6) {
+    map_mega_w2(&maps.m[i], p, u(2), u(3), u(4), (uint32_t)u(5));
   } else if (kind == "sf" && m.size() == 4) {
     map_sf(&maps.m[i], p, u(2), (uint32_t)u(3));
   } else if (kind == "act8" && m.size() == 4) {
@@ -542,6 +577,10 @@ static void build_serving(GpuState &s) {
   rl.cnt = 0;
   for (BufReset const &b : s.resets) {
     if (b.by_reader) {
+      if (b.value == 0x8000) {
+        fill_buf_reset(b);
+        continue;
+      }
       cudaError_t e = cudaMemset(b.p, b.value, b.bytes);
       if (e != cudaSuccess) {   // which one: the address, its bytes, and where the region's base is
         fprintf(stderr,
@@ -865,7 +904,7 @@ static bool static_host_rebind(int r, std::string const &name, void *p) {
   if (name == "@prime") {
     for (BufReset const &b : s.resets) {
       if (b.by_reader) {
-        MKS_CK(cudaMemset(b.p, b.value, b.bytes));
+        fill_buf_reset(b);
       }
     }
     MKS_CK(cudaMemset(s.g.stamps, 0, NSM * NSTAMP * 8));
@@ -914,7 +953,7 @@ static void static_host_reset(int r,
   GpuState &s = g_gpus[r];
   G &g = s.g;
   for (BufReset const &b : s.resets) {
-    MKS_CK(cudaMemsetAsync(b.p, b.value, b.bytes, st));
+    fill_buf_reset(b, st);
   }
   MKS_CK(cudaMemsetAsync(g.stamps, 0, NSM * NSTAMP * 8, st));
   g.gen = (unsigned)(launch_number + 1);

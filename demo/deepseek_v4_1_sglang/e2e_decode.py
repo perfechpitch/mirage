@@ -48,6 +48,8 @@ A.add_argument("--pos", type=int, default=None, help="the position (default: the
 A.add_argument("--layers", type=int, default=int(os.environ.get("DSV41_E2E_LAYERS", "40")), help="the chain's layers")
 A.add_argument("--reps", type=int, default=20, help="timed steps")
 A.add_argument("--warmup", type=int, default=3)
+A.add_argument("--build-only", action="store_true",
+               help="build and load the FUSE plan on all ranks, then exit before KV fill and decode")
 A.add_argument("--flush-l2-mb", type=int, default=512,
                help="per timed step, read this many MB to cold L2 (0 disables framework-side L2 flush)")
 A.add_argument("--out", default="/tmp/e2e_decode")
@@ -194,7 +196,21 @@ WO_B_LL = os.environ.get("DSV41_WO_B_LL", "0") != "0"
 # then mxfp8_ll wo_b. Forces FUSE=0 and WO_B_LL semantics (hc_coef in attn_pre).
 # DSV41_SA_FLASHMLA_OQ=1: FlashMLA writes mirage o_q; StaticAttnTail does wo_a+wo_b+mHC (no WO_B_LL).
 SA_FLASHMLA_OQ = os.environ.get("DSV41_SA_FLASHMLA_OQ", "0") != "0"
-SA_FLASHMLA = os.environ.get("DSV41_SA_FLASHMLA", "0") != "0" or SA_FLASHMLA_OQ
+SA_FLASHMLA_EINSUM = os.environ.get("DSV41_SA_FLASHMLA_EINSUM", "0") == "1"
+SA_MEGA_SWAPAB = os.environ.get("DSV41_SA_MEGA_SWAPAB", "0") == "1"
+SA_MEGA_DSM = os.environ.get("DSV41_SA_MEGA_DSM", "0") == "1"
+SA_MEGA_NATIVE_KV = SA_MEGA_DSM or os.environ.get("DSV41_SA_MEGA_NATIVE_KV", "0") == "1"
+if SA_MEGA_NATIVE_KV and (int(os.environ["STATIC_TOKENS"]) != 1 or WORLD != 8):
+    raise SystemExit("Mega native KV requires B=1 and TP8")
+if SA_MEGA_SWAPAB and (SA_FLASHMLA_OQ or SA_FLASHMLA_EINSUM):
+    raise SystemExit("Mega swap-AB requires the fused Mega projection path")
+SA_FLASHMLA = os.environ.get("DSV41_SA_FLASHMLA", "0") != "0" or SA_FLASHMLA_OQ or SA_FLASHMLA_EINSUM or SA_MEGA_SWAPAB
+if SA_MEGA_DSM and SA_FLASHMLA:
+    raise SystemExit("DSV41_SA_MEGA_DSM requires internal attention")
+if SA_MEGA_NATIVE_KV and SA_FLASHMLA and (not SA_MEGA_SWAPAB or FUSE):
+    raise SystemExit("External Mega native KV requires swap-AB and FUSE=0")
+if SA_FLASHMLA_EINSUM and SA_FLASHMLA_OQ:
+    raise SystemExit("FlashMLA+einsum and FlashMLA OQ are mutually exclusive")
 if SA_FLASHMLA_OQ:
     os.environ["DSV41_SA_FLASHMLA_OQ"] = "1"
     os.environ["DSV41_SA_FLASHMLA"] = "1"
@@ -219,6 +235,106 @@ if WO_B_LL:
     os.environ["DSV41_NO_ATTN_POST"] = "1"  # defensive if someone builds without WO_B_LL graph branch
 
 NO_MOE_POST = os.environ.get("DSV41_NO_MOE_POST", "0") != "0"
+# Both launch modes use the same ported arithmetic and mailbox protocol.
+MEGA_FUSE_CHAIN = os.environ.get("DSV41_MEGA_FUSE_CHAIN", "0") == "1"
+MEGA_GRAPH_SLOTS = os.environ.get("DSV41_MEGA_GRAPH_SLOTS", "0") == "1"
+if MEGA_GRAPH_SLOTS and (FUSE or MEGA_FUSE_CHAIN or SA_MEGA_DSM):
+    raise SystemExit("Mega Graph slots require DSV41_E2E_FUSE=0, DSV41_MEGA_FUSE_CHAIN=0 and DSV41_SA_MEGA_DSM=0")
+if MEGA_FUSE_CHAIN or MEGA_GRAPH_SLOTS:
+    if not ((FUSE or MEGA_GRAPH_SLOTS) and GRAPH and MHC and WORLD == 8 and int(os.environ["STATIC_TOKENS"]) == 1
+            and SA_MEGA_NATIVE_KV and not SA_FLASHMLA and not HOP_ON and not WO_B_LL
+            and not NO_MOE_POST and os.environ.get("DSV41_NO_ATTN_POST", "0") == "0"
+            and os.environ.get("DSV41_WO_B_NOP", "0") == "0"):
+        raise SystemExit("Mega decode chain requires native KV, B=1 TP8, CUDA Graph and in-kernel mHC")
+    sm_count = torch.cuda.get_device_properties(LOCAL).multi_processor_count
+    parity = os.environ.get("DSV41_MEGA_PARITY_WIP", "0") == "1"
+    wob_cluster = os.environ.get("DSV41_WOB_CLUSTER", "2" if parity else "1")
+    hcp_cluster = os.environ.get("DSV41_ATTN_HCP_CLUSTER", "1")
+    # The attention slot reserves room for the measured 120-CTA resident grid on B300.
+    # Only the fused launch shares this reservation with MoE.
+    attn_default = 28 if MEGA_GRAPH_SLOTS and sm_count == 148 else 0
+    free_sms = int(os.environ.get("STATIC_FREE_SMS_ATTN", attn_default))
+    if FUSE:
+        free_sms = max(free_sms, int(os.environ.get("STATIC_FREE_SMS_MOE", 0)))
+    woa_cluster = os.environ.get("DSV41_WOA_CLUSTER", "1")
+    cluster_w = 8 if (SA_MEGA_DSM or woa_cluster == "1" or wob_cluster in ("1", "2") or hcp_cluster == "1") else 1
+    sms = (sm_count - free_sms) // cluster_w * cluster_w
+    min_sms = 80 if SA_MEGA_DSM else 72
+    if not min_sms <= sms <= sm_count:
+        raise SystemExit(f"Mega decode chain requires {min_sms} to {sm_count} CTA lists for projection and attention")
+    if FUSE:
+        os.environ["STATIC_FREE_SMS_MOE"] = str(sm_count - sms)
+    if MEGA_GRAPH_SLOTS:
+        moe_sms = sm_count - int(os.environ.get("STATIC_FREE_SMS_MOE", "0"))
+        if not 0 < sms <= sm_count or not 0 < moe_sms <= sm_count:
+            raise SystemExit("Mega Graph slots require valid attention and MoE CTA budgets")
+        log(f"Mega Graph slot budgets: attention={sms} CTA lists, MoE={moe_sms} CTA lists")
+    os.environ.update({
+        "STATIC_FREE_SMS_ATTN": str(sm_count - sms),
+        "DSV41_SA_LOCAL_SOFTMAX": "1",
+        "DSV41_SA_WINDOW64": "1",
+        # A 2-CTA barrier cannot share the 8-CTA wo_a launch contract.
+        "DSV41_SA_WINDOW64_CLUSTER": "0",
+        "DSV41_WO_A_BF16": "1",
+        "DSV41_WO_A_MX_EPILOGUE": "1",
+        "DSV41_WOA_INVERSE_ROPE": "1",
+        "DSV41_WOA_CLUSTER": woa_cluster,
+        "DSV41_WOA_SHARE_READY": "1",
+        "DSV41_WOB_STAGE_READY": "1",
+        "DSV41_WO_B_WARP_MXFP8": "1",
+        "DSV41_WOB_CLUSTER": wob_cluster,
+        "DSV41_ATTN_HCP_CLUSTER": hcp_cluster,
+        "WO_B_PARTS": os.environ.get("WO_B_PARTS", "4" if wob_cluster == "2" else "2"),
+        "DSV41_ATTN_HOP_EPILOGUE": "1",
+        "DSV41_MOE_FP32_MAILBOX": "1",
+    })
+    _mega_defines = {
+        "DSV41_SA_V4_SWAPAB_TILE", "DSV41_SA_V4_SWAPAB_PV", "DSV41_SA_V4_TILE_SOFTMAX",
+        "DSV41_WOA_INVERSE_ROPE", "DSV41_MOE_BALANCED_EP",
+    }
+    if parity:
+        os.environ.setdefault("DSV41_HCP_DATA_RANKS", "5")
+        os.environ.update({"DSV41_MOE_FP32_MAILBOX": "0", "DSV41_MOE_LAMPORT": "1"})
+        _mega_defines.update({"DSV41_MEGA_PARITY_WIP", "DSV41_MOE_MEGA_SWIGLU",
+                              "DSV41_MOE_MEGA_FINALIZE", "DSV41_MOE_LAMPORT",
+                              "DSV41_MOE_MEGA_W13_PACK"})
+    _flags = os.environ.get("DSV41_STATIC_FLAGS", "").split()
+    os.environ["DSV41_STATIC_FLAGS"] = " ".join(
+        [flag for flag in _flags if not (flag.startswith("-D") and flag[2:].split("=", 1)[0] in _mega_defines)]
+        + [f"-D{name}=1" for name in sorted(_mega_defines)]
+    )
+
+if SA_MEGA_DSM:
+    if not MHC or HOP_ON or WO_B_LL or os.environ.get("DSV41_NO_ATTN_POST", "0") != "0" or os.environ.get("DSV41_WO_B_NOP", "0") != "0":
+        raise SystemExit("DSV41_SA_MEGA_DSM requires the native wo_b and in-kernel mHC path")
+    if not MEGA_FUSE_CHAIN:
+        sm_count = torch.cuda.get_device_properties(LOCAL).multi_processor_count
+        free_sms = max(int(os.environ.get("STATIC_FREE_SMS_ATTN", 0)),
+                       int(os.environ.get("STATIC_FREE_SMS_MOE", 0)) if FUSE else 0)
+        sms = (sm_count - free_sms) // 8 * 8
+        if sms < 80:
+            raise SystemExit("DSV41_SA_MEGA_DSM needs at least 80 CTA lists for sparse attention and wo_a")
+        os.environ["STATIC_FREE_SMS_ATTN"] = str(sm_count - sms)
+        if FUSE:
+            os.environ["STATIC_FREE_SMS_MOE"] = str(sm_count - sms)
+    os.environ.update({"DSV41_WO_B_WARP_MXFP8": "1", "DSV41_WOB_CLUSTER": "2", "WO_B_PARTS": "4",
+                       "DSV41_ATTN_HOP_EPILOGUE": "1", "DSV41_ATTN_HCP_CLUSTER": "1", "DSV41_HCP_DATA_RANKS": "5"})
+
+# Default to balanced TP4 x EP2 with an FP32 MoE mailbox on the measured path.
+# Keep explicit compiler overrides and the standalone/SGLang defaults intact.
+_moe_ep_define = "-DDSV41_MOE_BALANCED_EP"
+_static_flags = os.environ.get("DSV41_STATIC_FLAGS", "").split()
+_ep_flags = [f for f in _static_flags if f == _moe_ep_define or f.startswith(_moe_ep_define + "=")]
+_balanced_default = (FUSE and GRAPH and WORLD == 8 and int(os.environ["STATIC_TOKENS"]) == 1
+                     and not HOP_ON and not NO_MOE_POST)
+if _ep_flags or _balanced_default:
+    _ep_flag = _ep_flags[-1] if _ep_flags else _moe_ep_define + "=1"
+    if _ep_flag == _moe_ep_define:
+        _ep_flag += "=1"
+    os.environ["DSV41_STATIC_FLAGS"] = " ".join([f for f in _static_flags if f not in _ep_flags] + [_ep_flag])
+    if _ep_flag == _moe_ep_define + "=1":
+        os.environ.setdefault("DSV41_MOE_FP32_MAILBOX", "1")
+    log(f"MoE balanced EP: {_ep_flag}; FP32 mailbox: {os.environ.get('DSV41_MOE_FP32_MAILBOX', '0')}")
 HOP = None
 HOP_EPS = 0.0
 _GAMMA_ONES = None   # (12.59.5) a ones norm weight for the hop on an Engram host (its x_out is not used)
@@ -393,14 +509,18 @@ if PRE:
             p0, r0 = int(_lst(ADDR["positions"])[0]), int(_lst(ADDR["swa_out_cache_loc"])[0])
             ps = torch.arange(pos, pos - W, -1, dtype=torch.long, device=dev)   # positions pos .. pos - W + 1
             win = w["window_cache"]
-            win.zero_()
-            win[0].index_copy_(0, ps % W, src[ps - p0 + r0])                    # (row(p) = r0 + p - p0)
+            rows = win.new_empty((T, W, Lm.attn_demo.ROW)) if SA_MEGA_NATIVE_KV else win
+            rows.zero_()
+            rows[0].index_copy_(0, ps % W, src[ps - p0 + r0])                    # (row(p) = r0 + p - p0)
+            if SA_MEGA_NATIVE_KV:
+                win.copy_(Lm.attn_demo.mega_kv_from_legacy(rows))
         if variant.startswith("full"):      # a Reuse / Reindex layer shares its source's tensors (Sources)
             skip = _first_page() * (256 // sa.ratio)
             cap = w["compress_cache"].shape[1]
             cc = _pool_paged(L, "compress_cache", Lm.attn_demo.CROW, skip, cap)
             if cc is not None:
-                w["compress_cache"].copy_(cc)
+                w.get("compress_cache_data", w["compress_cache"]).copy_(
+                    Lm.attn_demo.mega_kv_from_legacy(cc) if SA_MEGA_NATIVE_KV else cc)
             ik = _pool_paged(L, "index_k", Lm.attn_demo.IROW, skip, cap)
             if ik is not None and "index_k" in w:
                 w["index_k"].copy_(ik)
@@ -619,6 +739,8 @@ TABLES = None
 if SHARE_TABLES:
     TABLES = {"positions": positions, "window_loc": torch.zeros(T, dtype=torch.int32, device=dev),
               "window_rows": torch.zeros(T, Lm.attn_demo.W, dtype=torch.int32, device=dev)}
+    if SA_MEGA_DSM:
+        TABLES["window_lengths"] = torch.zeros_like(positions, dtype=torch.int32)
 t0 = time.perf_counter()
 _phase_t = {}
 def _ph(k, t):
@@ -678,6 +800,15 @@ for L in range(a.layers):
                       engram_kv=_kv, head=head,
                       step_gen=(STEP_GEN if _kv is not None else None),
                       prefetched=(_pf_fut.get(L).result() if _pf_fut else None))
+    if MEGA_GRAPH_SLOTS:
+        ac, mc = sa.info["cluster_size"], sm.info["cluster_size"]
+        attn_lists = {len(lists) for lists in sa.info["plan"]["lists"]}
+        moe_lists = {len(lists) for lists in sm.info["plan"]["lists"]}
+        if ac != cluster_w or mc == 8 or attn_lists != {sms} or moe_lists != {moe_sms}:
+            raise RuntimeError(f"Mega Graph slots L{L}: attention {attn_lists}/cluster {ac}, "
+                               f"MoE {moe_lists}/cluster {mc}; expected CTA budgets {sms}/{moe_sms} "
+                               f"and cluster widths {cluster_w}/non-8")
+        log(f"L{L} Mega Graph slots: attention={sms}/cluster {ac}, MoE={moe_sms}/cluster {mc}")
     moe.append(sm)
     _ph("StaticMoE", _t_ph)
     log(f"L{L} {variants[L]}: attn+MoE built, {(time.perf_counter() - t0) / 60:.1f} min, "
@@ -776,6 +907,15 @@ if FUSE:
         log(f"loaded {len(fused)} fused layers (queued {_tq:.1f} s, total {(time.perf_counter() - t0) / 60:.1f} min)")
     log(f"built {len(fused)} fused layers in {(time.perf_counter() - t0) / 60:.1f} min on rank {RANK}")
 
+if a.build_only:
+    torch.cuda.synchronize()
+    dist.barrier()
+    log(f"build-only: loaded {a.layers} layers on all {WORLD} ranks; no decode launched")
+    for layer in fused + attn + moe:
+        layer.sk.finalize()
+    dist.barrier()
+    dist.destroy_process_group()
+    os._exit(0)
 
 # The caches are either the prefill's real bytes (--inputs-dir) or, with no prefill, the layer demos' random fill.
 #
@@ -801,21 +941,23 @@ for L, sa in enumerate(attn):
         # 40-layer chain pushes them through every mHC residual until x is all NaN by L3 (ratio 2's first layer).
         # Mask them here: the same random bytes, only the NaN encodings removed.
         cc = sa.w.get("compress_cache")
-        if cc is not None:                    # rows are D//2 value bytes then D//16 scale bytes
+        if cc is not None and not SA_MEGA_NATIVE_KV:  # legacy rows only
             cc[..., :Lm.attn_demo.D // 2].bitwise_and_(0xFE)
         ik = sa.w.get("index_k")              # rows are 64 value bytes then 4 scale bytes
         if ik is not None:
             ik[..., :64].bitwise_and_(0xFE)
     Lm.attn_demo.window_tables(sa.w)          # (the real dump's rows too: the table is a function of positions)
+    Lm.attn_demo.compress_lengths(sa.w, sa.ratio)
 if ZERO_KV:                                   # diagnosis only: K = 0 everywhere (value AND scale bytes), so
     for sa in attn:                           # S = q . 0 = 0 and no KV byte can produce a NaN; any NaN left is
         for nm in ("compress_cache", "index_k", "window_cache"):   # the q side or the kernel's own arithmetic
-            t = sa.w.get(nm)
+            t = sa.w.get("compress_cache_data", sa.w.get(nm)) if nm == "compress_cache" else sa.w.get(nm)
             if t is not None:
                 t.zero_()
-if MASK_FF:                                   # diagnosis only: 0xFF is NaN in e4m3, and the dump has some in its
+if MASK_FF:                                   # legacy import diagnostic
     for sa in attn:
-        for nm, nv in (("compress_cache", Lm.attn_demo.D // 2), ("index_k", 64)):   # value bytes. Masking says
+        fields = (("index_k", 64),) if SA_MEGA_NATIVE_KV else (("compress_cache", Lm.attn_demo.D // 2), ("index_k", 64))
+        for nm, nv in fields:   # value bytes. Masking says
             t = sa.w.get(nm)                  # whether the chain reads them at all
             if t is not None:
                 t.view(torch.uint8)[..., :nv].bitwise_and_(0xFE)
@@ -1771,6 +1913,9 @@ def step():
         print(f"[e2e] rank {RANK} entering the step: rows {T}, positions {int(p[0])}", flush=True)
     if TABLES is not None:                   # once for the step: every attention layer reads these (see attn's build)
         Lm.attn_demo.window_tables(TABLES)
+        if SA_MEGA_DSM:
+            for sa in attn:
+                Lm.attn_demo.compress_lengths(sa.w, sa.ratio)
     Lm.set_launch_stream()                   # (all 80 launches are on this step's stream: cached, see _launch)
     if DRIFT_US is not None and RANK == DRIFT_US[0]:   # (12.59.10) this rank starts its step late: the drift injection
         torch.cuda._sleep(int(DRIFT_US[1] * 1e-6 * _DRIFT_CLK))
@@ -1948,7 +2093,7 @@ if SA_FLASHMLA:
     import flashmla_attn_core as _fmc
     SA_CORES = []
     for _i, _sa in enumerate(attn):
-        _core = _fmc.FlashMlaWoA(dev, max_pos=int(_sa.w["freqs_cis"].shape[0]))
+        _core = _fmc.FlashMlaWoA(dev, max_pos=int(_sa.w["freqs_cis"].shape[0]), mega_swapab=SA_MEGA_SWAPAB)
         _w = _sa.w["wo_a_weight"]
         if _w.dtype != torch.bfloat16:
             raise SystemExit(f"SA_FLASHMLA needs bf16 wo_a, got {_w.dtype}")
@@ -1960,6 +2105,12 @@ if SA_FLASHMLA:
             _ww = _w if _w.dim() == 2 else _w.view(-1, _w.shape[-1])
             assert _ww.shape[-1] == 4096 and _ww.shape[0] == 1024, _ww.shape
             _core.set_weights(_ww, _sa.w["freqs_cis"])
+            if SA_FLASHMLA_EINSUM:
+                _core.enable_stock_einsum()
+            # Both projection variants consume the same live compressed KV.
+            if _sa.variant != "swa":
+                _core.bind_compressed(_sa.w["compress_cache"], _sa.w["compress_idx"],
+                                      _sa.w["compress_pages"])
         SA_CORES.append(_core)
     log(f"[sa_flashmla] prepared FlashMlaWoA x {len(SA_CORES)} oq={int(SA_FLASHMLA_OQ)}")
     if SA_FLASHMLA_OQ:
@@ -2177,7 +2328,9 @@ if os.environ.get("DSV41_E2E_HOP_POOL"):
 # that turns "the output is NaN" into "L3 or L4, by timing" (FINDINGS_correctness.md §4). Ran on the default path
 # too, not only under DEBUG: a run whose numbers are NaN must not read as a clean step.
 def _fin(t):
-    return t is None or bool(torch.isfinite(t).all())
+    if t is None:
+        return not SA_MEGA_DSM
+    return t.numel() > 0 and bool(torch.isfinite(t).all())
 
 bad = []
 for i in range(a.layers):
@@ -2186,8 +2339,22 @@ for i in range(a.layers):
     if not _fin(moe[i].w.get("x_out")):
         bad.append(f"moe L{i}")
 lg = moe[-1].w.get("logits") if moe[-1].head else None
-if lg is not None and not _fin(lg):
+# The head is built only in the full 40 layer stack (the builder's `_head` guard), so a
+# partial run (--layers 1, the crash repro) has no logits and must not be asked for
+# them: doing that failed every probe on "head" while every layer it did produce was
+# finite. The full stack must still materialize finite logits, and any logits that do
+# exist are still checked.
+if lg is None:
+    if a.layers == 40:
+        bad.append("head")
+elif not _fin(lg):
     bad.append("head")
+if SA_MEGA_DSM:
+    # The fused path must materialize every expected output on every TP rank.
+    failures = [None] * WORLD
+    dist.all_gather_object(failures, bad, group=GROUP)
+    if any(failures):
+        raise RuntimeError(f"Mega DSM output validation failed by TP rank: {failures}")
 if RANK == 0:
     if bad:
         log(f"NOT FINITE in {len(bad)} sublayers, the first is {bad[0]}: {', '.join(bad[:8])}"
@@ -2645,6 +2812,16 @@ if RANK == 0:
                         t.detach().contiguous().cpu().view(torch.uint16).numpy().tofile(
                             os.path.join(CHAINDUMP, f"{pre}{li}_{key}.bin"))
         log(f"wrote the chain dump to {CHAINDUMP}")
+
+# Keep rank-local MoE rows separate: only their cross-rank sum represents
+# the same logical experts in both TP layouts.
+if os.environ.get("DSV41_E2E_DUMP_MOE0", "0") == "1":
+    layer = fused[0] if FUSE else moe[0]
+    prefix = "m." if FUSE else ""
+    buffers = {**layer.w, **layer.bufs[0]}
+    keys = ("pairs", "routed_rows", "sd_part")
+    torch.save({k: buffers[prefix + k].detach().cpu() for k in keys},
+               os.path.join(a.out, f"moe0_rank{RANK}.pt"))
 if a.task_times:
     # The span's own composition: per SM, the tasks it ran and how long each took (an entry's start to the next entry's
     # start; the last one's end is its own last warp). Needs the timing build (DSV41_STATIC_TIMING=1).

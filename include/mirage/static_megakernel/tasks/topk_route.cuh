@@ -31,11 +31,96 @@
 // sqrt(softplus(logit)) (softplus's threshold 20; IEEE expf, log1pf, sqrtf),
 // weights = scores / (sum + 1e-20) with the K = 6 scores summed in torch's
 // order, and the K pairs sorted by expert id (MoE.forward adds the experts'
-// outputs in that order).
+// outputs in that order). DSV41_MEGA_PARITY_WIP=1 selects Mega's installed
+// SGLang warp-router arithmetic for the text top-6 gate. The packed pairs then
+// carry descending biased-score slots (ties: ascending expert ID); the MoE
+// builds its expert-major schedule separately.
 #pragma once
 #include "../core.cuh"
 
 namespace static_mk {
+
+#if defined(DSV41_MEGA_PARITY_WIP) && DSV41_MEGA_PARITY_WIP
+// Adapted from sgl-nvidia-mega 1984e1d, gate_topk.cuh (Apache-2.0;
+// Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES). The installed SGLang
+// uses gate reference 2: warp sqrt_softplus and xor reductions 1, 2, 4.
+namespace mega_text_gate {
+__device__ __forceinline__ float add(float a, float b) {
+  float d;
+  asm("add.rn.f32 %0, %1, %2;" : "=f"(d) : "f"(a), "f"(b));
+  return d;
+}
+__device__ __forceinline__ float mul(float a, float b) {
+  float d;
+  asm("mul.rn.f32 %0, %1, %2;" : "=f"(d) : "f"(a), "f"(b));
+  return d;
+}
+__device__ __forceinline__ float fma(float a, float b, float c) {
+  float d;
+  asm("fma.rn.f32 %0, %1, %2, %3;" : "=f"(d) : "f"(a), "f"(b), "f"(c));
+  return d;
+}
+__device__ __forceinline__ float max(float a, float b) {
+  float d;
+  asm("max.f32 %0, %1, %2;" : "=f"(d) : "f"(a), "f"(b));
+  return d;
+}
+__device__ __forceinline__ float score(float s) {
+  constexpr float HALF_L2E = 0.72134751081466674805f;
+  constexpr float HALF_L2E_LO = 9.6298151675000553951e-09f;
+  constexpr float LN2 = 0.69314718246459960938f;
+  float const nx = max(__uint_as_float(__float_as_uint(s) | 0x80000000u), -500.0f);
+  float const n_shift = fma(nx, HALF_L2E, 12582912.0f);
+  float const n = add(n_shift, -12582912.0f);
+  float const f = fma(nx, HALF_L2E_LO, fma(nx, HALF_L2E, -n));
+  float const fl = mul(f, LN2);
+  float e = fma(fl, 1.0f / 5040.0f, 1.0f / 720.0f);
+  e = fma(e, fl, 1.0f / 120.0f);
+  e = fma(e, fl, 1.0f / 24.0f);
+  e = fma(e, fl, 1.0f / 6.0f);
+  e = fma(e, fl, 0.5f);
+  e = fma(e, fl, 1.0f);
+  e = fma(e, fl, 1.0f);
+  float const w = max(__uint_as_float(__float_as_uint(e) +
+                                     (__float_as_uint(n_shift) << 23)), 0.0f);
+  float const z = mul(w, w);
+  float const d = add(z, 2.0f);
+  float inv0;
+  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(inv0) : "f"(d));
+  float const inv = fma(inv0, fma(-d, inv0, 1.0f), inv0);
+  float const t = mul(z, inv);
+  float const t2 = mul(t, t);
+  float poly = fma(t2, 1.0f / 13.0f, 1.0f / 11.0f);
+  poly = fma(poly, t2, 1.0f / 9.0f);
+  poly = fma(poly, t2, 1.0f / 7.0f);
+  poly = fma(poly, t2, 1.0f / 5.0f);
+  poly = fma(poly, t2, 1.0f / 3.0f);
+  float const two_inv = add(inv, inv);
+  float const r = fma(mul(two_inv, t2), poly, two_inv);
+  unsigned pos;
+  asm("{ .reg .pred p; setp.gtu.f32 p, %1, 0f00000000; "
+      "selp.u32 %0, 1, 0, p; }" : "=r"(pos) : "f"(s));
+  float const sp = pos ? fma(z, r, s) : r;
+  float root;
+  asm("sqrt.approx.ftz.f32 %0, %1;" : "=f"(root) : "f"(sp));
+  return mul(root, pos ? 1.0f : w);
+}
+__device__ __forceinline__ float rank_score(float score, float bias) {
+  float const biased = add(score, bias);
+  return biased == biased ? add(biased, 0.0f) : -1e30f;
+}
+__device__ __forceinline__ float sum_top6(float const *w) {
+  return add(add(add(w[0], w[1]), add(w[2], w[3])), add(w[4], w[5]));
+}
+__device__ __forceinline__ float weight(float w, float sum, float scale) {
+  // Mega's text path passes eps = 0; it guards the denominator before div.full.
+  float const norm = sum > 0.0f ? sum : 1.0f;
+  float q;
+  asm("div.full.f32 %0, %1, %2;" : "=f"(q) : "f"(w), "f"(norm));
+  return mul(q, scale);
+}
+} // namespace mega_text_gate
+#endif
 
 // the scratch below is in the ring area (from the dynamic base: no load is in
 // flight during topk_route)
@@ -161,14 +246,23 @@ __device__ __forceinline__ void topk_route_task(float const *bias,
 #pragma unroll
       for (int k = 0; k < 4; k++) {
         int const e = threadIdx.x * 4 + k;
-        float sg;
-        if constexpr (SCORE == 0) {
-          sg = 1.0f / (1.0f + __expf(-lg4[k]));
-        } else { // torch: softplus (x > 20 ? x : log1p(exp(x))), then sqrt
-          sg = sqrtf(lg4[k] > 20.0f ? lg4[k] : log1pf(expf(lg4[k])));
+        float sg, biased;
+#if defined(DSV41_MEGA_PARITY_WIP) && DSV41_MEGA_PARITY_WIP
+        if constexpr (SCORE == 1) {
+          sg = mega_text_gate::score(lg4[k]);
+          biased = mega_text_gate::rank_score(sg, bs4[k]);
+        } else
+#endif
+        {
+          if constexpr (SCORE == 0) {
+            sg = 1.0f / (1.0f + __expf(-lg4[k]));
+          } else { // torch: softplus (x > 20 ? x : log1p(exp(x))), then sqrt
+            sg = sqrtf(lg4[k] > 20.0f ? lg4[k] : log1pf(expf(lg4[k])));
+          }
+          biased = sg + bs4[k];
         }
         sc_s[e] = sg;
-        uint32_t u = __float_as_uint(sg + bs4[k]);
+        uint32_t u = __float_as_uint(biased);
         u = (u & 0x80000000u)
                 ? ~u
                 : (u | 0x80000000u); // float -> unsigned with the same order
@@ -233,21 +327,25 @@ __device__ __forceinline__ void topk_route_task(float const *bias,
     }
     __syncthreads();
     if (threadIdx.x < K) {
-      float sum = 0.f;
-      if constexpr (SCORE == 0) {
-        for (int k = 0; k < K; k++) {
-          sum += wsel_s[k];
-        }
-      } else { // torch's sum of a [T, 6] row (fitted on the golden cases)
-        sum = ((wsel_s[0] + wsel_s[4]) + wsel_s[2]) +
-              ((wsel_s[1] + wsel_s[5]) + wsel_s[3]);
-      }
-      if (real) {
-        float w;
-        unsigned at = threadIdx.x; // the pair's place in the token's K
+      float w;
+      unsigned at = threadIdx.x; // the pair's place in the token's K
+#if defined(DSV41_MEGA_PARITY_WIP) && DSV41_MEGA_PARITY_WIP
+      if constexpr (SCORE == 1) {
+        float const sum = mega_text_gate::sum_top6(wsel_s);
+        float const scale = SCALE_BITS == 0 ? 1.0f : __int_as_float(SCALE_BITS);
+        w = mega_text_gate::weight(wsel_s[threadIdx.x], sum, scale);
+      } else
+#endif
+      {
+        float sum = 0.f;
         if constexpr (SCORE == 0) {
+          for (int k = 0; k < K; k++) {
+            sum += wsel_s[k];
+          }
           w = wsel_s[threadIdx.x] / sum;
-        } else {
+        } else { // torch's sum of a [T, 6] row (fitted on the golden cases)
+          sum = ((wsel_s[0] + wsel_s[4]) + wsel_s[2]) +
+                ((wsel_s[1] + wsel_s[5]) + wsel_s[3]);
           w = wsel_s[threadIdx.x] / (sum + 1e-20f);
           at = 0; // sorted by expert id (the ids are distinct)
           for (int k = 0; k < K; k++) {
@@ -257,6 +355,8 @@ __device__ __forceinline__ void topk_route_task(float const *bias,
         if constexpr (SCALE_BITS != 0) {
           w *= __int_as_float(SCALE_BITS);
         }
+      }
+      if (real) {
 #pragma unroll
         for (int j = 0; j < DUP; j++) {
           pairs[t * (K * DUP + SHARED) + at * DUP + j] =

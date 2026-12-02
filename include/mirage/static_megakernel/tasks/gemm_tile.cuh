@@ -8,6 +8,7 @@
 // buffer straight into the ring's stages, each 16 B as soon as it is written.
 #pragma once
 #include "../core.cuh"
+#include "act_quant.cuh"
 
 namespace static_mk {
 
@@ -69,7 +70,66 @@ __device__ __forceinline__ void tile_epilogue(
 // activation comes through j.amap (polled, act_k, sm unused). Returns after the
 // epilogue published the result (warps 2..5) or after the last stage was armed
 // / issued (the others).
-template <int ROWS = 128, bool POLLED = false>
+__device__ __forceinline__ void woa_store_quant(unsigned char *out, int N,
+                                                 int row0, int row, float sum) {
+  sum = bf16r(sum);
+  float amax = fabsf(sum);
+  for (int d = 16; d; d >>= 1)
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, d));
+  int const ex = xq_exponent(amax);
+  out[row0 + row] = cvt_e4m3_nv(sum * __uint_as_float((127u - ex) << 23));
+  unsigned char *sf = out + N + (size_t)(row0 / 128) * SF_CHUNK;
+  if ((row & 31) == 0) sf[row >> 5] = ex + 127;
+  if (row >= 4 && row < 16) sf[row] = 0;
+  if (row > 0 && row < 32)
+    reinterpret_cast<uint4 *>(sf)[row] = make_uint4(0, 0, 0, 0);
+}
+
+__device__ __forceinline__ void woa_cluster_sync() {
+  asm volatile("fence.release.sync_restrict::shared::cta.cluster;\n\t"
+               "barrier.cluster.arrive.relaxed.aligned;\n\t"
+               "barrier.cluster.wait.aligned;\n\t"
+               "fence.acquire.sync_restrict::shared::cluster.cluster;" ::: "memory");
+}
+
+// B=1 wo_a: the last arriving K part reduces in split order and writes
+// MXFP8 once, in the same layout consumed by the wo_b tensor maps.
+template <bool MX_READY>
+__device__ __forceinline__ void woa_quant_tile(
+    unsigned char *out, float *parts, uint32_t *cnt, int N, int row0,
+    int split, int splits, int row, float v) {
+  __shared__ int last;
+  int const col = row0 + row;
+  parts[(size_t)split * N + col] = v;
+  asm volatile("bar.sync 1, 128;" ::: "memory");
+  if (threadIdx.x == 64) {
+    uint32_t old;
+    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                 : "=r"(old) : "l"(cnt + 1 + row0 / 128) : "memory");
+    last = old + 1 == splits;
+  }
+  asm volatile("bar.sync 1, 128;" ::: "memory");
+  if (last) {
+    float sum = 0.f;
+    for (int p = 0; p < splits; ++p) {
+      uint32_t bits;
+      asm volatile("ld.relaxed.gpu.global.b32 %0, [%1];"
+                   : "=r"(bits) : "l"(parts + (size_t)p * N + col) : "memory");
+      float const v = __uint_as_float(bits);
+      sum = p == 0 ? v : sum + v;
+    }
+    woa_store_quant(out, N, row0, row, sum);
+    asm volatile("bar.sync 1, 128;" ::: "memory");
+    if (threadIdx.x == 64) {
+      if constexpr (MX_READY) cnt_add(cnt + 1 + N / 128 + row0 / 128, 1);
+      cnt_add(cnt, splits);
+    }
+  }
+}
+
+template <int ROWS = 128, bool POLLED = false, bool MX = false,
+          bool MX_READY = false, bool SHARE_READY = false, bool MX_CLUSTER = false,
+          bool MX_STAGED = false>
 __device__ __forceinline__ void gemm_tile_task(TileJob const &j,
                                                uint32_t base,
                                                uint32_t tb,
@@ -86,10 +146,48 @@ __device__ __forceinline__ void gemm_tile_task(TileJob const &j,
                                                __nv_bfloat16 const *polled,
                                                int act_k,
                                                char *sm,
-                                               int s0 STAGE_STAMP_PARAM) {
+                                               int s0 STAGE_STAMP_PARAM, float *mx_parts = nullptr, int mx_splits = 0,
+                                               float2 const *rope = nullptr,
+                                               uint32_t const *share_cnt = nullptr,
+                                               int shares = 0,
+                                               int share_blocks = 0) {
   int const warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   int const a = acc_slot(wt), par = acc_round(wt) & 1;
-  if constexpr (POLLED) {
+  // After the CTA drains TMEM, the first ring tile can hold the DSM partials.
+  // Reusing it keeps the reduction inside the task's dynamic shared-memory budget.
+  auto *const cluster_parts = reinterpret_cast<float *>(sm);
+  float cluster_partial = 0.0f;
+  int cluster_row = -1;
+  if constexpr (MX_CLUSTER) {
+    if (warp == 0 && lane == 0) {
+      // Arm the weight loads first; the activation boxes join the same stage barriers.
+      prefill_weights<ROWS>(j, base, 0, j.nst);
+      gl = j.nst;
+      for (int s = 0; s < j.nst; ++s) {
+        if constexpr (SHARE_READY) {
+          int const owner = ((j.k0 + s + 1) * shares - 1) / share_blocks;
+          cnt_wait(share_cnt + 1 + owner, 1);
+          asm volatile("fence.proxy.async.global;" ::: "memory");
+        }
+        tma3(j.amap, rt.full0 + 8 * s, base + s * FSTAGE + W_STAGE,
+             0, 0, (j.k0 + s) * 2, EVICT_LAST);
+      }
+    }
+    if constexpr (!MX_STAGED) {
+      // Legacy split K owns one head and rotates its last 64 channels in place.
+      constexpr int LAST = 3;
+      if (warp == 2) {
+        mbar_wait(rt.full0 + 8 * LAST, 0);
+        auto *x = reinterpret_cast<__nv_bfloat162 *>(sm + LAST * FSTAGE + W_STAGE + TW * 128);
+        float2 const a = __bfloat1622float2(x[lane]);
+        float2 const f = rope[lane];
+        x[lane] = __floats2bfloat162_rn(__fmaf_rn(a.x, f.x, __fmul_rn(a.y, f.y)),
+                                       __fmaf_rn(a.y, f.x, -__fmul_rn(a.x, f.y)));
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+      }
+    }
+    __syncthreads();
+  } else if constexpr (POLLED) {
     if (warp == 0 && lane == 0) {
       load_job<ROWS>(j,
                      base,
@@ -105,13 +203,38 @@ __device__ __forceinline__ void gemm_tile_task(TileJob const &j,
     // 64-column half (cg / 8) % 2, 16-B chunk cg % 8 of row t; 128-B swizzle:
     // chunk c ^ (t % 8)
     int const c0 = j.k0 * 128;
+    if constexpr (SHARE_READY) {
+      if (threadIdx.x == 32) {
+        // Producer share s covers [floor(s*blocks/shares), floor((s+1)*blocks/shares)).
+        int const first = ((j.k0 + 1) * shares - 1) / share_blocks;
+        int const last = ((j.k0 + j.nst) * shares - 1) / share_blocks;
+        for (int s = first; s <= last; ++s) cnt_wait(share_cnt + 1 + s, 1);
+      }
+      __syncthreads();
+    }
     for (int v = threadIdx.x; v < T * j.nst * 16; v += 256) {
       int const t = v / (j.nst * 16), cg = v % (j.nst * 16), c = c0 + cg * 8;
       uint4 x;
-      do {
-        x = ld16_poll(reinterpret_cast<unsigned char const *>(
-            polled + (size_t)t * act_k + c));
-      } while (!valid16(x));
+      auto const *src = polled + (size_t)t * act_k + c;
+      if constexpr (SHARE_READY) {
+        x = ld16_poll(reinterpret_cast<unsigned char const *>(src));
+      } else {
+        do {
+          x = ld16_poll(reinterpret_cast<unsigned char const *>(src));
+        } while (!valid16(x));
+      }
+      if constexpr (MX) {
+        if ((c & 511) >= 448) {
+          auto *pairs = reinterpret_cast<__nv_bfloat162 *>(&x);
+#pragma unroll
+          for (int e = 0; e < 4; ++e) {
+            float2 const f = rope[((c & 511) - 448) / 2 + e];
+            float2 const a = __bfloat1622float2(pairs[e]);
+            pairs[e] = __floats2bfloat162_rn(__fmaf_rn(a.x, f.x, __fmul_rn(a.y, f.y)),
+                                            __fmaf_rn(a.y, f.x, -__fmul_rn(a.x, f.y)));
+          }
+        }
+      }
       int const s_ = cg >> 4, a_ = (cg >> 3) & 1, k_ = cg & 7;
       *reinterpret_cast<uint4 *>(sm + s_ * FSTAGE + W_STAGE + a_ * (TW * 128) +
                                  t * 128 + ((k_ ^ (t & 7)) << 4)) = x;
@@ -156,30 +279,70 @@ __device__ __forceinline__ void gemm_tile_task(TileJob const &j,
   } else if (warp >= 2 && warp <= 5) {
     float v[TW];
     int const row = drain_acc<ROWS>(tb, a, par, v);
-    if (ROWS == 128 || row >= 0) {
-      switch (mode) { // 128 rows: every thread has one
-        case COMBINE_SLOTS:
-          tile_epilogue<COMBINE_SLOTS>(out, N, row0, split, row, v);
-          break;
-        case COMBINE_ADD:
-          tile_epilogue<COMBINE_ADD>(out, N, row0, split, row, v);
-          break;
-        case COMBINE_STORE_BF16:
-          tile_epilogue<COMBINE_STORE_BF16>(out, N, row0, split, row, v);
-          break;
-        default:
-          tile_epilogue<COMBINE_STORE>(out, N, row0, split, row, v);
-          break;
+    if constexpr (MX_CLUSTER) {
+      cluster_row = row;
+      cluster_partial = v[0];
+    } else if constexpr (MX) {
+      static_assert(ROWS == 128);
+      woa_quant_tile<MX_READY>(static_cast<unsigned char *>(out), mx_parts, cnt, N,
+                     row0, split, mx_splits, row, v[0]);
+      return;
+    }
+    if constexpr (!MX_CLUSTER && !MX) {
+      if (ROWS == 128 || row >= 0) {
+        switch (mode) {
+          case COMBINE_SLOTS:
+            tile_epilogue<COMBINE_SLOTS>(out, N, row0, split, row, v);
+            break;
+          case COMBINE_ADD:
+            tile_epilogue<COMBINE_ADD>(out, N, row0, split, row, v);
+            break;
+          case COMBINE_STORE_BF16:
+            tile_epilogue<COMBINE_STORE_BF16>(out, N, row0, split, row, v);
+            break;
+          default:
+            tile_epilogue<COMBINE_STORE>(out, N, row0, split, row, v);
+            break;
+        }
+      }
+      asm volatile("bar.sync 1, 128;" ::: "memory");
+      if (threadIdx.x == 64 && mode != COMBINE_SLOTS) {
+        cnt_add(cnt + (mode == COMBINE_ADD ? row0 / 128 : 0), 1);
       }
     }
-    asm volatile(
-        "bar.sync 1, 128;" ::
-            : "memory"); // the 128 epilogue threads: their stores are done
-    if (threadIdx.x == 64 &&
-        mode != COMBINE_SLOTS) { // per 128-row block (a 64-row tile adds 1 too)
-                                 // / per task
-      cnt_add(cnt + (mode == COMBINE_ADD ? row0 / 128 : 0), 1);
+  }
+  if constexpr (MX_CLUSTER) {
+    static_assert(ROWS == 128 && T == 1 && MX && (SHARE_READY != MX_STAGED));
+    // CTA rank is the split-K coordinate. Each output warp reduces one
+    // 32-column quantization group in the original K-part order.
+    __syncthreads();
+    if (cluster_row >= 0) cluster_parts[cluster_row] = cluster_partial;
+    __syncthreads();
+    woa_cluster_sync();
+    if (split == 0) {
+      int const row = threadIdx.x;
+      if (row < 128) {
+        uint32_t const addr = su32(cluster_parts + row);
+        float sum = cluster_parts[row];
+#pragma unroll
+        for (uint32_t p = 1; p < 8; ++p) {
+          uint32_t remote;
+          float v;
+          asm volatile("mapa.shared::cluster.u32 %0, %1, %2;"
+                       : "=r"(remote) : "r"(addr), "r"(p));
+          asm volatile("ld.shared::cluster.f32 %0, [%1];"
+                       : "=f"(v) : "r"(remote) : "memory");
+          sum = __fadd_rn(sum, v);
+        }
+        woa_store_quant(static_cast<unsigned char *>(out), N, row0, row, sum);
+      }
+      __syncthreads();
+      if (threadIdx.x == 0) {
+        if constexpr (MX_READY) cnt_add(cnt + 1 + N / 128 + row0 / 128, 1);
+        cnt_add(cnt, 8);
+      }
     }
+    woa_cluster_sync(); // the peer partials stay live until the reads finish
   }
 }
 
@@ -221,6 +384,17 @@ __device__ __forceinline__ void run_gemm_tile(
                 WMAP = slot_at<MAP_SLOTS, 0>(), AMAP = slot_at<MAP_SLOTS, 1>();
   constexpr bool POLLED = param_at<PARAMS, 3>() == 1;
   constexpr int SKIP_LEN = param_or<PARAMS, 4, 0>();
+  constexpr bool MX = param_or<PARAMS, 5, 0>() != 0;
+  constexpr bool MX_READY = MX && param_or<PARAMS, 6, 0>() == 1;
+  constexpr bool SHARE_READY = MX && param_or<PARAMS, 7, 0>() == 1;
+  constexpr int MX_CLUSTER_MODE = param_or<PARAMS, 8, 0>();
+  constexpr bool MX_STAGED = MX && MX_CLUSTER_MODE == 2;
+  constexpr bool MX_CLUSTER = MX && (MX_CLUSTER_MODE == 1 || MX_STAGED);
+  static_assert(MX_CLUSTER_MODE != 3, "staged wo_a requires an 8-CTA schedule");
+  static_assert(!MX_CLUSTER || ((SHARE_READY != MX_STAGED) && SELF::y == 8 && K == 4096));
+  static_assert(!MX_STAGED || (!POLLED && MX_READY && param_or<ACT, 8, 0>() == 6));
+  static_assert(!SHARE_READY || (POLLED && ACT::counter >= 0 && ACT::z > 1 &&
+                                param_or<ACT, 9, 0>() == 1));
   static_assert(
       K > 0 && K % (128 * SELF::y) == 0,
       "params = {mode, K, N, polled}; each K part is whole 128-column tiles");
@@ -259,9 +433,22 @@ __device__ __forceinline__ void run_gemm_tile(
                 "the node's output buffer and counters");
   static_assert(WMAP + (POLLED ? 0 : 1) < MAX_MAPS && AMAP < MAX_MAPS,
                 "map slots");
-  if constexpr (POLLED) {
-    static_assert(ROWS == 128 && AMAP < 0 && ACT::buf >= 0,
-                  "polled: 128-row tasks, no activation map, ACT's buffer");
+  if constexpr (POLLED || MX_STAGED) {
+    if constexpr (MX_STAGED) {
+      // The graph's dedicated attention stage completed before this segment.
+      uint32_t rank, width;
+      asm volatile("mov.u32 %0, %%cluster_ctarank;" : "=r"(rank));
+      asm volatile("mov.u32 %0, %%cluster_nctarank;" : "=r"(width));
+      if (width != 8 || rank != uint32_t(tk.y)) {
+        if (threadIdx.x == 0) {
+          printf("[probe woa_staged] rank %u width %u tk (%d,%d) bidx %u grid (%u,%u,%u) buf %d\n",
+                 rank, width, tk.x, tk.y, blockIdx.x, gridDim.x, gridDim.y, gridDim.z, (int)SELF::buf);
+        }
+        return;
+      }
+    }
+    static_assert(ROWS == 128 && ACT::buf >= 0 && (!MX_CLUSTER || AMAP >= 0),
+                  "128-row projection from an attention buffer; clustered staging needs a TMA map");
     static_assert(pieces >= 2 && pieces <= SMAX,
                   "polled: 2..SMAX K tiles per task (both issuers need a "
                   "stage; the activation is "
@@ -276,11 +463,21 @@ __device__ __forceinline__ void run_gemm_tile(
     L.wt = 0;
     __syncthreads();
     TileJob const j = make_bf16_tile(
-        &maps.m[WMAP], nullptr, tk.x * ROWS, tk.y * pieces, pieces);
+        &maps.m[WMAP], MX_CLUSTER ? &maps.m[AMAP] : nullptr,
+        tk.x * ROWS, tk.y * pieces, pieces);
     // the output: this GPU's rows only, [K parts][T][N / GPUS] (its row blocks
     // [rank N / GPUS, + N / GPUS)), not the full width: a smaller buffer, and
     // the buffers allocated after it keep their addresses
-    gemm_tile_task<ROWS, true>(j,
+    constexpr int MX_PARTS = slot_or<BUF_SLOTS, 0, -1>();
+    float2 const *rope = nullptr;
+    if constexpr (MX) {
+      static_assert(T == 1 && K == 4096 && (MX_STAGED || MX_PARTS >= 0) && SELF::counter >= 0);
+    }
+    if constexpr (MX && !MX_STAGED) {
+      auto const *pos = buf_at<int const>(g, slot_at<BUF_SLOTS, 1>());
+      rope = buf_at<float2 const>(g, slot_at<BUF_SLOTS, 2>()) + size_t(*pos) * 32;
+    }
+    gemm_tile_task<ROWS, true, MX, MX_READY, SHARE_READY, MX_CLUSTER, MX_STAGED>(j,
                                L.base,
                                L.tb,
                                L.gl,
@@ -289,15 +486,18 @@ __device__ __forceinline__ void run_gemm_tile(
                                L.wt,
                                mode,
                                buf_at<void>(g, SELF::buf),
-                               N / GPUS,
+                               MX ? N : N / GPUS,
                                cnt_now(g) +
                                    (SELF::counter < 0 ? 0 : SELF::counter),
-                               tk.x * ROWS - g.rank * (N / GPUS),
+                               MX ? tk.x * ROWS : tk.x * ROWS - g.rank * (N / GPUS),
                                tk.y,
                                buf_at<__nv_bfloat16 const>(g, ACT::buf),
                                K,
                                L.sm,
-                               0 STAGE_STAMP_ARG(L.stage_stamps));
+                               0 STAGE_STAMP_ARG(L.stage_stamps),
+                               MX && !MX_STAGED ? buf_at<float>(g, MX_PARTS) : nullptr, SELF::y, rope,
+                               SHARE_READY ? cnt_now(g) + ACT::counter : nullptr,
+                               ACT::z, param_or<ACT, 5, 0>() == 0 ? K / 128 : 64);
     L.wt++;
   } else {
     TileJob const j = make_bf16_tile(&maps.m[ROWS == 64 ? WMAP + 1 : WMAP],
@@ -374,7 +574,10 @@ __device__ __forceinline__ void run_gemm_tile(
       L.wt = 0;
       __syncthreads();
     }
-    gemm_tile_task<ROWS>(j,
+    static_assert(!MX || (T == 1 && ROWS == 128 && SELF::counter >= 0));
+    constexpr int MX_PARTS = slot_or<BUF_SLOTS, 0, -1>();
+    static_assert(!MX || MX_PARTS >= 0);
+    gemm_tile_task<ROWS, false, MX, MX_READY>(j,
                          L.base,
                          L.tb,
                          L.gl,
@@ -390,7 +593,9 @@ __device__ __forceinline__ void run_gemm_tile(
                          nullptr,
                          0,
                          L.sm,
-                         npre STAGE_STAMP_ARG(L.stage_stamps));
+                         npre STAGE_STAMP_ARG(L.stage_stamps),
+                         MX ? buf_at<float>(g, MX_PARTS) : nullptr,
+                         SELF::y);
     L.wt++;
   }
 }

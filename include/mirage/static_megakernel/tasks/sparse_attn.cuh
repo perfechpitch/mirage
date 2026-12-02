@@ -43,6 +43,7 @@
 #pragma once
 #include "../core.cuh"
 #include "act_quant.cuh"
+#include <cstddef>
 
 namespace static_mk {
 
@@ -149,6 +150,197 @@ __device__ __forceinline__ void
   reinterpret_cast<uint4 *>(dst)[0] = make_uint4(o[0], o[1], o[2], o[3]);
   reinterpret_cast<uint4 *>(dst)[1] = make_uint4(o[4], o[5], o[6], o[7]);
 }
+
+#ifdef DSV41_SA_V4_SWAPAB_TILE
+// Eight 64-channel bands, each with 128 BF16 rows and a 128-B swizzle.
+constexpr int SA_TILE_K = (SA_OFF_K + 1023) & ~1023;
+constexpr int SA_TILE_Q = (SA_OFF_O + 1023) & ~1023;
+static_assert(SA_TILE_K + 128 * 512 * 2 <= SA_OFF_P);
+static_assert(SA_TILE_Q + 16 * 512 * 2 <= SA_OFF_I);
+
+__device__ __forceinline__ uint32_t sa_v4_tile_offset(int rows, int row, int c) {
+  return (c / 64 * rows + row) * 128 + (((c % 64 / 8) ^ (row & 7)) * 16);
+}
+
+__device__ __forceinline__ void sa_v4_load16(unsigned char const *, int, int,
+                                            __nv_bfloat16 *);
+
+__device__ __forceinline__ void sa_v4_swapab_tile(
+    unsigned char const *cache, int const *rows, bool window,
+    __nv_bfloat16 const *qs, float *ss, char *sm, uint32_t tb,
+    float scale, int lo, int hi) {
+  int const tid = threadIdx.x;
+  char *const kbuf = sm + SA_TILE_K;
+  char *const qbuf = sm + SA_TILE_Q;
+  uint32_t const mb = su32(sm + SA_OFF_B);
+  if (tid == 0) {
+    mbar_init(mb, 1);
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+  }
+  for (int i = tid; i < 128 * 32; i += 256) {
+    int const row = i / 32, c = (i % 32) * 16;
+    int const id = row >= lo && row < hi ? rows[window ? 127 - row : row] : -1;
+    alignas(16) __nv_bfloat16 v[16];
+    sa_v4_load16(cache, id, c / 16, v);
+    *reinterpret_cast<uint4 *>(kbuf + sa_v4_tile_offset(128, row, c)) =
+        *reinterpret_cast<uint4 const *>(v);
+    *reinterpret_cast<uint4 *>(kbuf + sa_v4_tile_offset(128, row, c + 8)) =
+        *reinterpret_cast<uint4 const *>(v + 8);
+  }
+  for (int i = tid; i < 16 * 64; i += 256) {
+    int const row = i / 64, c = (i % 64) * 8;
+    *reinterpret_cast<uint4 *>(qbuf + sa_v4_tile_offset(16, row, c)) = row < 8
+        ? *reinterpret_cast<uint4 const *>(qs + row * SA_QLD + c)
+        : make_uint4(0, 0, 0, 0);
+  }
+  asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+  __syncthreads();
+  if (tid == 0) {
+    constexpr uint32_t desc = (idesc_bf16(128) & ~(0x3fu << 17)) | (2u << 17);
+#pragma unroll 8
+    for (int band = 0; band < 8; ++band) {
+      uint64_t const a = mkdesc(su32(kbuf) + band * 128 * 128);
+      uint64_t const b = mkdesc(su32(qbuf) + band * 16 * 128);
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        uint32_t const accum = band != 0 || k != 0;
+        asm volatile("{ .reg .pred p; setp.ne.u32 p, %4, 0; "
+                     "tcgen05.mma.cta_group::1.kind::f16 [%0], %1, %2, %3, p; }"
+                     :: "r"(tb), "l"(a + 2 * k), "l"(b + 2 * k),
+                        "r"(desc), "r"(accum) : "memory");
+      }
+    }
+    tc_commit(mb);
+    mbar_wait(mb, 0);
+    fence_before();
+    asm volatile("mbarrier.inval.shared::cta.b64 [%0];" :: "r"(mb) : "memory");
+  }
+  __syncthreads();
+  if (tid < 128) {
+    float v[16];
+    fence_after();
+    tmem_ld_cols<16>(tb + (uint32_t(tid & 96) << 16), v);
+    bool const valid = tid >= lo && tid < hi && rows[window ? 127 - tid : tid] >= 0;
+#pragma unroll
+    for (int h = 0; h < 16; ++h) {
+      ss[h * SA_SLD + tid] = valid && h < 8 ? v[h] * scale : __uint_as_float(0xff800000u);
+    }
+  }
+}
+#ifdef DSV41_SA_V4_SWAPAB_PV
+// P is staged as [block][hi/lo][head][key], with each [16,64]
+// operand K-major and 128-B swizzled. V reads the same KV tile as QK,
+// with the A operand in MN-major orientation.
+constexpr int SA_PV_PLANE = 16 * 128;
+template <bool TILE_SOFTMAX>
+__device__ __forceinline__ void sa_v4_swapab_pv(char *sm, uint32_t tb) {
+  int const tid = threadIdx.x;
+  uint32_t const mb = su32(sm + SA_OFF_B);
+  if (tid == 0) {
+    mbar_init(mb, 1);
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+  }
+  asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+  __syncthreads();
+  if (tid == 0) {
+    constexpr uint32_t desc = 0x8058490u; // M128, N16, BF16, A MN-major
+#pragma unroll
+    for (int blk = 0; blk < 2; ++blk) {
+#pragma unroll
+      for (int residual = 0; residual < 2; ++residual) {
+        uint64_t const pb = mkdesc(su32(sm + SA_TILE_Q) + (blk * 2 + residual) * SA_PV_PLANE);
+#pragma unroll
+        for (int d = 0; d < 4; ++d) {
+          uint32_t const vb = su32(sm + SA_TILE_K) + d * (2 * 128 * 128) + blk * (64 * 128);
+          // MN-major descriptor: leading dimension crosses the 64-channel bands.
+          uint64_t const a = mkdesc(vb) | (denc(128 * 128) << 16);
+#pragma unroll
+          for (int k = 0; k < 4; ++k) {
+            uint32_t const accum = (TILE_SOFTMAX && blk != 0) || residual != 0 || k != 0;
+            uint32_t const dest = tb + (TILE_SOFTMAX ? 0 : blk * 64) + d * 16;
+            asm volatile("{ .reg .pred p; setp.ne.u32 p, %4, 0; "
+                         "tcgen05.mma.cta_group::1.kind::f16 [%0], %1, %2, %3, p; }"
+                         :: "r"(tb + blk * 64 + d * 16), "l"(a + 128 * k),
+                            "l"(pb + 2 * k), "r"(desc), "r"(accum) : "memory");
+          }
+        }
+      }
+    }
+    tc_commit(mb);
+    mbar_wait(mb, 0);
+    fence_before();
+    asm volatile("mbarrier.inval.shared::cta.b64 [%0];" :: "r"(mb) : "memory");
+  }
+  __syncthreads();
+}
+#endif
+#endif
+
+#ifdef DSV41_SA_V4_SWAPAB_QK
+// One Mega-oriented QK tile: KV [128,512] @ Q^t [512,8]. Stage each
+// 64-channel band in 128-B swizzled shared memory, then unpack the [128,8]
+// TMEM result into the existing softmax scratch. The caller applies key masks.
+__device__ __forceinline__ void sa_v4_swapab_qk(
+    __nv_bfloat16 const *ks, __nv_bfloat16 const *qs, float *ss,
+    char *sm, uint32_t tb, float scale, int valid_lo, int valid_hi,
+    int const *ids) {
+  int const tid = threadIdx.x;
+  char *const tile = sm + ((SA_OFF_O + 1023) & ~1023);
+  static_assert(((SA_OFF_O + 1023) & ~1023) + (128 + 8) * 128 <= SA_OFF_I);
+  constexpr int K_BYTES = 128 * 128;
+  uint32_t const mb = su32(sm + SA_OFF_B);
+  if (tid == 0) {
+    mbar_init(mb, 1);
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+  }
+  // N=8 instead of Mirage GEMM's configured token tile width TW.
+  constexpr uint32_t desc = (idesc_bf16(128) & ~(0x3fu << 17)) | (1u << 17);
+#pragma unroll 1
+  for (int band = 0; band < 8; ++band) {
+    // Fill both operands using vectors that correspond to one swizzle atom.
+    for (int i = tid; i < (128 + 8) * 8; i += 256) {
+      int const row = i / 8, chunk = i % 8;
+      auto const *src = row < 128 ? ks + row * SA_QLD : qs + (row - 128) * SA_QLD;
+      auto *dst = tile + row * 128 + (chunk ^ (row & 7)) * 16;
+      bool const load = row >= 128 ||
+          (row >= valid_lo && row < valid_hi && (!ids || ids[row] >= 0));
+      *reinterpret_cast<uint4 *>(dst) = load
+          ? *reinterpret_cast<uint4 const *>(src + band * 64 + chunk * 8)
+          : make_uint4(0, 0, 0, 0);
+    }
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+    __syncthreads();
+    if (tid == 0) {
+      uint64_t const a = mkdesc(su32(tile)), b = mkdesc(su32(tile) + K_BYTES);
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        uint32_t const accum = band != 0 || k != 0;
+        asm volatile("{ .reg .pred p; setp.ne.u32 p, %4, 0; "
+                     "tcgen05.mma.cta_group::1.kind::f16 [%0], %1, %2, %3, p; }"
+                     :: "r"(tb), "l"(a + 2 * k), "l"(b + 2 * k),
+                        "r"(desc), "r"(accum) : "memory");
+      }
+      tc_commit(mb);
+      mbar_wait(mb, band & 1);
+      if (band == 7) fence_before();
+    }
+    __syncthreads();
+  }
+  if (tid < 128) {
+    float v[8];
+    fence_after();
+    tmem_ld8(tb + (uint32_t(tid & 96) << 16), v);
+    bool const valid = tid >= valid_lo && tid < valid_hi && (!ids || ids[tid] >= 0);
+#pragma unroll
+    for (int h = 0; h < 16; ++h) {
+      ss[h * SA_SLD + tid] = valid && h < 8 ? v[h & 7] * scale : __uint_as_float(0xff800000u);
+    }
+  }
+  if (tid == 0) {
+    asm volatile("mbarrier.inval.shared::cta.b64 [%0];" :: "r"(mb) : "memory");
+  }
+}
+#endif
 
 // q for this task's 16 heads, from wq_b's QP K
 // parts in slots: polled (all loads in flight), added in part order -> bf16
@@ -318,6 +510,7 @@ __device__ __forceinline__ void sa_q_parts(float const *part,
 // cp.async 512 contiguous bytes of 2 or 3 rows. id -1:
 // zeros (src-size 0: a row of 0, the official's, with no masking in the
 // dequant). Dry pass (!real): row 0 for every row
+template <int KEYS = 128>
 __device__ __forceinline__ void sa_stage_rows(unsigned char const *ccache,
                                               int const *ids,
                                               int pr,
@@ -325,12 +518,13 @@ __device__ __forceinline__ void sa_stage_rows(unsigned char const *ccache,
                                               char *sm) {
   uint32_t const x = su32(sm + SA_OFF_X);
 #pragma unroll
-  for (int k = 0; k < 9; k++) {
+  for (int k = 0; k < (KEYS * 18 + 255) / 256; k++) {
     int const c = threadIdx.x + 256 * k, row = c / 18, o = 16 * (c - 18 * row);
+    if (c >= KEYS * 18) continue;
 #ifdef SA_DRY_NOLOAD // the dry pass stages zeros (src-size 0): the same instructions, no global loads
-    int const id = real ? ids[128 * pr + row] : -1;
+    int const id = real ? ids[KEYS * pr + row] : -1;
 #else
-    int const id = real ? ids[128 * pr + row] : 0;
+    int const id = real ? ids[KEYS * pr + row] : 0;
 #endif
     unsigned char const *src = ccache + (size_t)(id >= 0 ? id : 0) * SA_CROW + o;
     asm volatile(
@@ -365,13 +559,14 @@ __device__ __forceinline__ void sa_e2m1x8_bf16(uint32_t d, uint32_t (&o)[4]) {
 // significant bits). id -1: staged as zeros. Dry pass: into a scratch row. gk:
 // into these rows of global memory instead (the bf16 K buffer, rows SA_QLD
 // apart: sa_bf16k)
+template <int KEYS = 128>
 __device__ __forceinline__ void
     sa_dequant_rows(bool real, char *sm, __nv_bfloat16 *gk = nullptr) {
   int const w = threadIdx.x >> 5, l = threadIdx.x & 31;
   unsigned char const *const xs =
       reinterpret_cast<unsigned char const *>(sm + SA_OFF_X);
 #pragma unroll 1
-  for (int r0 = 16 * w; r0 < 16 * w + 16; r0 += 4) {
+  for (int r0 = (KEYS / 8) * w; r0 < (KEYS / 8) * (w + 1); r0 += 4) {
     uint32_t d[4][2], sb[4];
 #pragma unroll
     for (int j = 0; j < 4; j++) {
@@ -407,6 +602,393 @@ __device__ __forceinline__ void
           make_uint4(ov[0][0], ov[0][1], ov[0][2], ov[0][3]);
       *reinterpret_cast<uint4 *>(dst + 256) =
           make_uint4(ov[1][0], ov[1][1], ov[1][2], ov[1][3]);
+    }
+  }
+}
+
+// V4 rows are split into two planes within each 128-token page.
+__device__ __forceinline__ unsigned char const *sa_v4_data(
+    unsigned char const *cache, int id) {
+  return cache + (size_t)(id / 128) * (128 * 584) + (id % 128) * 576;
+}
+
+__device__ __forceinline__ void sa_v4_load16(
+    unsigned char const *cache, int id, int l, __nv_bfloat16 *dst) {
+  uint4 a = {}, b = {};
+  if (id >= 0) {
+    auto const *row = sa_v4_data(cache, id);
+    if (l < 28) {
+      auto const *sf = row - (id % 128) * 576 + 128 * 576 + (id % 128) * 8;
+      sa_dequant16(ld16_relaxed(row + 16 * l), sf[l / 4], dst);
+      return;
+    }
+    auto const *rope = row + 448 + (l - 28) * 32;
+    a = ld16_relaxed(rope);
+    b = ld16_relaxed(rope + 16);
+  }
+  reinterpret_cast<uint4 *>(dst)[0] = a;
+  reinterpret_cast<uint4 *>(dst)[1] = b;
+}
+
+// SwapAB lane maps and merge arithmetic adapted from sgl-nvidia-mega's
+// deepseek_v41/sm103/attention/src/core_lean.cu.
+// Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// Licensed under the Apache License, Version 2.0:
+// https://www.apache.org/licenses/LICENSE-2.0
+// This material is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+// CONDITIONS OF ANY KIND, either express or implied.
+// V4 native attention stage. Each rank produces one 64-key partial, then
+// merges within its exact physical cluster. All ranks use the same sm base.
+// The stage runs eight warps, the fused megakernel's CTA size; PV takes two passes to cover D (12.62.135).
+// This dedicated stage's operands are Mirage's Q parts and its own cache pointers, not
+// Mega's v41_new pool ABI; the in-FUSE V4 reader (sa_v4_load16 above) is the one that
+// consumes the native 584-byte pages directly.
+constexpr int SA_MEGA_MODE = 6;
+// Eight warps: the tile the fused static megakernel launches (static_schedule's THREADS). The geometry below only
+// needs the warps to divide the work; it does not need sixteen of them.
+constexpr int SA_MEGA_THREADS = 256;
+constexpr int SA_MEGA_KEYS = 64;
+constexpr int SA_MEGA_HEADS = 8;
+constexpr int SA_MEGA_DIM = 512;
+constexpr int SA_MEGA_SCORE_LD = 68, SA_MEGA_PROB_LD = 72;
+// Mega launch allocation on GB300/B300, including its sparse residency pad.
+constexpr int SA_MEGA_WINDOW_SMEM = 90368;
+constexpr int SA_MEGA_SPARSE_SMEM = 115728;
+
+template <class PARAMS>
+constexpr int sa_mega_smem() {
+  return param_or0<PARAMS, 5>() > 0 ? SA_MEGA_SPARSE_SMEM : SA_MEGA_WINDOW_SMEM;
+}
+
+template <class PARAMS>
+constexpr int SA_MEGA_MIN_BLOCKS = param_or0<PARAMS, 5>() > 0 ? 2 : 1;
+
+struct alignas(16) SaMegaShared {
+  __nv_bfloat16 q[SA_MEGA_HEADS][SA_QLD];
+  union {
+    __nv_bfloat16 k[SA_MEGA_KEYS][SA_QLD];
+    float o[SA_MEGA_HEADS][SA_OSLD];
+  } kv;
+  float score[2 * SA_MEGA_HEADS][SA_MEGA_SCORE_LD];
+  __nv_bfloat16 prob[SA_MEGA_HEADS][SA_MEGA_PROB_LD];
+  float2 stats[SA_MEGA_HEADS];
+  int ids[SA_MEGA_KEYS];
+};
+static_assert(alignof(SaMegaShared) == 16 && sizeof(SaMegaShared) == 80704);
+static_assert(offsetof(SaMegaShared, stats) % 8 == 0 && SA_OSLD % 2 == 0);
+static_assert(SA_MEGA_THREADS == 8 * 32 && SA_MEGA_KEYS == 2 * 32 &&
+              SA_MEGA_HEADS * SA_MEGA_DIM % (4 * SA_MEGA_THREADS) == 0);
+
+__device__ __forceinline__ void sa_mega_ldsm_x2(uint32_t addr, uint32_t (&r)[2]) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];"
+               : "=r"(r[0]), "=r"(r[1]) : "r"(addr));
+}
+
+__device__ __forceinline__ float2 sa_mega_dsm_pair(float2 const *local, int rank) {
+  uint32_t remote;
+  float2 v;
+  asm volatile("mapa.shared::cluster.u32 %0, %1, %2;"
+               : "=r"(remote) : "r"(su32(local)), "r"(rank));
+  asm volatile("ld.shared::cluster.v2.f32 {%0, %1}, [%2];"
+               : "=f"(v.x), "=f"(v.y) : "r"(remote) : "memory");
+  return v;
+}
+
+__device__ __forceinline__ void sa_mega_cluster_sync() {
+  asm volatile("barrier.cluster.arrive.release.aligned;\n\t"
+               "barrier.cluster.wait.acquire.aligned;" ::: "memory");
+}
+
+template <int QP, int SCALE_BITS, int NC, int CAP, bool CNODE, bool CCNODE>
+__device__ __forceinline__ void sa_mega_stage(
+    float const *q, unsigned char const *cache, int const *wrows,
+    int const *pos, float const *freqs, float const *sink,
+    unsigned char const *ccache, int const *cidx, int const *cpages,
+    int const *wlen, int const *clen, __nv_bfloat16 *out,
+    uint32_t const *kv_cnt, uint32_t const *ci_cnt, uint32_t const *cc_cnt,
+    uint32_t *done_cnt, int t, int split, char *sm) {
+  constexpr int SPLITS = NC > 0 ? 10 : 2;
+  constexpr int D = SA_MEGA_DIM, H = SA_MEGA_HEADS, K = SA_MEGA_KEYS;
+  constexpr int N = H * D;
+  static_assert(NC >= 0 && NC <= 512 && (NC == 0 || (CAP > 0 && CAP % SA_CPAGE == 0)));
+  static_assert(QP == 1 || QP == 2);
+  uint32_t rank, width;
+  asm volatile("mov.u32 %0, %%cluster_ctarank;" : "=r"(rank));
+  asm volatile("mov.u32 %0, %%cluster_nctarank;" : "=r"(width));
+  if (gridDim.x != SPLITS || gridDim.y != T || gridDim.z != 1 ||
+      blockDim.x != SA_MEGA_THREADS || blockDim.y != 1 || blockDim.z != 1 ||
+      width != SPLITS || rank != uint32_t(split)) {
+    if (threadIdx.x == 0) {
+      printf("[trap sa_mega] rank %u width %u split %d grid (%u,%u,%u) block %u splits %d tokens %d\n",
+             rank, width, split, gridDim.x, gridDim.y, gridDim.z, blockDim.x, SPLITS, (int)T);
+    }
+    asm volatile("trap;");
+    return;
+  }
+  auto &s = *reinterpret_cast<SaMegaShared *>(sm);
+  int const tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  int const p = pos[t];
+  auto const *rot = reinterpret_cast<float2 const *>(freqs) + (size_t)p * 32;
+
+  // Q is Mirage's one/two FP32 producer parts. Round to BF16 before RoPE,
+  // matching the query handoff expected by Mega's attention core.
+  for (int i = tid; i < N / 4; i += SA_MEGA_THREADS) {
+    float x[4] = {};
+#pragma unroll
+    for (int part = 0; part < QP; ++part) {
+      float const *src = q + ((size_t)part * T + t) * N + 4 * i;
+      float4 v;
+      do { v = ldf4_poll(src); } while (!validf4(v));
+      if (part == 0) {
+        x[0] = v.x; x[1] = v.y; x[2] = v.z; x[3] = v.w;
+      } else {
+        x[0] += v.x; x[1] += v.y; x[2] += v.z; x[3] += v.w;
+      }
+    }
+    int const h = 4 * i / D, c = 4 * i % D;
+#pragma unroll
+    for (int e = 0; e < 4; ++e) x[e] = bf16r(x[e]);
+    if (c >= D - 64) {
+#pragma unroll
+      for (int e = 0; e < 4; e += 2) {
+        float2 const f = rot[(c + e - (D - 64)) / 2];
+        float const a = x[e], b = x[e + 1];
+        x[e] = __fmaf_rn(a, f.x, -__fmul_rn(b, f.y));
+        x[e + 1] = __fmaf_rn(b, f.x, __fmul_rn(a, f.y));
+      }
+    }
+    auto *dst = reinterpret_cast<__nv_bfloat162 *>(&s.q[h][c]);
+    dst[0] = __floats2bfloat162_rn(x[0], x[1]);
+    dst[1] = __floats2bfloat162_rn(x[2], x[3]);
+  }
+
+  int const window = min(128, max(0, wlen[t]));
+  int const begin = split * K;
+  if (tid == 0) {
+    if (begin < window) cnt_wait(kv_cnt + t, 1);
+    if constexpr (NC > 0) {
+      if (begin + K > window) {
+        if constexpr (CNODE) cnt_wait(ci_cnt + t, 1);
+        if constexpr (CCNODE) cnt_wait(cc_cnt + t, 1);
+      }
+    }
+  }
+  __syncthreads();
+  // Mega orders keys as the compact window followed immediately by the
+  // compressed list, including when a 64-key rank straddles that boundary.
+  int const extra = NC > 0 ? min(NC, max(0, clen[t])) : 0;
+  if (tid < K) {
+    int const i = begin + tid;
+    int id = -1;
+    if (i < window) {
+      id = wrows[(size_t)t * 128 + i];
+    } else if constexpr (NC > 0) {
+      if (i - window < extra) {
+        int const j = cidx[(size_t)t * NC + i - window];
+        if (j >= 0 && j < CAP) {
+          int const page = cpages[(size_t)t * (CAP / SA_CPAGE) + j / SA_CPAGE];
+          if (page >= 0) id = page * SA_CPAGE + j % SA_CPAGE;
+        }
+      }
+    }
+    s.ids[tid] = id;
+  }
+  __syncthreads();
+  for (int i = tid; i < K * (D / 16); i += SA_MEGA_THREADS) {
+    int const row = i / (D / 16), col16 = i % (D / 16);
+    auto const *pool = begin + row < window ? cache : ccache;
+    sa_v4_load16(pool, s.ids[row], col16, &s.kv.k[row][col16 * 16]);
+  }
+  __syncthreads();
+
+  // SwapAB QK: four independent 16-channel accumulation chains for each
+  // score, reduced as (chain0 + chain1) + (chain2 + chain3).
+  int const matrix = lane >> 3, r = lane & 7, g = lane >> 2, l = lane & 3;
+  if (warp < K / 8) {
+    int const tile = warp >> 1, half = warp & 1;
+    float part[2][4] = {};
+#pragma unroll 2
+    for (int c0 = 0; c0 < D; c0 += 64) {
+#pragma unroll
+      for (int c = 0; c < 2; ++c) {
+        int const col = c0 + 16 * (2 * half + c);
+        uint32_t a[4], b[2];
+        sa_ldsm_x4(su32(&s.kv.k[16 * tile + (matrix & 1) * 8 + r]
+                              [col + (matrix >> 1) * 8]), a);
+        sa_mega_ldsm_x2(su32(&s.q[r][col + (matrix & 1) * 8]), b);
+        sa_mma(part[c], a, b[0], b[1]);
+      }
+    }
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      s.score[half * H + 2 * l + (e & 1)][tile * 16 + g + (e >> 1) * 8] =
+          __fadd_rn(part[0][e], part[1][e]);
+    }
+  }
+  __syncthreads();
+  float const neg_inf = __uint_as_float(0xff800000u);
+  if (warp < H) {
+    float score[2], top = neg_inf;
+#pragma unroll
+    for (int e = 0; e < 2; ++e) {
+      int const key = lane + 32 * e;
+      score[e] = s.ids[key] >= 0
+          ? __fmul_rn(__fadd_rn(s.score[warp][key], s.score[warp + H][key]),
+                      __int_as_float(SCALE_BITS))
+          : neg_inf;
+      top = fmaxf(top, score[e]);
+    }
+#pragma unroll
+    for (int d = 16; d; d >>= 1) top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, d));
+    float const shift = top == neg_inf ? 0.f : top;
+    float sum = 0.f;
+#pragma unroll
+    for (int e = 0; e < 2; ++e) {
+      float const probability = expf(__fsub_rn(score[e], shift));
+      sum = __fadd_rn(sum, probability);
+      s.prob[warp][lane + 32 * e] = __float2bfloat16_rn(probability);
+    }
+#pragma unroll
+    for (int d = 16; d; d >>= 1) sum = __fadd_rn(sum, __shfl_xor_sync(0xffffffffu, sum, d));
+    if (lane == 0) s.stats[warp] = make_float2(top, sum);
+  }
+  __syncthreads();
+
+  // SwapAB PV: one rounded BF16 probability plane. A warp owns 32 output columns a pass, and WARPS * 32 need not
+  // cover D, so PASSES passes cover it. Every pass accumulates before K's allocation is overwritten: o shares the
+  // union with k, so a write after the first pass would destroy the K the next pass reads. Each column keeps its
+  // own accumulation chain (same k order, same m), so this is bit-identical to one pass over more warps.
+  constexpr int PV_WARPS = SA_MEGA_THREADS / 32;
+  constexpr int PV_PASSES = D / (32 * PV_WARPS);
+  static_assert(D % (32 * PV_WARPS) == 0, "the PV output columns split evenly over the warps");
+  float pv[PV_PASSES][2][4] = {};
+#pragma unroll
+  for (int ps = 0; ps < PV_PASSES; ++ps) {
+    int const cbase = (ps * PV_WARPS + warp) * 32;
+#pragma unroll
+    for (int k = 0; k < K; k += 16) {
+      uint32_t b[2];
+      sa_mega_ldsm_x2(su32(&s.prob[r][k + (matrix & 1) * 8]), b);
+#pragma unroll
+      for (int m = 0; m < 2; ++m) {
+        uint32_t a[4];
+        sa_ldsm_x4_t(su32(&s.kv.k[k + (matrix >> 1) * 8 + r]
+                                 [cbase + 16 * m + (matrix & 1) * 8]), a);
+        sa_mma(pv[ps][m], a, b[0], b[1]);
+      }
+    }
+  }
+  __syncthreads();
+#pragma unroll
+  for (int ps = 0; ps < PV_PASSES; ++ps) {
+    int const cbase = (ps * PV_WARPS + warp) * 32;
+#pragma unroll
+    for (int m = 0; m < 2; ++m) {
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        s.kv.o[2 * l + (e & 1)][cbase + 16 * m + g + (e >> 1) * 8] = pv[ps][m][e];
+      }
+    }
+  }
+  sa_mega_cluster_sync();
+
+  auto merge_pair = [&](int head, int dim) {
+    float2 const *own = reinterpret_cast<float2 const *>(&s.kv.o[head][dim]);
+    float2 parts[SPLITS];
+    float numerator0 = 0.f, numerator1 = 0.f, denominator = 0.f, top = neg_inf;
+#pragma unroll
+    for (int i = 0; i < SPLITS; ++i) parts[i] = sa_mega_dsm_pair(own, i);
+    if constexpr (SPLITS == 10) {
+      // Sparse: one output head per rank 0..7. Lane 0..9 owns each peer's
+      // metadata and lane 10 computes the sink weight, as in Mega's staged merge.
+      float2 const stat = lane < SPLITS ? sa_mega_dsm_pair(&s.stats[head], lane)
+                                       : make_float2(neg_inf, 0.f);
+      top = stat.x;
+#pragma unroll
+      for (int d = 16; d; d >>= 1) top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, d));
+      if (top == neg_inf) top = sink[head]; // fully masked row: zero numerator, unit sink
+      float const w = expf(__fsub_rn(lane < SPLITS ? stat.x : sink[head], top));
+#pragma unroll
+      for (int i = 0; i < SPLITS; ++i) {
+        float const weight = __shfl_sync(0xffffffffu, w, i);
+        denominator = __fmaf_rn(__shfl_sync(0xffffffffu, stat.y, i), weight, denominator);
+        numerator0 = __fmaf_rn(parts[i].x, weight, numerator0);
+        numerator1 = __fmaf_rn(parts[i].y, weight, numerator1);
+      }
+      denominator = __fadd_rn(denominator, __shfl_sync(0xffffffffu, w, SPLITS));
+    } else {
+      // Window: each thread owns one two-column pair in each of two rounds.
+      float2 stats[SPLITS];
+#pragma unroll
+      for (int i = 0; i < SPLITS; ++i) {
+        stats[i] = sa_mega_dsm_pair(&s.stats[head], i);
+        top = fmaxf(top, stats[i].x);
+      }
+      if (top == neg_inf) top = sink[head];
+#pragma unroll
+      for (int i = 0; i < SPLITS; ++i) {
+        float const weight = expf(__fsub_rn(stats[i].x, top));
+        denominator = __fmaf_rn(stats[i].y, weight, denominator);
+        numerator0 = __fmaf_rn(parts[i].x, weight, numerator0);
+        numerator1 = __fmaf_rn(parts[i].y, weight, numerator1);
+      }
+      denominator = __fadd_rn(denominator, expf(__fsub_rn(sink[head], top)));
+    }
+    float const a = bf16r(__fdiv_rn(numerator0, denominator));
+    float const b = bf16r(__fdiv_rn(numerator1, denominator));
+    auto *dst = reinterpret_cast<__nv_bfloat162 *>(out + (size_t)t * N + head * D + dim);
+    if (dim >= D - 64) {
+      float2 const f = rot[(dim - (D - 64)) / 2];
+      *dst = __floats2bfloat162_rn(__fmaf_rn(a, f.x, __fmul_rn(b, f.y)),
+                                 __fmaf_rn(b, f.x, -__fmul_rn(a, f.y)));
+    } else {
+      *dst = __floats2bfloat162_rn(a, b);
+    }
+  };
+  if constexpr (SPLITS == 10) {
+    if (split < H && tid < D / 2) merge_pair(split, 2 * tid);
+  } else {
+#pragma unroll
+    for (int i = 0; i < N / (2 * SPLITS * SA_MEGA_THREADS); ++i) {
+      int const pair = (split + i * SPLITS) * SA_MEGA_THREADS + tid;
+      merge_pair(pair / (D / 2), 2 * (pair % (D / 2)));
+    }
+  }
+  // DSM lifetime: every rank, including the two sparse non-writers, reaches
+  // the final phase before any rank can exit or reuse this shared allocation.
+  sa_mega_cluster_sync();
+  if constexpr (REARM) {
+    if (split == 0) {
+      for (int i = tid; i < QP * N / 4; i += SA_MEGA_THREADS) {
+        int const part = i / (N / 4), v4 = i % (N / 4);
+        rearm16(q + ((size_t)part * T + t) * N + 4 * v4);
+      }
+    }
+  }
+  __syncthreads();
+  if (tid == 0) cnt_add(done_cnt, 1);
+}
+
+template <int KEYS, bool V4>
+__device__ __forceinline__ void sa_stage_k(unsigned char const *cache,
+                                          int const *ids, int pair,
+                                          bool real, char *sm) {
+  if constexpr (!V4) sa_stage_rows<KEYS>(cache, ids, pair, real, sm);
+}
+
+template <int KEYS, bool V4>
+__device__ __forceinline__ void sa_unpack_k(unsigned char const *cache,
+                                           int const *ids, int pair, bool real,
+                                           char *sm, __nv_bfloat16 *gk = nullptr) {
+  if constexpr (!V4) {
+    sa_dequant_rows<KEYS>(real, sm, gk);
+  } else {
+    int const l = threadIdx.x & 31, w = threadIdx.x >> 5;
+    auto *ks = gk ? gk : reinterpret_cast<__nv_bfloat16 *>(sm + SA_OFF_K);
+    if (!real) return; // keep the dry pass's existing stand-in K in ks
+#pragma unroll 1
+    for (int r = w; r < KEYS; r += 8) {
+      sa_v4_load16(cache, ids[pair * KEYS + r], l, ks + r * SA_QLD + 16 * l);
     }
   }
 }
@@ -469,7 +1051,14 @@ template <int H,
           bool CNODE,
           bool CCNODE,
           int NS,
-          bool BF16O>
+          bool BF16O,
+          bool WINDOW_CLUSTER = false,
+          bool LOCAL_SOFTMAX = false,
+          bool COMPRESSED64 = false,
+          bool COMPACT_PARTIALS = false,
+          bool STAGE_READY = false,
+          bool V4 = false,
+          bool RAW_SHARE_READY = false>
 __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
                                                  unsigned char const *cache,
                                                  int const *wrows,
@@ -491,6 +1080,7 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
                                                  int g,
                                                  int s,
                                                  char *sm,
+                                                 uint32_t tb,
                                                  bool warm STAGE_STAMP_PARAM) {
   static_assert(
       NC % 128 == 0 && NC <= 512 && (NC == 0 || (CAP > 0 && CAP % SA_CPAGE == 0)),
@@ -506,16 +1096,52 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
   // a Reuse layer with a task per pair (sa_bf16k above): its compressed K
   // dequantized once per token, into kbf
   constexpr bool BF16K = sa_bf16k<NC, CNODE, CCNODE, H>();
+#ifdef DSV41_SA_V4_SWAPAB_TILE
+  constexpr bool V4_TILE = V4 && SA_HL<H> == 8 && !BF16K;
+#else
+  constexpr bool V4_TILE = false;
+#endif
+  if constexpr (V4_TILE) warm = true; // the real tile has no dry-pass staging
   constexpr int NP = NC / 128;          // compressed pairs
   constexpr int HALF = 64 * SA_QLD * 2; // a pair's 64 rows of K: bytes
   // split: task (t, g, s) pair s of the list; the combine's share, s's 128-
   // column blocks [b0, b1) of the group's 64
   constexpr bool SPLIT = NS > 1;
-  constexpr int HL = SA_HL<H>, G = H / HL, NB = SA_HPT * D / 128, NBL = HL * D / 128;
-  static_assert(!SPLIT || (NC > 0 && NS == 1 + NP && !BF16K),
+  constexpr bool WINDOW64 = NC == 0 && NS == 2;
+#if defined(DSV41_SA_V4_TILE_SOFTMAX) && defined(DSV41_SA_V4_SWAPAB_PV)
+  constexpr bool TILE_SOFTMAX = V4_TILE && ((!SPLIT && NC == 0) || WINDOW_CLUSTER || LOCAL_SOFTMAX);
+#else
+  constexpr bool TILE_SOFTMAX = false;
+#endif
+  constexpr int HL = SA_HL<H>, G = H / HL, NBL = HL * D / 128;
+  constexpr int NB = (WINDOW64 || COMPRESSED64 || COMPACT_PARTIALS) ? NBL : SA_HPT * D / 128;
+  constexpr int PART_ROWS = COMPACT_PARTIALS ? HL : SA_HPT;
+  static_assert(!WINDOW_CLUSTER || WINDOW64, "cluster merge requires two window splits");
+  constexpr int CK = COMPRESSED64 ? 64 : 128;
+  static_assert(!COMPRESSED64 || (LOCAL_SOFTMAX && SPLIT && NC > 0));
+  static_assert(!SPLIT || WINDOW64 || (NC > 0 && NS == 1 + NC / CK && !BF16K),
                 "sparse_attn: split, a task per pair of a compressed layer");
   static_assert(NS * SA_HPT * 2 * 4 <= 2 * 512 * 2,
                 "sparse_attn: the combine's weights in the dequant scratch");
+  uint32_t peer = 0;
+  if constexpr (WINDOW_CLUSTER) {
+    asm volatile("mov.u32 %0, %%cluster_ctarank;" : "=r"(peer));
+    peer ^= 1u;
+  }
+  auto cluster_sync = [] {
+    asm volatile("barrier.cluster.arrive.release.aligned;\n\t"
+                 "barrier.cluster.wait.acquire.aligned;" ::: "memory");
+  };
+  auto peer_float = [peer](float const *local) {
+    uint32_t remote;
+    float value;
+    asm volatile("mapa.shared::cluster.u32 %0, %1, %2;"
+                 : "=r"(remote) : "r"(su32(local)), "r"(peer));
+    asm volatile("ld.shared::cluster.f32 %0, [%1];"
+                 : "=f"(value) : "r"(remote) : "memory");
+    return value;
+  };
+  float *const cl_ml = reinterpret_cast<float *>(sm + SA_OFF_Y);
   float const NEG_INF = __uint_as_float(0xff800000u);
   int const tid = threadIdx.x, w = tid >> 5, l = tid & 31, qd = l & 3,
             gr = l >> 2;
@@ -533,7 +1159,10 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
   // framework's list, newest first): list position i is wr[W - 1 - i]
   int const lo = p >= W - 1 ? 0 : W - 1 - p; // positions < lo: before position 0
   int const *const wr = wrows + (size_t)t * W;
-  bool const win = !SPLIT || s == 0; // this task has the window pair
+  bool const win = !SPLIT || WINDOW64 || s == 0;
+  int const key0 = WINDOW64 ? s * 64 : 0;
+  int const key1 = WINDOW64 ? key0 + 64 : W;
+  bool const newest = win && key1 == W;
   // split: the group's block maxima and sums [NS][16][4] (max of block 0, of
   // block 1, their sums; mlb [T][H / 16][NS][16][4], 0xFF before each launch)
   float *const pml =
@@ -543,10 +1172,9 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
   // rounds wait one after another)
   for (int i = tid; win && i < W * 5; i += 256) {
     int const j = i % W; // line i / W of the row wr[j]
-    if (j < W - lo) {
-      asm volatile(
-          "prefetch.global.L2 [%0];" ::"l"(cache + (size_t)wr[j] * ROW +
-                                           128 * (i / W)));
+    if (j < W - lo && W - 1 - j >= key0 && W - 1 - j < key1) {
+      auto const *row = V4 ? sa_v4_data(cache, wr[j]) : cache + (size_t)wr[j] * ROW;
+      asm volatile("prefetch.global.L2 [%0];" ::"l"(row + 128 * (i / W)));
     }
   }
   // what waits for nothing: the RoPE pairs at p (thread i < RD / 2: pair i,
@@ -568,7 +1196,7 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
   // inputs (a Reuse layer) here, ready now; the list an indexer_topk's output
   // (CNODE) or the cache ckv_post's (CCNODE): after the inputs' wait of the
   // real pass. A split task: its pair's 128 (list positions i0 .. i0 + 127)
-  int const i0 = SPLIT ? 128 * (s - 1) : 0, i1 = SPLIT ? 128 * s : NC;
+  int const i0 = SPLIT ? CK * (s - 1) : 0, i1 = SPLIT ? CK * s : NC;
   auto load_ids = [&](bool relaxed) {
     for (int i = i0 + tid; i < i1; i += 256) {
       int const *a = cidx + (size_t)t * NC + i;
@@ -589,9 +1217,9 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
                   : -1;
       ids[i] = r;
       if (r >= 0) {
-        unsigned char const *row = ccache + (size_t)r * SA_CROW;
+        auto const *row = V4 ? sa_v4_data(ccache, r) : ccache + (size_t)r * SA_CROW;
 #pragma unroll
-        for (int k = 0; k < 3; k++) {
+        for (int k = 0; k < (V4 ? 5 : 3); k++) {
           asm volatile("prefetch.global.L2 [%0];" ::"l"(row + 128 * k));
         }
       }
@@ -610,19 +1238,19 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
     }
     __syncthreads(); // ids
     if (g < NP) {
-      sa_stage_rows(ccache, ids, g, true, sm);
+      sa_stage_k<128, V4>(ccache, ids, g, true, sm);
     }
   }
   // split, a Reuse layer's compressed pair: its K now, while q is on its way
   // (a Full layer's: once its list and rows are written, in the real pass)
-  if constexpr (SPLIT) {
+  if constexpr (SPLIT && NC > 0) {
     if constexpr (!CNODE && !CCNODE) {
       if (s > 0) {
         __syncthreads(); // ids
-        sa_stage_rows(ccache, ids, s - 1, true, sm);
+        sa_stage_k<CK, V4>(ccache, ids, s - 1, true, sm);
         asm volatile("cp.async.wait_all;" ::: "memory");
         __syncthreads();
-        sa_dequant_rows(true, sm);
+        if constexpr (!V4_TILE) sa_unpack_k<CK, V4>(ccache, ids, s - 1, true, sm);
       }
     }
   }
@@ -632,16 +1260,18 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
 // together) on one copy of the code (unroll 1): this code runs once, cold,
 // and its instruction fetch is most of its time
 #pragma unroll 1
-  for (int h = 0; win && h < 4; h++) {
+  for (int h = key0 / 32; !V4_TILE && win && h < key1 / 32; h++) {
     uint4 v[4];
     uint32_t s[4];
 #pragma unroll
     for (int i = 0; i < 4; i++) {
       int const li = w + 8 * (4 * h + i);
       if (li < W - 1 && li >= lo) {
-        unsigned char const *row = cache + (size_t)wr[W - 1 - li] * ROW;
-        v[i] = *reinterpret_cast<uint4 const *>(row + 16 * l);
-        s[i] = row[D + l / 2];
+        if constexpr (!V4) {
+          unsigned char const *row = cache + (size_t)wr[W - 1 - li] * ROW;
+          v[i] = *reinterpret_cast<uint4 const *>(row + 16 * l);
+          s[i] = row[D + l / 2];
+        }
       }
     }
 #pragma unroll
@@ -649,7 +1279,8 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
       int const li = w + 8 * (4 * h + i);
       __nv_bfloat16 *dst = ks + li * SA_QLD + 16 * l;
       if (li < W - 1 && li >= lo) {
-        sa_dequant16(v[i], s[i], dst);
+        if constexpr (V4) sa_v4_load16(cache, wr[W - 1 - li], l, dst);
+        else sa_dequant16(v[i], s[i], dst);
       } else if (li < W - 1) {
         reinterpret_cast<uint4 *>(dst)[0] = make_uint4(0, 0, 0, 0);
         reinterpret_cast<uint4 *>(dst)[1] = make_uint4(0, 0, 0, 0);
@@ -667,11 +1298,11 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
 #pragma unroll 1
     for (int c = g; c < NP; c += H / SA_HL<H>) {
       if (c != g) { // (pair g's: staged before the window's rounds)
-        sa_stage_rows(ccache, ids, c, true, sm);
+        sa_stage_k<128, V4>(ccache, ids, c, true, sm);
       }
       asm volatile("cp.async.wait_all;" ::: "memory");
       __syncthreads();
-      sa_dequant_rows(true, sm, kbf + ((size_t)t * NC + 128 * c) * SA_QLD);
+      sa_unpack_k<128, V4>(ccache, ids, c, true, sm, kbf + ((size_t)t * NC + 128 * c) * SA_QLD);
       // the stores before the readers' bulk copies (the async proxy)
       asm volatile("fence.proxy.async.global;" ::: "memory");
       __syncthreads(); // every thread's stores; the staging area free again
@@ -689,7 +1320,7 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
       int const i = tid + 256 * k, r = i >> 6, c = (i & 63) * 8;
       *reinterpret_cast<uint4 *>(qs + r * SA_QLD + c) = make_uint4(0, 0, 0, 0);
     }
-    if (win && tid < D / 8) {
+    if (newest && tid < D / 8) {
       *reinterpret_cast<uint4 *>(ks + (W - 1) * SA_QLD + 8 * tid) =
           make_uint4(0, 0, 0, 0);
     }
@@ -739,18 +1370,18 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
           load_ids(CNODE);
         }
         __syncthreads(); // ids
-        sa_stage_rows(ccache, ids, s - 1, real, sm);
+        sa_stage_k<CK, V4>(ccache, ids, s - 1, real, sm);
         asm volatile("cp.async.wait_all;" ::: "memory");
         __syncthreads();
         if (real) {
           SA_MARK(20)
         }
-        sa_dequant_rows(real, sm);
+        if constexpr (!V4_TILE) sa_unpack_k<CK, V4>(ccache, ids, s - 1, real, sm);
       }
     }
     if (real) {
       if (tid == 0) {
-        if (win) {
+        if (newest) {
           cnt_wait(kv_cnt + t, 1); // kv_post wrote row p % W
         }
         if constexpr (NC > 0 && CNODE && !SPLIT) {
@@ -770,14 +1401,18 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
       // K at list position W - 1: wr[0], this launch's row (warp 0;
       // relaxed loads: the row shares 128-B lines with rows read above, maybe
       // in L1)
-      if (win && w == 0) {
-        unsigned char const *row = cache + (size_t)wr[0] * ROW;
-        uint4 const v = ld16_relaxed(row + 16 * l);
-        uint4 const sv = ld16_relaxed(row + D);
-        int const b = l / 2; // the scale byte
-        uint32_t const sw = b < 4 ? sv.x : b < 8 ? sv.y : b < 12 ? sv.z : sv.w;
-        sa_dequant16(
-            v, (sw >> (8 * (b & 3))) & 0xFFu, ks + (W - 1) * SA_QLD + 16 * l);
+      if (!V4_TILE && newest && w == 0) {
+        if constexpr (V4) {
+          sa_v4_load16(cache, wr[0], l, ks + (W - 1) * SA_QLD + 16 * l);
+        } else {
+          unsigned char const *row = cache + (size_t)wr[0] * ROW;
+          uint4 const v = ld16_relaxed(row + 16 * l);
+          uint4 const sv = ld16_relaxed(row + D);
+          int const b = l / 2; // the scale byte
+          uint32_t const sw = b < 4 ? sv.x : b < 8 ? sv.y : b < 12 ? sv.z : sv.w;
+          sa_dequant16(
+              v, (sw >> (8 * (b & 3))) & 0xFFu, ks + (W - 1) * SA_QLD + 16 * l);
+        }
       }
     }
     __syncthreads();
@@ -796,13 +1431,14 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
     float mr = -1.0e30f, sr = 0.f; // the softmax thread's head's
     float bs0 = 0.f, bs1 = 0.f;    // (split: the pair's block sums)
     // (split: pair s alone, its K in ks since the prologue or the pass start)
-    int const npair = SPLIT ? s + 1 : 1 + (real ? NC / 128 : (NC > 0 ? 1 : 0));
+    int const first = SPLIT && !WINDOW64 ? s : 0;
+    int const npair = SPLIT ? first + 1 : 1 + (real ? NC / 128 : (NC > 0 ? 1 : 0));
 #pragma unroll 1
-    for (int pr = SPLIT ? s : 0; pr < npair; pr++) {
+    for (int pr = first; pr < npair; pr++) {
       if constexpr (!BF16K) {
         if (pr + 1 < npair) { // the next pair's rows: raw bytes into the
                               // staging area (cp.async: no registers held)
-          sa_stage_rows(ccache, ids, pr, real, sm);
+          sa_stage_k<128, V4>(ccache, ids, pr, real, sm);
         }
       }
       if (!real && pr == 0) {
@@ -811,6 +1447,23 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
       // S = q K^T x scale, warp w pair positions 16 w .. 16 w + 15 (2 n8
       // tiles); -inf where the list holds nothing (an unwritten window slot,
       // a compressed id -1)
+#ifdef DSV41_SA_V4_SWAPAB_TILE
+      if constexpr (V4_TILE) {
+        sa_v4_swapab_tile(pr == 0 ? cache : ccache,
+                          pr == 0 ? wr : ids + CK * (pr - 1), pr == 0,
+                          qs, ss, sm, tb, __int_as_float(SCALE_BITS),
+                          pr == 0 ? max(lo, key0) : 0, pr == 0 ? key1 : CK);
+      } else
+#elif defined(DSV41_SA_V4_SWAPAB_QK)
+      if constexpr (V4 && HL == 8 && !BF16K) {
+        if (real) {
+          sa_v4_swapab_qk(ks, qs, ss, sm, tb, __int_as_float(SCALE_BITS),
+                          pr == 0 ? max(lo, key0) : 0, pr == 0 ? key1 : CK,
+                          pr == 0 ? nullptr : ids + CK * (pr - 1));
+        }
+      }
+      if (!(V4 && HL == 8 && !BF16K && real))
+#endif
       {
         // keys per warp: 32 (warps 0..3, q's fragments read 4 times, not 8)
         // without an indexer list or a compressed row written this launch;
@@ -818,13 +1471,16 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
         constexpr int KW = (CNODE || CCNODE) ? 16 : 32;
         constexpr int NT = KW / 8; // the warp's n8 tiles
         bool const sw = KW * w < 128;
+        bool const compact = COMPRESSED64 && !win;
+        bool const owns = (!WINDOW64 || (KW * w >= key0 && KW * w < key1)) &&
+                          (!compact || KW * w < CK);
         float acc_s[NT][4] = {};
         if constexpr (BF16K) { // warp w's rows: half KW w / 64 of the copy
           if (real && pr > 0 && sw) {
             mbar_wait(su32(sm + SA_OFF_B) + 8 * (KW * w / 64), (pr - 1) & 1);
           }
         }
-        if (sw && (pr > 0 || KW * w + KW - 1 >= lo)) {
+        if (sw && owns && (pr > 0 || KW * w + KW - 1 >= lo)) {
           uint32_t const qa = su32(qs) + ((l & 15) * SA_QLD + (l >> 4) * 8) * 2;
           uint32_t const kb =
               su32(ks) + ((KW * w + (l >> 4) * 8 + (l & 7)) * SA_QLD +
@@ -853,10 +1509,10 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
             break;
           }
           int const li = KW * w + 8 * j + 2 * qd;
-          bool v0 = li >= lo, v1 = li + 1 >= lo;
+          bool v0 = owns && li >= lo, v1 = owns && li + 1 >= lo;
           if (pr > 0) {
-            v0 = ids[128 * (pr - 1) + li] >= 0;
-            v1 = ids[128 * (pr - 1) + li + 1] >= 0;
+            v0 = owns && ids[CK * (pr - 1) + li] >= 0;
+            v1 = owns && ids[CK * (pr - 1) + li + 1] >= 0;
           }
 #pragma unroll
           for (int hh = 0; hh < 2; hh++) {
@@ -901,8 +1557,28 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
         for (int d = 1; d < 8; d <<= 1) { // the block's 8 threads of head r
           mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, d));
         }
-        float const mo = __shfl_xor_sync(0xffffffffu, mx, 8); // the other block
-        if constexpr (SPLIT) { // the running max before this pair: the earlier
+        float mo = __shfl_xor_sync(0xffffffffu, mx, 8); // the other block
+        if constexpr (TILE_SOFTMAX) {
+          mx = fmaxf(mx, mo);
+          mo = mx;
+        }
+        if constexpr (WINDOW_CLUSTER) {
+          if (real && !TILE_SOFTMAX) {
+            if ((tid & 15) == 0) {
+              cl_ml[4 * r] = mx;
+              cl_ml[4 * r + 1] = mo;
+            }
+            __syncthreads();
+            cluster_sync();
+            if constexpr (!TILE_SOFTMAX) {
+              if (s == 1) mr = fmaxf(mr, peer_float(cl_ml + 4 * r));
+            }
+          }
+        } else if constexpr (LOCAL_SOFTMAX) {
+          if (real && (tid & 15) == 0) {
+            *reinterpret_cast<float2 *>(pml + (s * SA_HPT + r) * 4) = make_float2(mx, mo);
+          }
+        } else if constexpr (SPLIT) { // the running max before this pair: the earlier
                                // pairs' block maxima (tasks (t, g, 0 .. s - 1))
           if (real) {
             if ((tid & 15) == 0) { // (b = 0: mx block 0's, mo block 1's)
@@ -954,8 +1630,21 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
         }
 #pragma unroll
         for (int k = 0; k < 4; k++) {
-          *reinterpret_cast<__nv_bfloat162 *>(ps + r * SA_PLD + base + 8 * k) =
-              __floats2bfloat162_rn(x[k], x[4 + k]);
+          auto const hi = __floats2bfloat162_rn(x[k], x[4 + k]);
+#ifdef DSV41_SA_V4_SWAPAB_PV
+          if constexpr (V4_TILE) {
+            int const c = (base & 63) + 8 * k;
+            auto *slot = sm + SA_TILE_Q + 2 * b * SA_PV_PLANE +
+                         sa_v4_tile_offset(16, r, c) + (c & 7) * 2;
+            auto const f = __bfloat1622float2(hi);
+            *reinterpret_cast<__nv_bfloat162 *>(slot) = hi;
+            *reinterpret_cast<__nv_bfloat162 *>(slot + SA_PV_PLANE) =
+                __floats2bfloat162_rn(x[k] - f.x, x[4 + k] - f.y);
+          } else
+#endif
+          {
+            *reinterpret_cast<__nv_bfloat162 *>(ps + r * SA_PLD + base + 8 * k) = hi;
+          }
         }
         s = __fadd_rn(s, __shfl_xor_sync(0xffffffffu, s, 4)); // 2 key halves
         s = __fadd_rn(s, __shfl_xor_sync(0xffffffffu, s, 2)); // lane quarters
@@ -999,6 +1688,53 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
       // O = O x sc0 + P_0 V_0, O = O x sc1 + P_1 V_1: warp w columns 64 w ..
       // 64 w + 63 (8 n8 tiles), each block's 4 k-steps in order; in the window
       // pair a k-step of only unwritten positions (P and V 0) adds nothing
+#ifdef DSV41_SA_V4_SWAPAB_PV
+      if constexpr (V4_TILE) {
+        sa_v4_swapab_pv<TILE_SOFTMAX>(sm, tb);
+        if constexpr (TILE_SOFTMAX) {
+          if (tid < 128) {
+            fence_after();
+#pragma unroll
+            for (int tile = 0; tile < 4; ++tile) {
+              float v[8];
+              tmem_ld8(tb + tile * 16 + (uint32_t(tid & 96) << 16), v);
+#pragma unroll
+              for (int h = 0; h < 8; ++h) {
+                os[h * SA_OSLD + tile * 128 + tid] = v[h];
+                os[(h + 8) * SA_OSLD + tile * 128 + tid] = 0.f;
+              }
+            }
+          }
+        } else {
+        // V is finished: recycle its shared tile to exchange the TMEM rows
+        // for the running accumulator's existing warp layout.
+        auto *pv = reinterpret_cast<float *>(sm + SA_TILE_K);
+        if (tid < 128) {
+          fence_after();
+#pragma unroll
+          for (int tile = 0; tile < 8; ++tile) {
+            float v[8];
+            tmem_ld8(tb + tile * 16 + (uint32_t(tid & 96) << 16), v);
+#pragma unroll
+            for (int h = 0; h < 8; ++h) {
+              pv[(tile / 4 * 8 + h) * 512 + (tile % 4) * 128 + tid] = v[h];
+            }
+          }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          int const c = 64 * w + 8 * j + 2 * qd;
+#pragma unroll
+          for (int e = 0; e < 2; ++e) {
+            float v = __fmaf_rn(acc[j][e], rs[4 * gr], pv[gr * 512 + c + e]);
+            acc[j][e] = __fmaf_rn(v, rs[4 * gr + 1], pv[(8 + gr) * 512 + c + e]);
+          }
+        }
+        __syncthreads();
+        }
+      } else
+#endif
       {
         uint32_t const pa = su32(ps) + ((l & 15) * SA_PLD + (l >> 4) * 8) * 2;
         uint32_t const vb =
@@ -1027,7 +1763,8 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
 #pragma unroll
           for (int kk = 0; kk < 4; kk++) {
             int const k = 4 * blk + kk;
-            if (pr == 0 && 16 * k + 15 < lo) {
+            if ((WINDOW64 && blk != s) || (COMPRESSED64 && !win && blk != 0) ||
+                (pr == 0 && 16 * k + 15 < lo)) {
               continue;
             }
             uint32_t a[4];
@@ -1035,7 +1772,16 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
 #pragma unroll
             for (int jj = 0; jj < 4; jj++) {
               uint32_t b[4];
-              sa_ldsm_x4_t(vb + (k * 16 * SA_QLD + 16 * jj) * 2, b);
+#ifdef DSV41_SA_V4_SWAPAB_TILE
+              if constexpr (V4_TILE) {
+                int const row = k * 16 + (((l >> 3) & 1) * 8 + (l & 7));
+                int const c = 64 * w + 16 * jj + (l >> 4) * 8;
+                sa_ldsm_x4_t(su32(sm + SA_TILE_K) + sa_v4_tile_offset(128, row, c), b);
+              } else
+#endif
+              {
+                sa_ldsm_x4_t(vb + (k * 16 * SA_QLD + 16 * jj) * 2, b);
+              }
               sa_mma(acc[2 * jj], a, b[0], b[1]);
               sa_mma(acc[2 * jj + 1], a, b[2], b[3]);
             }
@@ -1061,7 +1807,7 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
           if (real && pr == 1) {
             SA_MARK(15)
           }
-          sa_dequant_rows(real, sm);
+          if constexpr (!V4_TILE) sa_unpack_k<128, V4>(ccache, ids, pr, real, sm);
           __syncthreads();
         }
       }
@@ -1074,7 +1820,8 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
     } else {
       SA_DMARK(38)
     }
-    // O -> fp32 rows os [16][SA_OSLD]
+    // O -> fp32 rows os [16][SA_OSLD]; tile-local PV writes these from TMEM.
+    if constexpr (!TILE_SOFTMAX) {
 #pragma unroll
     for (int j = 0; j < 8; j++) {
       int const c = 64 * w + 8 * j + 2 * qd;
@@ -1082,6 +1829,7 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
           make_float2(acc[j][0], acc[j][1]);
       *reinterpret_cast<float2 *>(os + (gr + 8) * SA_OSLD + c) =
           make_float2(acc[j][2], acc[j][3]);
+    }
     }
     __syncthreads();
     // the tail: the 256 32-column groups (16 heads x 16) over the 64 thread
@@ -1099,7 +1847,11 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
       for (int e = 0; e < 8; e++) {
         x[e] = bf16r(__fdiv_rn(x[e], den));
       }
-      if (c >= D - RD) {
+      if (c >= D - RD
+#ifdef DSV41_WOA_INVERSE_ROPE
+          && !(V4 && BF16O && H == 8)
+#endif
+      ) {
 #pragma unroll
         for (int e = 0; e < 8; e += 2) {
           float2 const f = fs[(c + e - (D - RD)) / 2]; // (cos, sin)
@@ -1168,6 +1920,56 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
         float x[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
         quant8(r, gi, x, rs[4 * r + 2], true);
       }
+    } else if constexpr (WINDOW_CLUSTER) {
+      int const b0 = s * NB / NS, nb = NB / NS;
+      lb0 = b0;
+      lnb = nb;
+      if (real) {
+        if ((tid & 15) == 0) {
+          int const h = tid >> 4;
+          if constexpr (TILE_SOFTMAX) cl_ml[4 * h + s] = mr;
+          cl_ml[4 * h + 2] = bs0;
+          cl_ml[4 * h + 3] = bs1;
+        }
+        __syncthreads();
+        cluster_sync();
+        if ((tid & 15) == 0) {
+          float const *const ml = cl_ml + 4 * (tid >> 4);
+          float const m0 = -1.0e30f;
+          float const m1 = fmaxf(m0, s == 0 ? ml[0] : peer_float(ml));
+          float const m2 = fmaxf(m1, s == 1 ? ml[1] : peer_float(ml + 1));
+          float const sum0 = s == 0 ? ml[2] : peer_float(ml + 2);
+          float const sum1 = s == 1 ? ml[3] : peer_float(ml + 3);
+          float const raw1 = s == 1 ? ml[1] : peer_float(ml + 1);
+          float const scale = expf(__fsub_rn(m1, m2));
+          float const scale1 = TILE_SOFTMAX ? expf(__fsub_rn(fmaxf(m0, raw1), m2)) : 1.f;
+          int const rh = tid >> 4;
+          rs[4 * rh] = scale;
+          rs[4 * rh + 1] = __fadd_rn(__fmaf_rn(sum0, scale, sum1 * scale1), expf(__fsub_rn(snk, m2)));
+          rs[4 * rh + 2] = scale1;
+        }
+        __syncthreads();
+      }
+      for (int i = tid >> 2; i < 4 * nb; i += 64) {
+        int const gq = 4 * b0 + i, r = gq >> 4, gi = gq & 15;
+        float const *const own = os + r * SA_OSLD + 32 * gi + 8 * q4;
+        float x[8];
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+          float const local = own[e];
+          float const remote = real ? peer_float(own + e) : 0.f;
+          float const scale = real ? rs[4 * r] : 1.f;
+          float const scale1 = real ? rs[4 * r + 2] : 1.f;
+          x[e] = s == 0 ? __fadd_rn(__fmul_rn(local, scale), __fmul_rn(remote, scale1))
+                        : __fadd_rn(__fmul_rn(remote, scale), __fmul_rn(local, scale1));
+        }
+        quant8(r, gi, x, real ? rs[4 * r + 1] : 1.f, true);
+      }
+      // Keep both CTAs' partials alive until the peer has read all columns.
+      if (real) {
+        __syncthreads();
+        cluster_sync();
+      }
     } else {
       // split: this task's partial (O from os; the block sums of each head:
       // its softmax threads') -> the group's partials po [NS][16][D] but its
@@ -1183,14 +1985,14 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
       // 1)
       int const b0 = s * NB / NS, b1 = (s + 1) * NB / NS, nb = b1 - b0;
       size_t const grp = (size_t)(t * G + g) * NS;
-      float *const po = part + grp * (SA_HPT * D);
+      float *const po = part + grp * (PART_ROWS * D);
       float *const fac = reinterpret_cast<float *>(sm + SA_OFF_Y); // [NS][16]
       if (real) {
-        for (int i = tid; i < SA_HPT * D / 4; i += 256) {
+        for (int i = tid; i < PART_ROWS * D / 4; i += 256) {
           int const r = i / (D / 4), c = 4 * (i % (D / 4)),
                     b = (r * D + c) / 128;
           if (b < b0 || b >= b1) {
-            *reinterpret_cast<float4 *>(po + ((size_t)s * SA_HPT + r) * D + c) =
+            *reinterpret_cast<float4 *>(po + ((size_t)s * PART_ROWS + r) * D + c) =
                 *reinterpret_cast<float4 const *>(os + r * SA_OSLD + c);
           }
         }
@@ -1261,8 +2063,8 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
 #pragma unroll
           for (int s2 = 0; s2 < NS; s2++) {
             if (!ok[s2]) {
-              float4 const a0 = ldf4_poll(src + (size_t)s2 * SA_HPT * D),
-                           a1 = ldf4_poll(src + (size_t)s2 * SA_HPT * D + 4);
+              float4 const a0 = ldf4_poll(src + (size_t)s2 * PART_ROWS * D),
+                           a1 = ldf4_poll(src + (size_t)s2 * PART_ROWS * D + 4);
               if (validf4(a0) && validf4(a1)) {
                 stg[(2 * s2) * 256] = a0;
                 stg[(2 * s2 + 1) * 256] = a1;
@@ -1280,13 +2082,25 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
         float m = -1.0e30f, sum = 0.f;
 #pragma unroll
         for (int s2 = 0; s2 < NS; s2++) {
-          float const m1 = fmaxf(m, sv[s2].x), m2 = fmaxf(m1, sv[s2].y);
-          float const sc0 = expf(__fsub_rn(m, m1)),
-                      sc1 = expf(__fsub_rn(m1, m2));
-          sum = __fmaf_rn(__fmaf_rn(sum, sc0, sv[s2].z), sc1, sv[s2].w);
-          *reinterpret_cast<float2 *>(fac + (s2 * SA_HPT + rh) * 2) =
-              make_float2(sc0, sc1);
-          m = m2;
+          if constexpr (LOCAL_SOFTMAX) {
+            float const local1 = fmaxf(-1.0e30f, sv[s2].x);
+            float const local2 = fmaxf(local1, sv[s2].y);
+            float const next = fmaxf(m, local2);
+            float const old_scale = expf(__fsub_rn(m, next));
+            float const new_scale = expf(__fsub_rn(local2, next));
+            float const local_sum = __fmaf_rn(sv[s2].z, expf(__fsub_rn(local1, local2)), sv[s2].w);
+            sum = __fmaf_rn(sum, old_scale, __fmul_rn(local_sum, new_scale));
+            *reinterpret_cast<float2 *>(fac + (s2 * SA_HPT + rh) * 2) =
+                make_float2(old_scale, new_scale);
+            m = next;
+          } else {
+            float const m1 = fmaxf(m, sv[s2].x), m2 = fmaxf(m1, sv[s2].y);
+            float const sc0 = expf(__fsub_rn(m, m1)), sc1 = expf(__fsub_rn(m1, m2));
+            sum = __fmaf_rn(__fmaf_rn(sum, sc0, sv[s2].z), sc1, sv[s2].w);
+            *reinterpret_cast<float2 *>(fac + (s2 * SA_HPT + rh) * 2) =
+                make_float2(sc0, sc1);
+            m = m2;
+          }
         }
         rs[4 * rh + 3] = __fadd_rn(sum, expf(__fsub_rn(snk, m)));
       }
@@ -1313,7 +2127,9 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
           for (int e = 0; e < 8; e++) {
             x[e] = s2 == 0
                        ? y[e]
-                       : __fadd_rn(__fmul_rn(__fmul_rn(x[e], f.x), f.y), y[e]);
+                       : (LOCAL_SOFTMAX
+                              ? __fadd_rn(__fmul_rn(x[e], f.x), __fmul_rn(y[e], f.y))
+                              : __fadd_rn(__fmul_rn(__fmul_rn(x[e], f.x), f.y), y[e]));
           }
         }
         quant8(r, gi, x, rs[4 * r + 3], act);
@@ -1340,8 +2156,8 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
               sv[s2] = ldf4_poll(pml + (s2 * SA_HPT + rh) * 4);
             }
             if (!ok[s2]) {
-              v[s2][0] = ldf4_poll(src + (size_t)s2 * SA_HPT * D);
-              v[s2][1] = ldf4_poll(src + (size_t)s2 * SA_HPT * D + 4);
+              v[s2][0] = ldf4_poll(src + (size_t)s2 * PART_ROWS * D);
+              v[s2][1] = ldf4_poll(src + (size_t)s2 * PART_ROWS * D + 4);
             }
           }
           all = true;
@@ -1361,13 +2177,25 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
         float m = -1.0e30f, sum = 0.f;
 #pragma unroll
         for (int s2 = 0; s2 < NS; s2++) {
-          float const m1 = fmaxf(m, sv[s2].x), m2 = fmaxf(m1, sv[s2].y);
-          float const sc0 = expf(__fsub_rn(m, m1)),
-                      sc1 = expf(__fsub_rn(m1, m2));
-          sum = __fmaf_rn(__fmaf_rn(sum, sc0, sv[s2].z), sc1, sv[s2].w);
-          *reinterpret_cast<float2 *>(fac + (s2 * SA_HPT + rh) * 2) =
-              make_float2(sc0, sc1);
-          m = m2;
+          if constexpr (LOCAL_SOFTMAX) {
+            float const local1 = fmaxf(-1.0e30f, sv[s2].x);
+            float const local2 = fmaxf(local1, sv[s2].y);
+            float const next = fmaxf(m, local2);
+            float const old_scale = expf(__fsub_rn(m, next));
+            float const new_scale = expf(__fsub_rn(local2, next));
+            float const local_sum = __fmaf_rn(sv[s2].z, expf(__fsub_rn(local1, local2)), sv[s2].w);
+            sum = __fmaf_rn(sum, old_scale, __fmul_rn(local_sum, new_scale));
+            *reinterpret_cast<float2 *>(fac + (s2 * SA_HPT + rh) * 2) =
+                make_float2(old_scale, new_scale);
+            m = next;
+          } else {
+            float const m1 = fmaxf(m, sv[s2].x), m2 = fmaxf(m1, sv[s2].y);
+            float const sc0 = expf(__fsub_rn(m, m1)), sc1 = expf(__fsub_rn(m1, m2));
+            sum = __fmaf_rn(__fmaf_rn(sum, sc0, sv[s2].z), sc1, sv[s2].w);
+            *reinterpret_cast<float2 *>(fac + (s2 * SA_HPT + rh) * 2) =
+                make_float2(sc0, sc1);
+            m = m2;
+          }
         }
         rs[4 * rh + 3] = __fadd_rn(sum, expf(__fsub_rn(snk, m)));
       }
@@ -1395,7 +2223,9 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
           for (int e = 0; e < 8; e++) {
             x[e] = s2 == 0
                        ? y[e]
-                       : __fadd_rn(__fmul_rn(__fmul_rn(x[e], f.x), f.y), y[e]);
+                       : (LOCAL_SOFTMAX
+                              ? __fadd_rn(__fmul_rn(x[e], f.x), __fmul_rn(y[e], f.y))
+                              : __fadd_rn(__fmul_rn(__fmul_rn(x[e], f.x), f.y), y[e]));
           }
         }
         quant8(r, gi, x, rs[4 * r + 3], act);
@@ -1441,6 +2271,7 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
   __syncthreads();
   SA_MARK(6)
   if (tid == 0) {
+    if constexpr (STAGE_READY || RAW_SHARE_READY) cnt_add(done_cnt + 1 + s, 1);
     cnt_add(done_cnt, 1); // release: the CTA's stores before (the barrier)
   }
   if constexpr (SPLIT && REARM) {
@@ -1449,14 +2280,14 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
     // launch's): the other partials' share values this task polled, and q's
     // parts of its share (every split read them before its maxima)
     int const b0 = s * NB / NS, nb = (s + 1) * NB / NS - b0, qq = tid >> 2;
-    if (qq < 4 * nb) {
-      float *const src = part + (size_t)(t * G + g) * NS * (SA_HPT * D) +
+    if (!WINDOW_CLUSTER && qq < 4 * nb) {
+      float *const src = part + (size_t)(t * G + g) * NS * (PART_ROWS * D) +
                          32 * (4 * b0 + qq) + 8 * (tid & 3);
 #pragma unroll
       for (int s2 = 0; s2 < NS; s2++) {
         if (s2 != s) {
-          rearm16(src + (size_t)s2 * SA_HPT * D);
-          rearm16(src + (size_t)s2 * SA_HPT * D + 4);
+          rearm16(src + (size_t)s2 * PART_ROWS * D);
+          rearm16(src + (size_t)s2 * PART_ROWS * D + 4);
         }
       }
     }
@@ -1507,6 +2338,54 @@ __host__ __device__ constexpr int sa_rest_counter() {
   }
 }
 
+// Dedicated CUDA graph stage, called after the producer segment completes.
+// No persistent task loop, TMEM allocation, or in-kernel scratch reset.
+template <class SELF, class PARAMS, class BUF_SLOTS, class Q, class KV, class... REST>
+__global__ __launch_bounds__(SA_MEGA_THREADS, SA_MEGA_MIN_BLOCKS<PARAMS>)
+void sparse_attn_mega_kernel(const __grid_constant__ G g) {
+    constexpr int H = PARAMS::v[0], D = PARAMS::v[1], W = PARAMS::v[2], RD = PARAMS::v[3];
+    constexpr int NC = param_or0<PARAMS, 5>(), CAP = param_or0<PARAMS, 6>();
+    constexpr int NS = NC > 0 ? 10 : 2;
+    static_assert(H == 8 && SA_HL<H> == 8 && D == 512 && W == 128 && RD == 64 &&
+                      SELF::x == T && SELF::y == 1 && SELF::z == NS &&
+                      param_or0<PARAMS, 7>() != 0 && param_or0<PARAMS, 8>() == SA_MEGA_MODE &&
+                      param_or0<KV, 4>() != 0 && param_or0<PARAMS, 9>() == 0,
+                  "Mega DSM attention requires exact rank count, V4 pools and rotated BF16 output");
+    static_assert(Q::v[0] == COMBINE_SLOTS && Q::v[2] == H * D && Q::buf >= 0 &&
+                      Q::y >= 1 && Q::y <= 2 && SELF::buf >= 0 &&
+                      exchange_bytes[SELF::buf] == 0 && SELF::counter >= 0 &&
+                      KV::buf < 0 && KV::counter >= 0 && KV::v[0] == D && KV::v[1] == W &&
+                      KV::x == T && KV::y == 1 && KV::z == 1,
+                  "Mega DSM attention requires local wq_b parts, KV and completion counters");
+    constexpr int ci = sa_rest_counter<4, REST...>(), cc = sa_rest_counter<3, REST...>();
+    unsigned char const *ccache = nullptr;
+    int const *cidx = nullptr, *cpages = nullptr, *clen = nullptr;
+    // Mode 6 uses slots 8/9 for token lengths; the reducer has no global
+    // partials, stats, sentinels or share-ready counters.
+    static_assert(slot_at<BUF_SLOTS, 8>() >= 0, "Mega DSM attention needs window lengths");
+    if constexpr (NC > 0) {
+      static_assert(slot_at<BUF_SLOTS, 5>() >= 0 && slot_at<BUF_SLOTS, 6>() >= 0 &&
+                        slot_at<BUF_SLOTS, 7>() >= 0 && slot_at<BUF_SLOTS, 9>() >= 0,
+                    "Mega DSM sparse attention needs compressed pool, ids, pages and lengths");
+      ccache = buf_at<unsigned char const>(g, slot_at<BUF_SLOTS, 5>());
+      cidx = buf_at<int const>(g, slot_at<BUF_SLOTS, 6>());
+      cpages = buf_at<int const>(g, slot_at<BUF_SLOTS, 7>());
+      clen = buf_at<int const>(g, slot_at<BUF_SLOTS, 9>());
+    }
+    extern __shared__ __align__(16) char sm[];
+    sa_mega_stage<Q::y, PARAMS::v[4], NC, CAP, (ci >= 0), (cc >= 0)>(
+        buf_at<float const>(g, Q::buf),
+        buf_at<unsigned char const>(g, slot_at<BUF_SLOTS, 0>()),
+        buf_at<int const>(g, slot_at<BUF_SLOTS, 4>()),
+        buf_at<int const>(g, slot_at<BUF_SLOTS, 1>()),
+        buf_at<float const>(g, slot_at<BUF_SLOTS, 2>()),
+        buf_at<float const>(g, slot_at<BUF_SLOTS, 3>()),
+        ccache, cidx, cpages, buf_at<int const>(g, slot_at<BUF_SLOTS, 8>()), clen,
+        buf_at<__nv_bfloat16>(g, SELF::buf), g.cnt + KV::counter,
+        ci >= 0 ? g.cnt + ci : nullptr, cc >= 0 ? g.cnt + cc : nullptr,
+        g.cnt + SELF::counter, blockIdx.y, blockIdx.x, sm);
+}
+
 template <class SELF,
           class PARAMS,
           class BUF_SLOTS,
@@ -1525,10 +2404,14 @@ __device__ __forceinline__ void run_sparse_attn(Maps const &,
   // BF16O (params 7): o written as bf16 instead of e4m3 + scale chunks -- SGLang's wo_a is a bf16 linear when the
   // checkpoint's wo_a scales are not 128 x 128 blocks (wo_a_fp8_gemm_enabled dequantizes it at load)
   constexpr bool BF16O = param_or0<PARAMS, 7>() != 0;
-  constexpr int NS = SELF::z;
+  constexpr int NS = SELF::z, SPLIT_MODE = param_or0<PARAMS, 8>();
+  constexpr bool COMPRESSED64 = SPLIT_MODE == 3;
+  constexpr bool COMPACT_PARTIALS = SPLIT_MODE == 4;
+  static_assert(SPLIT_MODE != SA_MEGA_MODE, "dispatch Mega DSM in its dedicated stage");
   static_assert(SELF::x == T && SELF::y * SA_HL<H> == H &&
-                    (NS == 1 || (NC > 0 && NS == 1 + NC / 128)),
-                "sparse_attn: grid (T, H / HL) or (T, H / HL, 1 + NC / 128), HL = min(H, SA_HEAD_TASK, 16)");
+                    (NS == 1 || (NC == 0 && NS == 2 && T == 1 && H == 8 && SELF::y == 1) ||
+                     (NC > 0 && NS == 1 + NC / (COMPRESSED64 ? 64 : 128))),
+                "sparse_attn: invalid split grid");
   unsigned char const *ccache = nullptr;
   int const *cidx = nullptr, *cpages = nullptr;
   __nv_bfloat16 *kbf = nullptr;
@@ -1543,10 +2426,10 @@ __device__ __forceinline__ void run_sparse_attn(Maps const &,
                            H>()) {
       kbf = buf_at<__nv_bfloat16>(g, slot_at<BUF_SLOTS, 8>());
     }
-    if constexpr (NS > 1) {
-      part = buf_at<float>(g, slot_at<BUF_SLOTS, 8>());
-      mlb = buf_at<float>(g, slot_at<BUF_SLOTS, 9>());
-    }
+  }
+  if constexpr (NS > 1) {
+    part = buf_at<float>(g, slot_at<BUF_SLOTS, 8>());
+    mlb = buf_at<float>(g, slot_at<BUF_SLOTS, 9>());
   }
   static_assert(SELF::buf >= 0 && exchange_bytes[SELF::buf] == 0 &&
                     SELF::counter >= 0,
@@ -1590,7 +2473,14 @@ __device__ __forceinline__ void run_sparse_attn(Maps const &,
                    (sa_rest_counter<4, REST...>() >= 0),
                    (sa_rest_counter<3, REST...>() >= 0),
                    NS,
-                   BF16O>(buf_at<float const>(g, Q::buf),
+                   BF16O,
+                   (SPLIT_MODE == 1),
+                   (SPLIT_MODE == 2 || COMPRESSED64),
+                   COMPRESSED64,
+                   COMPACT_PARTIALS,
+                   (SPLIT_MODE == 5),
+                   (param_or0<KV, 4>() != 0),
+                   (param_or0<PARAMS, 9>() == 1)>(buf_at<float const>(g, Q::buf),
                        buf_at<unsigned char const>(g, slot_at<BUF_SLOTS, 0>()),
                        buf_at<int const>(g, slot_at<BUF_SLOTS, 4>()),
                        buf_at<int const>(g, slot_at<BUF_SLOTS, 1>()),
@@ -1615,6 +2505,7 @@ __device__ __forceinline__ void run_sparse_attn(Maps const &,
                        tk.y,
                        tk.z,
                        L.sm,
+                       L.tb,
                        warm STAGE_STAMP_ARG(L.stage_stamps));
 }
 

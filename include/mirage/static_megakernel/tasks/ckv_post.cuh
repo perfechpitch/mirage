@@ -15,11 +15,11 @@
 // sparse_attn of token t waits for 1).
 #pragma once
 #include "../core.cuh"
-#include "act_quant.cuh"
+#include "kv_post.cuh"
 
 namespace static_mk {
 
-template <int D, int RD, int R, int CAP>
+template <int D, int RD, int R, int CAP, bool MEGA = false>
 __device__ __forceinline__ void ckv_post_task(__nv_bfloat16 const *latent,
                                               int const *pos,
                                               float const *freqs,
@@ -97,6 +97,11 @@ __device__ __forceinline__ void ckv_post_task(__nv_bfloat16 const *latent,
         x[2 * k + 1] = bf16r(__fmaf_rn(b, cr, __fmul_rn(a, ci)));
       }
     }
+    int const j = p / R;
+    int const physical = pages[(size_t)t * (CAP / 128) + j / 128] * 128 + j % 128;
+    if constexpr (MEGA) {
+      mega_kv_store(cache, physical, c, x);
+    } else {
     float amax = 0.f;
 #pragma unroll
     for (int k = 0; k < 16; k++) {
@@ -119,12 +124,10 @@ __device__ __forceinline__ void ckv_post_task(__nv_bfloat16 const *latent,
           : "f"(__fdiv_rn(x[2 * k + 1], s)), "f"(__fdiv_rn(x[2 * k], s)));
       q[k / 4] |= (uint32_t)(b & 0xFFu) << (8 * (k & 3));
     }
-    int const j = p / R;
-    unsigned char *row =
-        cache + ((size_t)pages[(size_t)t * (CAP / 128) + j / 128] * 128 + j % 128) *
-                    (D / 2 + D / 16);
+    unsigned char *row = cache + (size_t)physical * (D / 2 + D / 16);
     *reinterpret_cast<uint2 *>(row + 8 * l) = make_uint2(q[0], q[1]);
     row[D / 2 + l] = (unsigned char)(sb2 & 0xFFu);
+    }
   }
   __syncthreads();
   if (threadIdx.x == 0) {
@@ -159,7 +162,7 @@ __device__ __forceinline__ void run_ckv_post(Maps const &,
                     LT::v[0] == D && LT::v[1] == R,
                 "ckv_post: the latent is the compressor's (one counter of its "
                 "tasks)");
-  ckv_post_task<D, RD, R, CAP>(
+  ckv_post_task<D, RD, R, CAP, (param_or0<PARAMS, 4>() != 0)>(
       buf_at<__nv_bfloat16 const>(g, LT::buf),
       buf_at<int const>(g, slot_at<BUF_SLOTS, 0>()),
       buf_at<float const>(g, slot_at<BUF_SLOTS, 1>()),

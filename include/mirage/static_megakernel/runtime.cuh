@@ -31,6 +31,14 @@ __device__ __forceinline__ uint32_t su32(void const *p) {
 __device__ __forceinline__ void mbar_init(uint32_t a, int n) {
   asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(a), "r"(n));
 }
+// A barrier must be invalidated before it is initialized again: ring_reinit
+// makes the ring's barriers fresh inside a running kernel, where cta_prologue
+// has already initialized them. compute-sanitizer (synccheck) reports the
+// re-init without this as "Already initialized. Invalidate before reinitializing",
+// after which the barrier's phase is undefined and a later arrival traps.
+__device__ __forceinline__ void mbar_inval(uint32_t a) {
+  asm volatile("mbarrier.inval.shared::cta.b64 [%0];" ::"r"(a) : "memory");
+}
 __device__ __forceinline__ void mbar_arrive(uint32_t a) {
   asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(a) : "memory");
 }
@@ -108,6 +116,21 @@ __device__ __forceinline__ void tma2(
                "r"(c1),
                "l"(hint)
                : "memory");
+}
+
+__device__ __forceinline__ void tma4(void const *d,
+                                     uint32_t mb,
+                                     uint32_t sm,
+                                     int c0,
+                                     int c1,
+                                     int c2,
+                                     int c3,
+                                     uint64_t hint) {
+  asm volatile("cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::"
+               "complete_tx::bytes.L2::cache_hint"
+               " [%0], [%1, {%3, %4, %5, %6}], [%2], %7;" ::"r"(sm),
+               "l"((uint64_t)d), "r"(mb), "r"(c0), "r"(c1), "r"(c2),
+               "r"(c3), "l"(hint) : "memory");
 }
 
 // tcgen05: shared-memory matrix descriptors, MMA, commit, fences, TMEM load
@@ -654,12 +677,16 @@ __device__ __forceinline__ void tmem_dealloc_512(uint32_t tb) {
 // stage counters
 __device__ __forceinline__ void ring_reinit(bool acc_too) {
   for (int st = 0; st < SMAX; st++) {
+    mbar_inval(rt.full0 + 8 * st);
     mbar_init(rt.full0 + 8 * st, 1);
+    mbar_inval(rt.empty0 + 8 * st);
     mbar_init(rt.empty0 + 8 * st, 2);
   }
   if (acc_too) {
     for (int s_ = 0; s_ < 4; s_++) {
+      mbar_inval(rt.acc_full0 + 8 * s_);
       mbar_init(rt.acc_full0 + 8 * s_, 2);
+      mbar_inval(rt.acc_empty0 + 8 * s_);
       mbar_init(rt.acc_empty0 + 8 * s_, 128);
     }
   }

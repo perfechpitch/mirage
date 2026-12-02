@@ -2,15 +2,15 @@
 // type: the GPUs' partial sums land, the mHC post, and (NORM) the next
 // sublayer's input. Task (q, t) of grid (Q, T, 1) = token t, columns [q C, q C
 // + C), C = H / Q; thread v = 8 columns c .. c + 7:
-//   s      = the GPUs' bf16 sums of out added in fp32, GPU order -> bf16
-//            (allreduce_land_bf16, the buffer of the node that sent them)
+//   s      = the GPUs' mailbox partials (bf16 or fp32), added in fp32 in GPU
+//            order -> bf16 in registers before the post mix
 //   R'_j   = bf16(post_j s + sum_i comb[i][j] R_i), rounded as SGLang's
 //            _mhc_post_torch
 //   NORM:  y = sum_j pre_j R'_j (fp32; pre = this sublayer's: model.py Block
 //            collapses the next sublayer's input with it)
-//          the sum of y^2 over the task's columns -> ssq[t Q + q] (0xFF before
-//          the launch; every task of the token polls the Q of them: they run
-//          at the same time, on different SMs)
+//          the sum of y^2 over the task's columns goes to ssq[t Q + q]
+//          (0xFF before launch) in the fallback, or to DSM in cluster mode.
+//          Cluster mode retains the fallback's four-way reduction order.
 //          x = bf16(bf16(y) rsqrt(mean y^2 + eps) gamma), as SGLang's fused
 //          norm (hc_pre.cuh)
 // The coefficients are hc_coef's (its counter: a thread waits, then they stay in
@@ -85,7 +85,15 @@ __device__ __forceinline__ void hcp_cnt_add_relaxed(uint32_t *c, uint32_t v) {
 }
 #endif
 
-template <size_t SOFF, int H, int HC, int Q, bool NORM, bool CHECK_WORDS = false>
+// All eight ranks rendezvous twice: publish the four local partials, then
+// protect their lifetime until every DSM read has finished.
+__device__ __forceinline__ void hcp_cluster_sync() {
+  asm volatile("barrier.cluster.arrive.release.aligned;\n\t"
+               "barrier.cluster.wait.acquire.aligned;" ::: "memory");
+}
+
+template <size_t SOFF, int H, int HC, int Q, bool NORM, bool CHECK_WORDS = false,
+          bool FP32_MAILBOX = false, int CLUSTER_WIDTH = 0, bool LAMPORT = false>
 __device__ HC_TASK_INLINE void
     hc_post_combine_task(G const &g,
                          float const *coef,
@@ -101,15 +109,41 @@ __device__ HC_TASK_INLINE void
                          int t,
                          float norm_eps,
                          bool warm STAGE_STAMP_PARAM) {
-  constexpr size_t S_RANK = (size_t)T * H * 2; // one GPU's slot
+  constexpr int ELEM_BYTES = FP32_MAILBOX ? 4 : 2;
+  constexpr size_t S_RANK = (size_t)T * H * ELEM_BYTES;
   constexpr int COLS = H / Q, CB = HC * HC;
   constexpr int NV = COLS / 8;
   static_assert(COLS * Q == H && COLS % 8 == 0 && NV <= 256,
                 "hc_post_combine: whole 8-column vectors, one per thread");
+  static_assert(CLUSTER_WIDTH == 0 ||
+                    (CLUSTER_WIDTH == 8 && (Q == 4 || Q == 5) && NORM),
+                "hc_post_combine: cluster RMSNorm requires four or five data ranks");
   int const v = threadIdx.x, lane = v & 31;
+  if constexpr (CLUSTER_WIDTH != 0) {
+    // A different task order across ranks is a schedule error. The local
+    // check catches each dispatched task's width/rank mismatch before DSM.
+    uint32_t rank, width;
+    asm volatile("mov.u32 %0, %%cluster_ctarank;\n\t"
+                 "mov.u32 %1, %%cluster_nctarank;" : "=r"(rank), "=r"(width));
+    if (width != CLUSTER_WIDTH || rank != static_cast<uint32_t>(q) ||
+        blockDim.x != 256 || blockDim.y != 1 || blockDim.z != 1) {
+      __trap();
+      return;
+    }
+    if (q >= Q) {
+      // Padding ranks take part in both real-pass barriers and count as
+      // tasks, but own no mailbox columns or output stores.
+      hcp_cluster_sync();
+      hcp_cluster_sync();
+      if (v == 0) {
+        cnt_add(done_cnt, 1);
+      }
+      return;
+    }
+  }
   int const c = q * COLS + 8 * v;
   unsigned char const *row =
-      g.rv + SOFF + rg_set() + (size_t)t * H * 2 + (size_t)q * COLS * 2;
+      g.rv + SOFF + rg_set() + ((size_t)t * H + (size_t)q * COLS) * ELEM_BYTES;
 #ifdef I1C_HCP
   // I1c (11-19; -DI1C_HCP, the index layers' attention kernels only: their
   // allocation spilled these, the others' did not): R and gamma are only
@@ -142,6 +176,7 @@ __device__ HC_TASK_INLINE void
   __shared__ float coef_s[HC_COEF];
   __shared__ float red_s[8];
   __shared__ float rn_s;
+  __shared__ float cluster_ss;
   // warm = false (this node's first task on the SM): a dry pass of the same
   // code on stand-ins, with no waits or stores, while the sums are on their way
 #pragma unroll 1
@@ -178,7 +213,11 @@ __device__ HC_TASK_INLINE void
     }
     float s[8];
     if (real) {
-      allreduce_land_bf16<S_RANK, CHECK_WORDS>(g, row, v, s);
+      if constexpr (FP32_MAILBOX) {
+        allreduce_land_fp32<S_RANK>(row, v, s);
+      } else {
+        allreduce_land_bf16<S_RANK, CHECK_WORDS, LAMPORT>(g, row, v, s);
+      }
 #ifdef STATIC_HOP_DIAG
       if constexpr (CHECK_WORDS) {
         if (g.rank == 0 && t == 0 && v == 0 && c == 0) {
@@ -189,9 +228,9 @@ __device__ HC_TASK_INLINE void
       }
 #endif
 #if defined(HCP_FAST_END) || defined(HCP_FAST_REARM)
-      if constexpr (REARM) { // this thread's slots, read: 0xFF for launch n + 2
+      if constexpr (REARM || LAMPORT) { // this thread's slots, read: 0xFF for launch n + 2
         asm volatile("" ::: "memory"); // (after the polled loads)
-        allreduce_rearm<S_RANK>(g, row, v);
+        allreduce_rearm<S_RANK, FP32_MAILBOX, LAMPORT>(g, row, v);
       }
 #endif
 #ifdef HCP_SYNCWARP // the warp's threads leave the polling loop in groups: one group again
@@ -319,7 +358,8 @@ __device__ HC_TASK_INLINE void
   }
   if constexpr (NORM) {
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
+    for (int step = 0; step < 5; ++step) {
+      int const o = CLUSTER_WIDTH == 8 && Q == 5 ? 1 << step : 16 >> step;
       ss += __shfl_xor_sync(0xffffffffu, ss, o);
     }
     if (lane == 0) {
@@ -332,7 +372,45 @@ __device__ HC_TASK_INLINE void
     if (v == 0 && real) {
       HCP_MARK(1)
     }
-    if (v == 0) {
+    if constexpr (CLUSTER_WIDTH != 0) {
+      if (v == 0 && real) {
+        float tot = 0.f;
+        if constexpr (Q == 5) {
+          // Mega's 128 data lanes contribute four warp sums to this rank.
+          tot = (red_s[0] + red_s[1]) + (red_s[2] + red_s[3]);
+        } else {
+#pragma unroll
+          for (int w = 0; w < 8; w++) {
+            tot += red_s[w];
+          }
+        }
+        cluster_ss = tot;
+        HCP_MARK(2)
+      }
+      // Warm/dry is CTA-local; only the real pass executes cluster barriers.
+      if (real) {
+        hcp_cluster_sync();
+        if (v == 0) {
+          float all = 0.f;
+          uint32_t const addr = su32(&cluster_ss);
+#pragma unroll
+          for (uint32_t p = 0; p < Q; ++p) {
+            uint32_t remote;
+            float part;
+            asm volatile("mapa.shared::cluster.u32 %0, %1, %2;"
+                         : "=r"(remote) : "r"(addr), "r"(p));
+            asm volatile("ld.shared::cluster.f32 %0, [%1];"
+                         : "=f"(part) : "r"(remote) : "memory");
+            all += part;
+          }
+          rn_s = rsqrtf(all / (float)H + norm_eps);
+          HCP_MARK(3)
+        }
+        hcp_cluster_sync();
+      } else if (v == 0) {
+        rn_s = rsqrtf(1.f / (float)H + norm_eps);
+      }
+    } else if (v == 0) {
       float tot = 0.f;
 #pragma unroll
       for (int w = 0; w < 8; w++) {
@@ -422,7 +500,7 @@ __device__ HC_TASK_INLINE void
       HCP_MARK(4)
     }
   }
-  if constexpr (REARM) {
+  if constexpr (REARM || LAMPORT) {
 #if !defined(HCP_FAST_END) && !defined(HCP_FAST_REARM) // (else re-armed after
                                                          // the landing)
     __syncthreads(); // a pair of lanes has read its vector
@@ -437,7 +515,7 @@ __device__ HC_TASK_INLINE void
     }
 #endif
     if (v < NV && real) {
-      allreduce_rearm<S_RANK>(g, row, v);
+      allreduce_rearm<S_RANK, FP32_MAILBOX, LAMPORT>(g, row, v);
     }
 #endif
   }
@@ -445,18 +523,27 @@ __device__ HC_TASK_INLINE void
   }
   if (v == 0) {
 #ifdef HCP_FAST_END
-    hcp_cnt_add_relaxed(done_cnt, 1); // (no node waits on it)
+    if constexpr (CLUSTER_WIDTH != 0) {
+      cnt_add(done_cnt, 1); // the fused MoE waits on this node
+    } else {
+      hcp_cnt_add_relaxed(done_cnt, 1); // (no node waits on it)
+    }
 #else
     cnt_add(done_cnt, 1); // release: this task's columns
 #endif
   }
 }
 
-// hc_post_combine task (part x, token y). SEND: the node that sent the sums (its
-// buffer [GPUS][T][H] bf16 in the exchange region); RES: the streams (a graph
-// input); COEF: the hc_coef node; PARAMS {H, HC, NORM, norm eps (fp32 bits)};
-// BUF_SLOTS {R, R' ([T][HC H] bf16 graph tensors); NORM: gamma [H] bf16, x
-// [T][H] bf16, ssq (scratch)}; its counter: its tasks
+// hc_post_combine task (part x, token y). SEND: [GPUS][T][H] mailbox;
+// RES: the input streams; COEF: the hc_coef node.
+// PARAMS {H, HC, NORM, norm eps (fp32 bits), optional cluster width (0 or 8), optional data ranks (4 or 5)}.
+// BUF_SLOTS {R, R', [gamma, x, [ssq]]}; ssq is required only for fallback RMSNorm.
+// Both mailbox formats use 16-byte publication vectors. The producer's
+// exchange slot size selects BF16 or FP32. Grid (8,T,1), block (256,1,1),
+// with x equal to the hardware CTA rank.
+// Each token's eight tasks rendezvous in the same cluster, in the same order
+// relative to other collectives. The first Q ranks each own H/Q columns; the
+// other ranks only rendezvous. The counter counts all eight tasks per token.
 template <class SELF,
           class PARAMS,
           class BUF_SLOTS,
@@ -477,10 +564,19 @@ __device__ __forceinline__ void run_hc_post_combine(
                                                     bool warm = true) {
   constexpr int H = PARAMS::v[0], HC = PARAMS::v[1];
   constexpr bool NORM = PARAMS::v[2] != 0;
+  constexpr int CLUSTER_WIDTH = param_or0<PARAMS, 4>();
+  constexpr int DATA_RANKS = param_or0<PARAMS, 5>();
+  constexpr int Q = CLUSTER_WIDTH == 0 ? SELF::x : (DATA_RANKS == 0 ? 4 : DATA_RANKS);
+  static_assert(CLUSTER_WIDTH == 0 || Q != 5 || H == 5120,
+                "five-part mHC uses the Mega H5120 partition");
+  static_assert(CLUSTER_WIDTH == 0 ||
+                    (CLUSTER_WIDTH == 8 && SELF::x == 8 && SELF::z == 1 && NORM),
+                "hc_post_combine: cluster mode requires a normalized (8,T,1) grid");
+  constexpr bool FP32_MAILBOX = SEND::buf >= 0 &&
+      exchange_bytes[SEND::buf < 0 ? 0 : SEND::buf] == (size_t)GPUS * T * H * 4;
   static_assert(
-      SEND::buf >= 0 && exchange_bytes[SEND::buf] == (size_t)GPUS * T * H * 2,
-      "hc_post_combine: the sent sums, [GPUS][T][H] bf16 in the exchange "
-      "region");
+      SEND::buf >= 0 && exchange_bytes[SEND::buf] == (size_t)GPUS * T * H * (FP32_MAILBOX ? 4 : 2),
+      "hc_post_combine: expected [GPUS][T][H] mailbox");
   static_assert(COEF::buf >= 0 && COEF::counter >= 0 && COEF::x == T,
                 "hc_post_combine: an hc_coef node's coefficients");
   static_assert(SELF::y == T && SELF::counter >= 0,
@@ -491,11 +587,22 @@ __device__ __forceinline__ void run_hc_post_combine(
   if constexpr (NORM) {
     gamma = buf_at<__nv_bfloat16 const>(g, slot_at<BUF_SLOTS, 2>());
     x = buf_at<__nv_bfloat16>(g, slot_at<BUF_SLOTS, 3>());
-    ssq = buf_at<float>(g, slot_at<BUF_SLOTS, 4>());
+    if constexpr (CLUSTER_WIDTH == 0) {
+      ssq = buf_at<float>(g, slot_at<BUF_SLOTS, 4>());
+    }
   }
   // GEMM publishers describe N in parameter 2; sum_store has only N and optional RK.
   constexpr bool GEMM_PUBLISH = param_or0<SEND, 2>() == H;
-  hc_post_combine_task<exchange_offset[SEND::buf], H, HC, SELF::x, NORM, GEMM_PUBLISH>(
+#if defined(DSV41_MOE_LAMPORT) && DSV41_MOE_LAMPORT
+  constexpr bool LAMPORT = !GEMM_PUBLISH && !FP32_MAILBOX && param_or0<SEND, 1>() > 0;
+#else
+  constexpr bool LAMPORT = false;
+#endif
+  // The Lamport reader resets its own slot independently of scratch-buffer REARM.
+  static_assert(!LAMPORT || EXCHANGE_SETS >= 3,
+                "Lamport routed mailbox requires at least three exchange generations");
+  hc_post_combine_task<exchange_offset[SEND::buf], H, HC, Q, NORM,
+                       GEMM_PUBLISH, FP32_MAILBOX, CLUSTER_WIDTH, LAMPORT>(
       g,
       buf_at<float const>(g, COEF::buf),
       cnt_now(g) + COEF::counter,
@@ -511,15 +618,14 @@ __device__ __forceinline__ void run_hc_post_combine(
       __int_as_float(PARAMS::v[3]),
       warm STAGE_STAMP_ARG(L.stage_stamps));
 #ifdef STATIC_X_FLAG
-  // H1: XFLAG_N words, one per task; with the re-arm the task stored its word
-  // before it (hc_post_combine_task), else here (x and the streams of this
-  // task's columns stored: the task's last barrier is before its counter)
+  // H1: one flag per output partition. With re-arm, the data rank published
+  // before resetting its mailbox slots; otherwise publish here.
   if constexpr (NORM) {
-    static_assert(SELF::x * SELF::y == XFLAG_N,
-                  "hc_post_combine (H1): XFLAG_N words, one per task");
+    static_assert(Q * SELF::y == XFLAG_N,
+                  "hc_post_combine (H1): XFLAG_N words, one per output partition");
     if constexpr (!REARM) {
-      if (threadIdx.x == 0) {
-        x_flag_store(g, tk.y * SELF::x + tk.x);
+      if (threadIdx.x == 0 && tk.x < Q) {
+        x_flag_store(g, tk.y * Q + tk.x);
       }
     }
   }

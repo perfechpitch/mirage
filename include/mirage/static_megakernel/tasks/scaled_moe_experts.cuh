@@ -1722,6 +1722,9 @@ __device__ __forceinline__ void
 template <class RES>
 __device__ __forceinline__ void
     phase_switch_begin(uint32_t base, int &gl, int &gi0, int &gi1) {
+  // The phase before may still have ring work in flight, and ring_reinit
+  // invalidates these barriers: every thread reaches this point first.
+  __syncthreads();
   if (threadIdx.x == 0) {
     ring_reinit(false);
   }
@@ -1902,7 +1905,8 @@ __device__ __forceinline__ void run_scaled_moe_experts(Maps const &maps,
   }
   // the switch into the expert phase, its steps that wait for no data first;
   // then z_q, its scales and the routing pairs in one polling loop
-  bool const relay = !L.ring_relaid;
+  bool const relay = true; // always: the phase switch is CTA-wide and makes the ring
+                           // and the stage counters fresh (see swiglu_moe_experts.cuh)
   if (relay) {
     scaled_moe::phase_switch_begin<RES>(L.base, L.gl, L.gi0, L.gi1);
   }

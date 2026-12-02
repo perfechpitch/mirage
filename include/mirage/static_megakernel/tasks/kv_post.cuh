@@ -29,7 +29,35 @@ namespace static_mk {
 #else
 #define KVP_TASK_INLINE __forceinline__
 #endif
-template <int D, int W, int RD, int P, int EPS_BITS>
+// V4 page: 128 data rows (448 E4M3 + 64 BF16), then 128 scale rows.
+template <int N>
+__device__ __forceinline__ void mega_kv_store(unsigned char *cache, int physical,
+                                              int c, float const (&v)[N]) {
+  constexpr int PAGE = 128, DATA = 576, SCALE = 8;
+  unsigned char *page = cache + (size_t)(physical / PAGE) * PAGE * (DATA + SCALE);
+  int const r = physical % PAGE;
+  unsigned char *row = page + r * DATA;
+  float amax = 0.f;
+#pragma unroll
+  for (int i = 0; i < N; ++i) amax = fmaxf(amax, fabsf(v[i]));
+#pragma unroll
+  for (int d = 1; d < 64 / N; d *= 2)
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, d));
+  if (c < 448) {
+    int const ex = xq_exponent(amax);
+#pragma unroll
+    for (int i = 0; i < N; i += 4)
+      *reinterpret_cast<uint32_t *>(row + c + i) = xq_pack4(v + i, ex);
+    if (c % 64 == 0) page[PAGE * DATA + r * SCALE + c / 64] = ex + 127;
+  } else {
+    auto *dst = reinterpret_cast<__nv_bfloat16 *>(row + 448) + c - 448;
+#pragma unroll
+    for (int i = 0; i < N; ++i) dst[i] = __float2bfloat16_rn(v[i]);
+    if (c == 448) page[PAGE * DATA + r * SCALE + 7] = 0;
+  }
+}
+
+template <int D, int W, int RD, int P, int EPS_BITS, bool MEGA = false>
 __device__ KVP_TASK_INLINE void kv_post_task(float const *part,
                                              __nv_bfloat16 const *gamma,
                                              int const *pos,
@@ -86,6 +114,9 @@ __device__ KVP_TASK_INLINE void kv_post_task(float const *part,
             __float2bfloat16_rn(__fmaf_rn(b, cr, __fmul_rn(a, ci))));
       }
     }
+    if constexpr (MEGA) {
+      mega_kv_store(cache, loc[t], c, y);
+    } else {
     float amax = 0.f;
 #pragma unroll
     for (int k = 0; k < 8; k++) {
@@ -101,6 +132,7 @@ __device__ KVP_TASK_INLINE void kv_post_task(float const *part,
     uint32_t const s4 = xq_scale_word<16>(ex); // 16 threads = 4 groups
     if ((l & 15) == 0) {
       *reinterpret_cast<uint32_t *>(row + D + c / 32) = s4; // groups c / 32 ..
+    }
     }
     rearm_parts8<D, P>(part, t, c);
   }
@@ -136,7 +168,7 @@ __device__ __forceinline__ void run_kv_post(Maps const &,
                     KV::y >= 1 && KV::y <= 10,
                 "kv_post: wkv's K parts in slots, at most 10 (in registers, 8 "
                 "values each)");
-  kv_post_task<D, W, RD, KV::y, PARAMS::v[3]>(
+  kv_post_task<D, W, RD, KV::y, PARAMS::v[3], (param_or0<PARAMS, 4>() != 0)>(
       buf_at<float const>(g, KV::buf),
       buf_at<__nv_bfloat16 const>(g, slot_at<BUF_SLOTS, 0>()),
       buf_at<int const>(g, slot_at<BUF_SLOTS, 1>()),

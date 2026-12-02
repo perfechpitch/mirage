@@ -375,7 +375,17 @@ __device__ __forceinline__ uint4 pack_bf16x8(float4 const &p0,
 // allreduce_rearm after the caller used them.
 // W16W (STATIC_AR_TWOSHOT's owner landing): the slots come by unicast
 // NVLink stores, every 4-B word must be written (valid16w)
-template <size_t RANK, bool W16W = false>
+constexpr uint32_t BF16_LAMPORT_EMPTY = 0x80008000u;
+__device__ __forceinline__ bool bf16_lamport_ready(uint32_t x) {
+  return (x & 0xffffu) != 0x8000u && (x >> 16) != 0x8000u;
+}
+__device__ __forceinline__ uint32_t bf16_lamport_sanitize(uint32_t x) {
+  if ((x & 0xffffu) == 0x8000u) x &= 0xffff0000u;
+  if ((x >> 16) == 0x8000u) x &= 0x0000ffffu;
+  return x;
+}
+
+template <size_t RANK, bool W16W = false, bool LAMPORT = false>
 __device__ __forceinline__ void
     allreduce_land_bf16(G const &g, unsigned char const *row, int v, float *s) {
   uint4 u[GPUS];
@@ -392,7 +402,12 @@ __device__ __forceinline__ void
 #pragma unroll
     for (int r = 0; r < GPUS; r++) {
       if (!ok[r]) {
-        ok[r] = W16W ? valid16w(u[r]) : valid16(u[r]);
+        if constexpr (LAMPORT) {
+          ok[r] = bf16_lamport_ready(u[r].x) && bf16_lamport_ready(u[r].y) &&
+                  bf16_lamport_ready(u[r].z) && bf16_lamport_ready(u[r].w);
+        } else {
+          ok[r] = W16W ? valid16w(u[r]) : valid16(u[r]);
+        }
       }
       all = all && ok[r];
     }
@@ -416,9 +431,58 @@ __device__ __forceinline__ void
 }
 template <size_t RANK>
 __device__ __forceinline__ void
+    allreduce_land_fp32(unsigned char const *row, int v, float *s) {
+#pragma unroll
+  for (int half = 0; half < 2; ++half) {
+    uint4 u[GPUS];
+    bool ok[GPUS] = {};
+    bool all;
+    do {
+      all = true;
+#pragma unroll
+      for (int r = 0; r < GPUS; ++r) {
+        if (!ok[r]) {
+          u[r] = ld16_poll(row + (size_t)r * RANK + (size_t)(2 * v + half) * 16);
+        }
+      }
+#pragma unroll
+      for (int r = 0; r < GPUS; ++r) {
+        if (!ok[r]) {
+          ok[r] = valid16(u[r]);
+        }
+        all = all && ok[r];
+      }
+    } while (!all);
+    float4 sum = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+    for (int r = 0; r < GPUS; ++r) {
+      sum.x += __uint_as_float(u[r].x);
+      sum.y += __uint_as_float(u[r].y);
+      sum.z += __uint_as_float(u[r].z);
+      sum.w += __uint_as_float(u[r].w);
+    }
+    s[4 * half] = sum.x;
+    s[4 * half + 1] = sum.y;
+    s[4 * half + 2] = sum.z;
+    s[4 * half + 3] = sum.w;
+  }
+}
+
+template <size_t RANK, bool FP32_MAILBOX = false, bool LAMPORT = false>
+__device__ __forceinline__ void
     allreduce_rearm(G const &g, unsigned char const *row, int v) {
+  static_assert(!LAMPORT || !FP32_MAILBOX);
   for (int r = 0; r < GPUS; r++) {
-    rearm16(row + (size_t)r * RANK + (size_t)v * 16);
+    auto const *slot = row + (size_t)r * RANK + (size_t)v * (FP32_MAILBOX ? 32 : 16);
+    if constexpr (LAMPORT) {
+      *reinterpret_cast<uint4 *>(const_cast<unsigned char *>(slot)) =
+          make_uint4(BF16_LAMPORT_EMPTY, BF16_LAMPORT_EMPTY, BF16_LAMPORT_EMPTY, BF16_LAMPORT_EMPTY);
+    } else {
+      rearm16(slot);
+    }
+    if constexpr (FP32_MAILBOX) {
+      rearm16(slot + 16);
+    }
   }
 }
 #ifdef STATIC_AR_TWOSHOT
@@ -778,6 +842,34 @@ __device__ __forceinline__ void kernel_begin(G const &g, KernelLocals &L) {
   L.gi0 = 0;
   L.gi1 = 0;
   L.wt = 0;
+  L.ring_relaid = false;
+}
+
+// Resume a staged layer after a stream-ordered external collective. The
+// producer segment already reset buffers and advanced the launch generation.
+__device__ __forceinline__ void kernel_resume(G const &g, KernelLocals &L) {
+  extern __shared__ __align__(1024) char smem_raw[];
+  L.base = (su32(smem_raw) + 1023u) & ~1023u;
+  L.sm = smem_raw + (L.base - su32(smem_raw));
+  L.sm_id = blockIdx.x;
+  cta_prologue(L.sm);
+  if (threadIdx.x == 0) {
+#if defined(STATIC_NO_START_BARRIER)
+    unsigned const gen = g.gen_sm[L.sm_id];
+#elif defined(STATIC_RESET_IN_KERNEL)
+    unsigned const gen = *g.gen_ptr;
+#else
+    unsigned const gen = g.gen;
+#endif
+    dbuf_par = gen & 1u;
+    egen = gen % (unsigned)EXCHANGE_SETS;
+#ifdef STATIC_X_FLAG
+    x_gen_s = gen;
+    x_state_s = 1u;
+#endif
+  }
+  L.tb = tmem_alloc_512();
+  L.gl = L.gi0 = L.gi1 = L.wt = 0;
   L.ring_relaid = false;
 }
 

@@ -65,9 +65,11 @@ from mirage.mpk.static_harness import Harness
 from mirage.mpk.static_megakernel import StaticMegakernel
 
 try:
-    from .weights import checkpoint_reader, download_layer, layer_tensors, model_config, routed_tensors, unpack_pieces
+    from .weights import (checkpoint_reader, download_layer, layer_tensors, model_config, routed_tensors, unpack_pieces,
+                          mega_w13_pack_enabled, mega_w2_pack_enabled, mega_w2_logical_rows, mega_finalize_enabled)
 except ImportError:   # as a script
-    from weights import checkpoint_reader, download_layer, layer_tensors, model_config, routed_tensors, unpack_pieces
+    from weights import (checkpoint_reader, download_layer, layer_tensors, model_config, routed_tensors, unpack_pieces,
+                         mega_w13_pack_enabled, mega_w2_pack_enabled, mega_w2_logical_rows, mega_finalize_enabled)
 
 T = int(os.environ.get("STATIC_TOKENS", "8"))   # tokens (rows) per step: the kernel's T (8, 16, 32 or 64)
 HID, E, K, INTER = 5120, 384, 6, 2304   # dim, routed experts, experts per token, expert intermediate
@@ -76,7 +78,8 @@ ROUTER_PARTS = 8   # the router's K parts: 5 K tiles of 128 each, a task's K fit
 HQ, HQ_SF = "swiglu_moe_experts.h_q", "swiglu_moe_experts.h_q_scales"   # the expert node's scratch (given: the check reads h_q)
 
 
-def build_graph(mpk: StaticMegakernel, w: dict, valid_rows: int = None, bind=None, mhc: bool = True) -> None:
+def build_graph(mpk: StaticMegakernel, w: dict, valid_rows: int = None, bind=None, mhc: bool = True,
+                *, mega_w2_pack: bool = False) -> None:
     """Declare the layer calls on the tensors of w (load_weights and the inputs). valid_rows < T (11-21): a decode build of
     that many live rows (the others idle: not routed, their pairs row 0's experts at weight 0).
 
@@ -107,14 +110,16 @@ def build_graph(mpk: StaticMegakernel, w: dict, valid_rows: int = None, bind=Non
     mpk.gemm_fp8_tile_layer(input=hs_q, weight=a("sd_weight"), weight_scales=a("sd_scales"), output=sd_part)
     routed = nt((T * K, HID), float32, "routed_rows")
     mpk.swiglu_moe_experts_layer(x_q=x_q, pairs=pairs, w13=a("w13"), w13_scales=a("w13_scales"), w2=a("w2"),
-                                 w2_scales=a("w2_scales"), output=routed, swiglu_limit=SWIGLU_LIMIT)      # the routed experts
+                                 w2_scales=a("w2_scales"), output=routed, swiglu_limit=SWIGLU_LIMIT,
+                                 mega_w2_pack=mega_w2_pack)
     if mhc and "streams" in w and "h_comb" not in w:     # the sublayer's end in the kernel: the sums land in mHC's post (StaticMegakernel.dsv41_mhc_nodes)
         # (FINDINGS 12.59.2) the head layer too: with NO_MOE_POST its post is the HOP's and its head_nodes move to a
         # standalone StaticHead kernel after the hop (the guard kept head_w on the static post and, with it, the barrier).
         # (FINDINGS 12.59.3) the Engram hosts too: with NO_MOE_POST their post is the HOP's; the gate leaves this
         # kernel (the next Engram layer's attention runs it on the hop's streams/x) and only the kv stays here.
         if os.environ.get("DSV41_NO_MOE_POST", "0") == "0":
-            sent = nt((mpk.num_gpus * T, HID), bfloat16, "y_sent")
+            fp32_mailbox = os.environ.get("DSV41_MOE_FP32_MAILBOX", "0") == "1"
+            sent = nt((mpk.num_gpus * T, HID), float32 if fp32_mailbox else bfloat16, "y_sent")
             mpk.sum_store_layer(input=sd_part, routed=routed, output=None, sent=sent)
             mpk.dsv41_mhc_nodes(a, w, sent)
         else:
@@ -375,7 +380,7 @@ def build(ws: list, out: str, profile: bool = False, extra_flags: list = None, p
     if T > 8:   # (11-21) the expert node's counter per expert slot (T K of them) and the per-token counters: T = 64 needs
         mpk.max_counter_lines = 32   # more than config.cuh's default 16 (the generated layer defines STATIC_NODE_COUNTER_LINES)
     mpk.moe_rows_poll = "-DMOE_ROWS_POLL" in (extra_flags or [])   # (C12, 11-18: sum_store polls the routed rows; default off)
-    build_graph(mpk, w, valid_rows=valid_rows)
+    build_graph(mpk, w, valid_rows=valid_rows, mega_w2_pack=mega_w2_pack_enabled(extra_flags or []))
     if x_flag:   # H1 stage A: x's flag and the deferred wait (x_flag_modes)
         mpk.x_flag_modes = x_flag_modes(mpk, x_flag_prefill)
     p = hand_plan(mpk, sms) if plan == "hand" \
@@ -454,7 +459,8 @@ def relrms(a: torch.Tensor, b: torch.Tensor) -> float:
     return ((a - b).norm() / b.norm()).item()
 
 
-def partial_reference(bufs: dict, w: dict, I: int) -> torch.Tensor:
+def partial_reference(bufs: dict, w: dict, I: int, *, mega_w2_pack: bool = False,
+                      mega_finalize: bool = False) -> torch.Tensor:
     """This GPU's partial of y in fp64 from its own h_q and hs_q (what sum_store adds, without its fp32 roundings): per token
     its K routed rows (dequantized h_q x the packed w2 of the expert) and shared down (hs_q x its w2 columns) [T, HID]."""
     IRP, KT2, OT2, KO = -(-I // 128) * 128, -(-I // 128), HID // 128, w["sd_weight"].shape[1]
@@ -463,12 +469,21 @@ def partial_reference(bufs: dict, w: dict, I: int) -> torch.Tensor:
     hq_all, hsf_all = bufs[HQ].view(T * K * T, IRP), bufs[HQ_SF].view(T * K, KT2, 32, 16)
     ref = torch.zeros(T, HID, dtype=torch.float64, device=dev)
     for si, e in enumerate(torch.unique(ids).tolist()):   # build_table's slots: the experts used, in ascending id
-        W2 = unpack_pieces(w["w2"][e].view(OT2, KT2, 128, 64), w["w2_scales"][e].view(OT2, KT2, 512))
-        W2 = W2.transpose(1, 2).reshape(HID, IRP)
+        packed_w2 = w["w2"][e]
+        if mega_w2_pack:
+            pieces = packed_w2.view(OT2, 128, KT2, 64).transpose(1, 2)
+        else:
+            pieces = packed_w2.view(OT2, KT2, 128, 64)
+        W2 = unpack_pieces(pieces, w["w2_scales"][e].view(OT2, KT2, 512)).transpose(1, 2)
+        if mega_w2_pack:
+            W2 = W2.index_select(1, mega_w2_logical_rows(W2.device).argsort())
+        W2 = W2.reshape(HID, IRP)
         for t, k in (ids == e).nonzero().tolist():
             q, sc = hq_all[si * T + t], hsf_all[si, :, t % 32, 4 * (t // 32):4 * (t // 32) + 4].reshape(-1)
-            ref[t] += float(wts[t, k]) * (W2 @ (q.view(torch.float8_e4m3fn).double() *
-                                                torch.exp2(sc.double() - 127).repeat_interleave(32)))
+            v = W2 @ (q.view(torch.float8_e4m3fn).double() * torch.exp2(sc.double() - 127).repeat_interleave(32))
+            if mega_finalize:
+                v = v.float().bfloat16().double()
+            ref[t] += float(wts[t, k]) * v
     q, sc = from_buffer(bufs["hs_q"], KO)
     hs = (q.view(torch.float8_e4m3fn).double() * torch.exp2(sc.double() - 127).repeat_interleave(32, 1)).to(dev)
     return ref + hs @ w8_dequant(w["sd_weight"], w["sd_scales"]).T
@@ -519,7 +534,8 @@ def gpu_partial(bufs: dict) -> torch.Tensor:
     return p
 
 
-def check_launch(ws: list, h: Harness, bufs: list, serving: bool, compare_y: str = None) -> bool:
+def check_launch(ws: list, h: Harness, bufs: list, serving: bool, compare_y: str = None,
+                 *, mega_w2_pack: bool = False, mega_finalize: bool = False) -> bool:
     """Step 5 (the module comment). Returns whether the checks pass (y vs --compare-y is reported, not judged)."""
     h.launch(timeout_s=60)
     y = ws[0]["y"].cpu()
@@ -536,7 +552,8 @@ def check_launch(ws: list, h: Harness, bufs: list, serving: bool, compare_y: str
     else:
         I = ws[0]["sgu_weight"].shape[0] // 2
         parts = [gpu_partial(b) for b in bufs]
-        rel = [relrms(p, partial_reference(b, wg, I)) for p, b, wg in zip(parts, bufs, ws)]
+        rel = [relrms(p, partial_reference(b, wg, I, mega_w2_pack=mega_w2_pack, mega_finalize=mega_finalize))
+               for p, b, wg in zip(parts, bufs, ws)]
         acc = parts[0].bfloat16().float().cpu()   # the exchange: each GPU's partial sent as bf16, added in fp32 in rank order
         for p in parts[1:]:
             acc += p.bfloat16().float().cpu()
@@ -588,7 +605,10 @@ def main():
     ranks = list(range(args.gpus)) if args.gpus > 1 else [args.rank]
     devs = [torch.device("cuda", g) for g in range(len(ranks))]
     ws = [layer_tensors(read, args.layer, args.tp, r, d) for r, d in zip(ranks, devs)]
-    for wg, rt in zip(ws, routed_tensors(read, args.layer, args.tp, ranks, devs)):   # the routed experts, packed
+    w13_pack = mega_w13_pack_enabled(args.nvcc_flag or [])
+    w2_pack = mega_w2_pack_enabled(args.nvcc_flag)
+    for wg, rt in zip(ws, routed_tensors(read, args.layer, args.tp, ranks, devs,
+                                         mega_w13_pack=w13_pack, mega_w2_pack=w2_pack)):
         wg.update(rt)
     x = read_bf16(args.x) if args.x else torch.randn(T, HID, generator=torch.Generator().manual_seed(1)).bfloat16()
     for wg, d in zip(ws, devs):   # the same x on every GPU
@@ -600,7 +620,8 @@ def main():
         compiler.write_plan_file(args.save_plan, info["plan"])
     h = Harness(sk)
     serving = bool(h.layout.get("serving"))
-    ok = check_launch(ws, h, bufs, serving, args.compare_y)
+    ok = check_launch(ws, h, bufs, serving, args.compare_y, mega_w2_pack=w2_pack,
+                      mega_finalize=mega_finalize_enabled(args.nvcc_flag))
     if args.save_y:
         ws[0]["y"].cpu().contiguous().view(torch.int16).numpy().tofile(args.save_y)
     if not ok:

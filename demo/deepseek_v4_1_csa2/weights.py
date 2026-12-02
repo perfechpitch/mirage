@@ -114,7 +114,8 @@ def layer_tensors(read, cfg: dict, layer: int, tp: int = 1, rank: int = 0, rows:
     out["wq_a_weight"], out["wq_a_scales"] = fp8("wq_a")
     out["wq_b_weight"], out["wq_b_scales"] = fp8("wq_b", rows=slice(q0, q0 + H * D))
     out["wkv_weight"], out["wkv_scales"] = fp8("wkv")
-    if os.environ.get("DSV41_WO_A_BF16", "0") != "0" and G == 1:
+    if G == 1 and (os.environ.get("DSV41_WO_A_BF16", "0") != "0"
+                   or os.environ.get("DSV41_SA_MEGA_DSM", "0") == "1"):
         # Opt-in SGLang bf16 dequant (checkpoint wo_a is e4m3; CUDA wo_a_fp8_gemm_enabled
         # is false for 32x32 scales). Default keeps checkpoint e4m3 via the else branch.
         wv, sv = read(p + "wo_a.weight"), read(p + "wo_a.scale")

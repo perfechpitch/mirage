@@ -172,10 +172,10 @@ __device__ __forceinline__ void table_poll(unsigned long long const *pairs,
 // tokens, in ascending id (parallel prefix count; cnt_e then holds each
 // expert's slot); the pairs grouped by slot
 // (start / tok / wt / kk: slot s's entries start[s] .. + ntok[s] - 1, in no
-// particular order); s_ints[1] = number of slots. st (optional,
-// scaled_moe_experts' stamps): thread 0's times past each of its first three
-// barriers
-template <class RES>
+// particular order, or ascending token and k for TOKEN_ORDER); s_ints[1] =
+// number of slots. st (optional, scaled_moe_experts' stamps): thread 0's
+// times past each of its first three barriers
+template <class RES, bool TOKEN_ORDER = false>
 __device__ __forceinline__ void build_table(long long *st = nullptr) {
   constexpr int NE = RES::NE, K = RES::K, NPAIR = RES::NPAIR,
                 NSLOT = RES::NSLOT;
@@ -280,16 +280,27 @@ __device__ __forceinline__ void build_table(long long *st = nullptr) {
       int const i = threadIdx.x * PER + q;
       if (i < n_live) {
         start_s[i] = run;
-        fill_s[i] = 0;
+        if constexpr (!TOKEN_ORDER) {
+          fill_s[i] = 0;
+        }
       }
       run += mine[q];
     }
   }
   __syncthreads();
-  // 3. the pairs into their slots' entries (a position by a shared atomic)
+  // 3. Group each pair by expert; retain its original token and k.
   for (int i = threadIdx.x; i < NPAIR; i += 256) {
-    int const slot = sel_ss[i],
-              pos_ = start_s[slot] + atomicAdd(&fill_s[slot], 1);
+    int const slot = sel_ss[i];
+    int pos_ = start_s[slot];
+    if constexpr (TOKEN_ORDER) {
+      if constexpr (T > 1) {
+        for (int j = 0; j < i; j++) {
+          pos_ += sel_ss[j] == slot;
+        }
+      }
+    } else {
+      pos_ += atomicAdd(&fill_s[slot], 1);
+    }
     tok_s[pos_] = i / K;
     w_s[pos_] = wsel_ss[i];
     kk_s[pos_] =
@@ -847,6 +858,9 @@ __device__ __forceinline__ void
                         int &gi1) {
   constexpr int KT_LAT = RES::KT_LAT, OFF_ZQ_SF = ExpertSmem<RES>::OFF_ZQ_SF;
   int const warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  // The phase before may still have ring work in flight, and ring_reinit
+  // invalidates these barriers: every thread reaches this point first.
+  __syncthreads();
   if (threadIdx.x == 0) {
     ring_reinit(false);
   }
@@ -986,16 +1000,11 @@ __device__ __forceinline__ void run_moe_experts(Maps const &maps,
   if (threadIdx.x == 0) {
     g.stamps[sm_id * NSTAMP + STAMP_TASK0] = gtime();
   }
-  if (!L.ring_relaid) {
-    expert_phase_switch<RES>(buf_at<unsigned long long const>(g, PAIRS::buf),
-                             maps,
-                             L.base,
-                             L.tb,
-                             L.gl,
-                             L.gi0,
-                             L.gi1);
-    L.ring_relaid = true;
-  }
+  // Always (see swiglu_moe_experts.cuh): the phase switch is CTA-wide and it is
+  // what makes the ring's barriers and the stage counters fresh for this task.
+  expert_phase_switch<RES>(buf_at<unsigned long long const>(g, PAIRS::buf), maps, L.base, L.tb,
+                          L.gl, L.gi0, L.gi1);
+  L.ring_relaid = true;
   build_table<RES>();
   if (threadIdx.x == 0) {
     s_ints[2] = (int)pre_idx;

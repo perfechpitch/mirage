@@ -16,6 +16,7 @@ compile_plan:
 """
 import itertools
 import json
+import math
 import os
 from collections import Counter
 from dataclasses import dataclass, field
@@ -161,12 +162,24 @@ def gpu_tasks(pk, nodes: List[Node], gpu: int, num_gpus: int) -> List[Task]:
     for n in nodes:
         lo, hi = owned_positions(n, n.grid[0], gpu, num_gpus)
         tensors = n.inputs + n.outputs
+        # Slot-written tensors may differ in shape from the producer's graph output.
+        # Runtime waits for the whole producer, so use its full output box here too.
+        alias_reads = {}
+        for i, t in enumerate(n.inputs):
+            source = PRODUCER_ALIAS.get(t.guid)
+            producer = producer_of(t, nodes) if source is not None else None
+            if producer is not None:
+                out = next(out for out in producer.outputs if out.guid == source)
+                alias_reads[i] = (tname(pk, out), tuple((0, d) for d in dims(out)))
+        grouped_publish = n.info.get("cluster_rank_axes") and in_cluster_pairs(n)
         for pos in itertools.product(*(range(size) for size in n.grid)):
             if not lo <= pos[0] < hi:
                 continue
             slices = [(tname(pk, t), box(t, m, n.grid, pos)) for t, m in zip(tensors, n.info["input_maps"])]
+            for i, read in alias_reads.items():
+                slices[i] = read
             task = Task(len(tasks), n.graph_idx, tuple(pos), slices[:len(n.inputs)], slices[len(n.inputs):])
-            if n.info.get("publish_split_k") and pos[1] == n.grid[1] - 1:
+            if n.info.get("publish_split_k") and not grouped_publish and pos[1] == n.grid[1] - 1:
                 # Same tile, earlier K parts. These are adjacent in product order (grid z is one).
                 assert n.grid[2] == 1
                 task.deps = list(range(task.id - pos[1], task.id))
@@ -191,19 +204,39 @@ def add_dependencies(tasks: List[Task]) -> None:
                                        if w.node != t.node and overlaps(b, wb)})
 
 
-def concurrent_groups(tasks: List[Task], nodes: List[Node]) -> List[List[int]]:
-    """The tasks that must run at the same time: for a node with concurrent_along_axis a, the tasks whose positions differ only
-    in axis a. sum_rmsnorm (2, 8, 1), axis 0: the 2 half tasks of each token -> 8 groups of 2."""
+def cluster_group_rank(node: Node, pos: tuple) -> Tuple[tuple, int]:
+    """Split a task coordinate into cluster-group coordinates and a mixed-radix CTA rank.
+
+    For example, ((0, 4), (1, 2)) packs four consecutive row tiles with two splits each.
+    """
+    key = list(pos)
+    rank = 0
+    axes = node.info.get("cluster_rank_axes") or ((1, 8),)  # legacy wo_a placement
+    for axis, radix in axes:
+        key[axis], digit = divmod(pos[axis], radix)
+        rank = rank * radix + digit
+    return (node.graph_idx, *key), rank
+
+
+def concurrent_groups(tasks: List[Task], nodes: List[Node], proposed_clusters: bool = False) -> List[List[int]]:
+    """Groups that share a runtime barrier; all member queues must be able to arrive."""
     groups: Dict[tuple, List[int]] = {}
-    axis_of = {n.graph_idx: n.info["concurrent_along_axis"] for n in nodes}
+    by_idx = {n.graph_idx: n for n in nodes}
     for t in tasks:
-        a = axis_of[t.node]
-        if a is not None:
-            groups.setdefault((t.node,) + tuple(p for i, p in enumerate(t.pos) if i != a), []).append(t.id)
+        n = by_idx[t.node]
+        a = n.info["concurrent_along_axis"]
+        if n.info.get("cluster_rank_axes") and (proposed_clusters or in_cluster_pairs(n)):
+            key, _ = cluster_group_rank(n, t.pos)
+        elif a is not None:
+            key = (t.node,) + tuple(p for i, p in enumerate(t.pos) if i != a)
+        else:
+            continue
+        groups.setdefault(key, []).append(t.id)
     return list(groups.values())
 
 
-def lists_of_gpu(tasks: List[Task], nodes: List[Node], plan_lists: List[list], num_sms: int, gpu: int) -> List[List[int]]:
+def lists_of_gpu(tasks: List[Task], nodes: List[Node], plan_lists: List[list], num_sms: int, gpu: int,
+                 cluster_size: Optional[int] = None) -> List[List[int]]:
     """Per SM, the task ids in the order the SM runs them: the plan's tasks ((graph_idx, position) -> task id). Checks: every
     task in exactly one list; a one_task_per_sm node's task x in SM x's list; the tasks of a concurrent group on different SMs."""
     by_pos = {(t.node, t.pos): t.id for t in tasks}
@@ -233,70 +266,100 @@ def lists_of_gpu(tasks: List[Task], nodes: List[Node], plan_lists: List[list], n
         first_missing = [(tasks[i].node, tasks[i].pos) for i in missing[:5]]
         raise ValueError(f"GPU {gpu}: plan lists miss {len(missing)} tasks (first {first_missing}) "
                          f"and list {len(twice)} twice (first {twice[:5]})")
-    pairs_of = {n.graph_idx for n in nodes if in_cluster_pairs(n)}
+    clustered = {n.graph_idx: n for n in nodes if in_cluster_pairs(n)}
     for group in concurrent_groups(tasks, nodes):
-        if len({sm_of[t] for t in group}) != len(group):
+        sms = [sm_of[t] for t in group]
+        if len(set(sms)) != len(group):
             raise ValueError(f"GPU {gpu}: tasks {[(tasks[t].node, tasks[t].pos) for t in group]} must run at the same time, "
                              f"on different SMs; the plan puts some on the same SM")
-        if tasks[group[0]].node in pairs_of and (len(group) != 2 or {sm_of[t] // 2 for t in group} != {sm_of[group[0]] // 2}):
-            raise ValueError(f"GPU {gpu}: tasks {[(tasks[t].node, tasks[t].pos) for t in group]} must be on the 2 CTAs of one "
-                             f"cluster (CTAs 2k, 2k + 1); the plan puts them on {[sm_of[t] for t in group]}")
+        n = clustered.get(tasks[group[0]].node)
+        if n is None:
+            continue
+        axes = n.info.get("cluster_rank_axes")
+        axis = n.info["concurrent_along_axis"]
+        width = math.prod(radix for _, radix in axes) if axes else n.grid[axis]
+        ranks = [(cluster_group_rank(n, tasks[t].pos)[1] if axes else tasks[t].pos[axis]) for t in group]
+        if ((cluster_size is not None and cluster_size != width)
+                or width not in (2, 8) or len(group) != width or len({sm // width for sm in sms}) != 1
+                or ((axes or width == 8) and any(sm % width != rank for sm, rank in zip(sms, ranks)))):
+            raise ValueError(f"GPU {gpu}: node {n.graph_idx} cluster tasks need all {width} ranks of one cluster; "
+                             f"ranks {ranks}, lists {sms}, launch cluster size {cluster_size}")
     return lists
 
 
 def in_cluster_pairs(node: Node) -> bool:
-    """The node's concurrent groups run on cluster pairs: compile_plan gave it its cluster_pair_params."""
+    """The node uses the cluster variant selected through cluster_pair_params (either width)."""
     return node.info["cluster_pair_params"] is not None and list(node.params) == list(node.info["cluster_pair_params"])
 
 
+def wo_a_cluster_requested(node: Node) -> bool:
+    """The wo_a graph builder opts in via cluster params on its split-K axis."""
+    return (node.name == "gemm_tile" and node.info["concurrent_along_axis"] == 1
+            and node.info["cluster_pair_params"] is not None)
+
+
 def can_pair(node: Node, grid: Optional[tuple] = None) -> bool:
-    """The node may run its concurrent groups on cluster pairs: it has cluster_pair_params and groups of 2 tasks (with `grid`, or
-    its own grid)."""
+    """The node supports two-way clustered groups with `grid` or its own grid."""
     a = node.info["concurrent_along_axis"]
-    return node.info["cluster_pair_params"] is not None and a is not None and (grid or node.grid)[a] == 2
+    return (not wo_a_cluster_requested(node) and not node.info.get("cluster_rank_axes")
+            and node.info["cluster_pair_params"] is not None
+            and a is not None and (grid or node.grid)[a] == 2)
 
 
-def pair_clusters(nodes: List[Node], paired: set, plan_lists: List[list], num_sms: int, gpu: int) -> List[list]:
-    """The cluster pairing pass (the plan places tasks without a pair rule): renumber the SM lists so that the 2 tasks of every
-    concurrent group of the nodes in `paired` (sum_rmsnorm: a token's 2 halves) are on the 2 CTAs of one cluster, CTAs 2k, 2k + 1. Raises
-    ValueError when they do not fit (an SM holds tasks of two pairs, an odd number of CTAs). Every CTA
-    runs the same kernel, so a list can move to any CTA index; a one_task_per_sm task moves with its list and takes the new index
-    (its body uses the CTA's own index, not the task's). Pairs already on one cluster stay; the others take the free clusters,
-    lowest first; every other list keeps its index when that is free, else takes the lowest free one. Returns the lists (the
-    plan's own when nothing moves).
-    Example: token 0's halves on SMs 5 and 9 -> clusters 0..1 are free -> SM 5's list becomes CTA 0's, SM 9's CTA 1's, and the
-    lists of SMs 0 and 1 move to the lowest indices left free (5 and 9)."""
+def pair_clusters(nodes: List[Node], paired: set, plan_lists: List[list], num_sms: int, gpu: int,
+                  width: int = 2) -> List[list]:
+    """Renumber lists to put each clustered group on all ranks of one hardware cluster.
+
+    Eight-way groups use grid y as CTA rank. Two-way groups keep the original placement rule: any order within a pair.
+    Groups already occupying a cluster keep it; other groups take the lowest free cluster. Unconstrained lists keep their
+    indices where possible. A one_task_per_sm task follows its list and takes the new CTA index.
+    """
     by_idx = {n.graph_idx: n for n in nodes}
     if not paired:
         return plan_lists
-    if num_sms % 2:
-        raise ValueError(f"GPU {gpu}: cluster pairs need an even number of CTAs, the GPU has {num_sms}")
-    group_sms: Dict[tuple, list] = {}
+    if num_sms % width:
+        raise ValueError(f"GPU {gpu}: cluster size {width} requires a multiple of {width} CTA lists, got {num_sms}")
+    if len(plan_lists) != num_sms:
+        raise ValueError(f"GPU {gpu}: expected {num_sms} CTA lists, got {len(plan_lists)}")
+    window_pairs = {n.graph_idx for n in nodes if width == 8 and n.name == "sparse_attn"
+                    and n.info["concurrent_along_axis"] == 2 and n.grid[2] == 2}
+    group_entries: Dict[tuple, list] = {}
     group_of_sm: Dict[int, tuple] = {}
-    for sm in range(num_sms):
-        for node, pos in plan_lists[sm]:
+    for sm, sm_list in enumerate(plan_lists):
+        if any(node in window_pairs for node, _ in sm_list) and any(node in paired for node, _ in sm_list):
+            raise ValueError(f"GPU {gpu} CTA list {sm}: overlaps a wo_a 8-CTA group and a window pair; "
+                             "place their tasks on disjoint lists")
+        for node, pos in sm_list:
             if node not in paired:
                 continue
             a = by_idx[node].info["concurrent_along_axis"]
             key = (node,) + tuple(p for i, p in enumerate(pos) if i != a)
             if group_of_sm.setdefault(sm, key) != key:
-                raise ValueError(f"GPU {gpu} SM {sm}: holds tasks of two cluster pairs ({group_of_sm[sm]} and {key}); "
-                                 f"each CTA of a cluster can hold one task of one pair")
-            group_sms.setdefault(key, []).append(sm)
-    new_of: Dict[int, int] = {}
-    for key, sms in group_sms.items():
-        if len(sms) != 2 or sms[0] == sms[1]:
-            raise ValueError(f"GPU {gpu}: the pair {key} must be 2 tasks on 2 SMs; the plan puts its tasks on {sms}")
-        if sms[0] // 2 == sms[1] // 2:
-            new_of[sms[0]], new_of[sms[1]] = sms[0], sms[1]
+                raise ValueError(f"GPU {gpu} CTA list {sm}: holds tasks of two cluster groups "
+                                 f"({group_of_sm[sm]} and {key})")
+            group_entries.setdefault(key, []).append((pos[a], sm))
+    group_sms, new_of = {}, {}
+    taken_clusters = set()
+    for key, entries in group_entries.items():
+        if width == 8:
+            entries.sort()
+        sms = [sm for _, sm in entries]
+        if len(set(sms)) != width or sorted(rank for rank, _ in entries) != list(range(width)):
+            raise ValueError(f"GPU {gpu}: cluster group {key} needs ranks 0..{width - 1} on {width} distinct lists; "
+                             f"got (rank, list) {entries}")
+        group_sms[key] = sms
+        k = sms[0] // width
+        if all(sm // width == k for sm in sms):
+            taken_clusters.add(k)
+            new_of.update((sm, k * width + rank if width == 8 else sm) for rank, sm in enumerate(sms))
     taken = set(new_of.values())
-    free_clusters = [k for k in range(num_sms // 2) if 2 * k not in taken and 2 * k + 1 not in taken]
-    for key, sms in sorted(group_sms.items(), key=lambda kv: min(kv[1])):
+    free_clusters = iter(k for k in range(num_sms // width) if k not in taken_clusters)
+    for sms in sorted(group_sms.values(), key=min):
         if sms[0] in new_of:
             continue
-        k = free_clusters.pop(0)
-        new_of[sms[0]], new_of[sms[1]] = 2 * k, 2 * k + 1
-        taken |= {2 * k, 2 * k + 1}
+        base = next(free_clusters) * width
+        new_of.update((sm, base + rank) for rank, sm in enumerate(sms))
+        taken.update(range(base, base + width))
     rest = [sm for sm in range(num_sms) if sm not in new_of]
     for sm in rest:
         if sm not in taken:
@@ -353,7 +416,7 @@ def twoshot_kinds(pk, nodes: List[Node]) -> Dict[int, str]:
 
 
 def compile_plan(pk, plan: dict, out_dir: str, validate_grids: bool = True) -> Tuple[List[str], dict]:
-    """Returns (the schedule file paths in GPU order, {"grids": {name#graph_idx: grid}}). See the module comment. For pk's GPUs
+    """Returns (schedule paths in GPU order, {"grids": {name#graph_idx: grid}, "cluster_size": size}). For pk's GPUs
     and SMs (StaticMegakernel.num_gpus, num_sms); an SM's list holds at most static_schedule.MAX_TASKS_PER_SM - 1 tasks (then
     the end entry). With STATIC_AR_TWOSHOT (static_schedule.ar_twoshot) the GPUs' lists together must not deadlock with its
     cross-GPU waits (static_schedule.check_twoshot_deadlock_free)."""
@@ -362,20 +425,47 @@ def compile_plan(pk, plan: dict, out_dir: str, validate_grids: bool = True) -> T
         raise ValueError(f"the plan has lists for {len(plan['lists'])} GPUs, compiling for {num_gpus}")
     os.makedirs(out_dir, exist_ok=True)
     nodes = apply_grids(pk, {int(k): v for k, v in plan["grids"].items()}, validate=validate_grids)
-    # the launch mode: clusters of 2 when every pair of a node that can pair (can_pair: sum_rmsnorm with 2 tasks per token) fits on
-    # one cluster after renumbering the lists (pair_clusters); those nodes then take their cluster_pair_params. Otherwise (or
-    # plan "cluster_launch": false) the plain launch, and the nodes keep their params (sum_rmsnorm: the swap through G).
     paired = {n.graph_idx for n in nodes if can_pair(n)}
+    wo_a = [n for n in nodes if wo_a_cluster_requested(n)]
+    placed = [n for n in nodes if n.info.get("cluster_rank_axes")]
     plan_lists, cluster_size = plan["lists"], 1
-    if paired and plan.get("cluster_launch", True):
-        try:
-            plan_lists = [pair_clusters(nodes, paired, plan["lists"][gpu], num_sms, gpu) for gpu in range(num_gpus)]
-            cluster_size = 2
-            for n in nodes:
-                if n.graph_idx in paired:
-                    n.params = list(n.info["cluster_pair_params"])
-        except ValueError as e:
-            print(f"plain launch: the cluster pairs do not fit ({e})", flush=True)
+    if not plan.get("cluster_launch", True) and any(n.info.get("requires_cluster") for n in nodes):
+        raise ValueError("the plan disables clustering for a node that requires a clustered launch")
+    if plan.get("cluster_launch", True):
+        if wo_a or placed:
+            cluster_size = 8
+            for n in wo_a:
+                if n.grid[1] != cluster_size or in_cluster_pairs(n):
+                    raise ValueError(f"node {n.graph_idx} (wo_a): 8-CTA clustering requires grid y = 8 "
+                                     "and cluster_pair_params distinct from the base params")
+            for n in placed:
+                axes = n.info["cluster_rank_axes"]
+                if (n.info["cluster_pair_params"] is None or in_cluster_pairs(n)
+                        or math.prod(radix for _, radix in axes) != cluster_size
+                        or len({axis for axis, _ in axes}) != len(axes)
+                        or any(axis not in range(3) or radix < 2 or n.grid[axis] % radix for axis, radix in axes)):
+                    raise ValueError(f"node {n.graph_idx} ({n.name}): invalid 8-CTA rank axes {axes} for grid {n.grid}")
+            if num_sms % cluster_size:
+                raise ValueError(f"wo_a requires a resident 8-CTA grid; got {num_sms} CTA lists. "
+                                 f"Build the graph and plan with a multiple of 8 (at most "
+                                 f"{num_sms // 8 * 8} for this plan); launch setup checks actual residency.")
+            clustered = {n.graph_idx for n in wo_a}
+            plan_lists = [pair_clusters(nodes, clustered, lists, num_sms, gpu, width=8)
+                          for gpu, lists in enumerate(plan_lists)]
+            # A pair's cluster-wide barriers would also wait for the other six CTAs. Use its global-memory path.
+            if paired:
+                print("8-CTA launch: using the non-cluster path for 2-CTA groups", flush=True)
+            for n in wo_a + placed:
+                n.params = list(n.info["cluster_pair_params"])
+        elif paired:
+            try:
+                plan_lists = [pair_clusters(nodes, paired, lists, num_sms, gpu) for gpu, lists in enumerate(plan_lists)]
+                cluster_size = 2
+                for n in nodes:
+                    if n.graph_idx in paired:
+                        n.params = list(n.info["cluster_pair_params"])
+            except ValueError as e:
+                print(f"plain launch: the cluster pairs do not fit ({e})", flush=True)
     table = node_table(nodes)
     info = {"grids": {f"{n.name}#{n.graph_idx}": list(n.grid) for n in nodes}, "cluster_size": cluster_size}
     kinds = twoshot_kinds(pk, nodes)
@@ -383,7 +473,7 @@ def compile_plan(pk, plan: dict, out_dir: str, validate_grids: bool = True) -> T
     for gpu in range(num_gpus):
         tasks = gpu_tasks(pk, nodes, gpu, num_gpus)
         add_dependencies(tasks)
-        lists = lists_of_gpu(tasks, nodes, plan_lists[gpu], num_sms, gpu)
+        lists = lists_of_gpu(tasks, nodes, plan_lists[gpu], num_sms, gpu, cluster_size)
         longest = max(len(sm_list) for sm_list in lists)
         if longest > max_tasks:
             raise ValueError(f"GPU {gpu}: an SM has {longest} tasks, at most {max_tasks}")
@@ -396,7 +486,8 @@ def compile_plan(pk, plan: dict, out_dir: str, validate_grids: bool = True) -> T
             per_gpu.append((all_tasks, lists, groups))
     if kinds:   # the cross-GPU waits of the two-shot (task x waits for task x of the other GPUs)
         static_schedule.check_twoshot_deadlock_free(per_gpu, kinds)
-    print(f"plan: grids {info['grids']} | {'cluster launch (2 CTAs)' if cluster_size == 2 else 'plain launch'}", flush=True)
+    launch = f"cluster launch ({cluster_size} CTAs)" if cluster_size > 1 else "plain launch"
+    print(f"plan: grids {info['grids']} | {launch}", flush=True)
     return paths, info
 
 

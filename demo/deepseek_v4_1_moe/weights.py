@@ -20,6 +20,8 @@ bytes) with a 512-B scale chunk each (the scale of row r and K columns 32 j .. +
   w2          [384, 5120, IRP / 2]: per expert 40 output tiles of 128 rows, each in IRP / 128 K pieces of w2's columns [I r,
               I (r + 1)), then zero columns up to IRP = I padded to whole 128 (TP4: 576 -> 640)
   w2_scales   [384, 5120, IRP / 32] (the padding's scales 2^0)
+With mega_w2_pack, W2 instead holds FlashInfer's shuffled [expert, output row, K/2] bytes. Its scales
+use the same 32-row shuffle, then the 128x4 block-scale interleave in [expert, output tile, K tile] order.
 """
 import json
 import os
@@ -75,38 +77,83 @@ def piece_chunks(s: torch.Tensor) -> torch.Tensor:
     return s.reshape(*s.shape[:-2], 4, 32, 4).transpose(-3, -2).reshape(*s.shape[:-2], 512)
 
 
-def routed_tensors(read, layer: int, tp: int, ranks, device="cuda", experts: int = 384, dim: int = 5120) -> list:
+def _pack_enabled(flags, define: str) -> bool:
+    for flag in reversed(flags):
+        name, eq, value = flag.partition("=")
+        if name == "-D" + define:
+            return not eq or int(value, 0) != 0
+    return False
+
+
+def mega_w13_pack_enabled(flags) -> bool:
+    """Read the same -D option used by the CUDA epilogue."""
+    return _pack_enabled(flags, "DSV41_MOE_MEGA_W13_PACK")
+
+
+def mega_w2_pack_enabled(flags) -> bool:
+    """Read the W2 layout opt-in shared by the checkpoint loader and graph builder."""
+    return _pack_enabled(flags, "DSV41_MOE_MEGA_W2_PACK")
+
+
+def mega_finalize_enabled(flags) -> bool:
+    """Read the epilogue's BF16 GEMM2 rounding option for the demo reference."""
+    return _pack_enabled(flags, "DSV41_MOE_MEGA_FINALIZE")
+
+
+def mega_w2_logical_rows(device="cpu") -> torch.Tensor:
+    """FlashInfer tile-M=128 shuffle: physical -> logical rows in one output tile."""
+    physical = torch.arange(128, device=device)
+    return (physical // 32) * 32 + (physical % 8) * 4 + (physical % 32) // 8
+
+
+def mega_w13_logical_rows(device="cpu") -> torch.Tensor:
+    """Physical -> logical [gate, up] rows for Mega's 128-row GEMM1 tile."""
+    interleaved = mega_w2_logical_rows(device)
+    return interleaved // 2 + (1 - interleaved % 2) * 64
+
+
+def routed_tensors(read, layer: int, tp: int, ranks, device="cuda", experts: int = 384, dim: int = 5120,
+                   *, mega_w13_pack: bool = False, mega_w2_pack: bool = False) -> list:
     """The routed experts of layer `layer` for each rank in `ranks` of MoE TP `tp` (the module comment): a dict per rank, on
-    `device` (or on device[i] for rank i: a list)."""
+    `device` (or on device[i] for rank i: a list). With `mega_w13_pack`, apply Mega's up/gate interleave and 32-row shuffle
+    to W13 values and scales inside each Mirage piece. `mega_w2_pack` uses the FlashInfer W2 layout described above."""
     I = INTER // tp
     IP = -(-I // 64) * 64                   # the W13 items' rows (TP8's 288 -> 320; local_inter)
     IRP, MT, KT = -(-I // 128) * 128, IP // 64, dim // 128
     devs = list(device) if isinstance(device, (list, tuple)) else [device] * len(ranks)
+    w13_rows = [mega_w13_logical_rows(d) for d in devs] if mega_w13_pack else [None] * len(ranks)
+    w2_rows = [mega_w2_logical_rows(d) for d in devs] if mega_w2_pack else [None] * len(ranks)
     out = [{"w13": torch.empty(experts, 2 * IP, dim // 2, dtype=torch.uint8, device=d),
             "w13_scales": torch.empty(experts, 2 * IP, dim // 32, dtype=torch.uint8, device=d),
-            "w2": torch.zeros(experts, dim, IRP // 2, dtype=torch.uint8, device=d),
-            "w2_scales": torch.full((experts, dim, IRP // 32), 127, dtype=torch.uint8, device=d)} for d in devs]
+            "w2": torch.empty(experts, dim, IRP // 2, dtype=torch.uint8, device=d),
+            "w2_scales": torch.empty(experts, dim, IRP // 32, dtype=torch.uint8, device=d)} for d in devs]
     for e in range(experts):
         x = lambda n: read(f"layers.{layer}.ffn.experts.{e}.{n}").contiguous().view(torch.uint8)
         c1, c3, c2 = x("w1.weight"), x("w3.weight"), x("w2.weight")    # [INTER, dim / 2], [INTER, dim / 2], [dim, INTER / 2]
         d1, d3, d2 = x("w1.scale"), x("w3.scale"), x("w2.scale")       # [INTER, dim / 32], [INTER, dim / 32], [dim, INTER / 32]
-        for o, r, dv in zip(out, ranks, devs):
+        for o, r, dv, row_map, w2_row_map in zip(out, ranks, devs, w13_rows, w2_rows):
             w1, w3, w2, s1, s3, s2 = (v.to(dv) for v in (c1, c3, c2, d1, d3, d2))
             rows = slice(I * r, I * (r + 1))
             # this rank's I rows, then IP - I zero rows (their scales 2^0): the items are 64 rows
             def q64(a, fill):
                 return pad_rows(a[rows], IP, fill)
-            item = lambda a, b, n: torch.cat([q64(a, 0).view(MT, 64, n), q64(b, 0).view(MT, 64, n)], 1)   # [MT, 128 rows, n]
-            item_s = lambda a, b, n: torch.cat([q64(a, 127).view(MT, 64, n), q64(b, 127).view(MT, 64, n)], 1)
-            o["w13"][e].view(MT, KT, 128, 64).copy_(item(w1, w3, dim // 2).view(MT, 128, KT, 64).transpose(1, 2))
+            def item(a, b, n, fill):
+                ab = torch.cat([q64(a, fill).view(MT, 64, n), q64(b, fill).view(MT, 64, n)], 1)
+                return ab if row_map is None else ab.index_select(1, row_map)
+            o["w13"][e].view(MT, KT, 128, 64).copy_(item(w1, w3, dim // 2, 0).view(MT, 128, KT, 64).transpose(1, 2))
             o["w13_scales"][e].view(MT, KT, 512).copy_(
-                piece_chunks(item_s(s1, s3, dim // 32).view(MT, 128, KT, 4).transpose(1, 2)))
-            w2p = o["w2"][e].clone()
-            w2p[:, :I // 2] = w2[:, I * r // 2:I * (r + 1) // 2]
-            s2p = o["w2_scales"][e].clone()
-            s2p[:, :I // 32] = s2[:, I * r // 32:I * (r + 1) // 32]
-            o["w2"][e].view(KT, IRP // 128, 128, 64).copy_(w2p.view(KT, 128, IRP // 128, 64).transpose(1, 2))
-            o["w2_scales"][e].view(KT, IRP // 128, 512).copy_(piece_chunks(s2p.view(KT, 128, IRP // 128, 4).transpose(1, 2)))
+                piece_chunks(item(s1, s3, dim // 32, 127).view(MT, 128, KT, 4).transpose(1, 2)))
+            w2p = pad_rows(w2[:, I * r // 2:I * (r + 1) // 2], IRP // 2, 0, dim=1)
+            s2p = pad_rows(s2[:, I * r // 32:I * (r + 1) // 32], IRP // 32, 127, dim=1)
+            if w2_row_map is not None:
+                w2p = w2p.reshape(KT, 128, IRP // 2).index_select(1, w2_row_map)
+                s2p = s2p.reshape(KT, 128, IRP // 32).index_select(1, w2_row_map)
+                o["w2"][e].copy_(w2p.view(dim, IRP // 2))
+            else:
+                o["w2"][e].view(KT, IRP // 128, 128, 64).copy_(
+                    w2p.reshape(KT, 128, IRP // 128, 64).transpose(1, 2))
+            o["w2_scales"][e].view(KT, IRP // 128, 512).copy_(
+                piece_chunks(s2p.reshape(KT, 128, IRP // 128, 4).transpose(1, 2)))
     return out
 
 

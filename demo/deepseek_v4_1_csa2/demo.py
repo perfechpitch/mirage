@@ -86,19 +86,40 @@ ROW, CROW, IROW = D + D // 32, D // 2 + D // 16, 64 + 4          # bytes per row
 OA_Q_FUSED_IN = ("reuse", "reindex", "full_r2", "full_r1")
 
 
+def mega_dsm_enabled() -> bool:
+    return os.environ.get("DSV41_SA_MEGA_DSM", "0") == "1"
+
+
 def state_tensors(variant: str, ratio: int, csrc: bool, cap: int, dev) -> dict:
     """The layer's inputs, output and state as graph tensors (zeros; set by inputs() or golden_step())."""
     s = {"x": torch.zeros(T, HID, dtype=torch.bfloat16, device=dev), "positions": torch.zeros(T, dtype=torch.int32, device=dev),
          "y": torch.zeros(T, HID, dtype=torch.bfloat16, device=dev),
          "window_cache": torch.zeros(T, W, ROW, dtype=torch.uint8, device=dev),
          "window_loc": torch.zeros(T, dtype=torch.int32, device=dev), "window_rows": torch.zeros(T, W, dtype=torch.int32, device=dev)}
+    mega_dsm = mega_dsm_enabled()
+    mega_kv = mega_dsm or os.environ.get("DSV41_SA_MEGA_NATIVE_KV", "0") == "1"
+    if mega_kv:
+        assert W == 128 and (mega_dsm or T == 1)
+        s["window_cache"] = torch.zeros(T, W, 584, dtype=torch.uint8, device=dev)
     if variant != "swa":
-        s["compress_cache"] = torch.zeros(T, cap, CROW, dtype=torch.uint8, device=dev)
+        if mega_dsm:
+            # Reserve physical page 0, keeping the graph tensor's logical capacity unchanged.
+            backing = torch.zeros(T * cap + 128, 584, dtype=torch.uint8, device=dev)
+            s["compress_cache"] = backing[:T * cap].view(T, cap, 584)
+            s["compress_cache_data"] = backing[128:].view(T, cap, 584)
+        else:
+            s["compress_cache"] = torch.zeros(T, cap, 584 if mega_kv else CROW, dtype=torch.uint8, device=dev)
         s["compress_idx"] = torch.full((T, NC), -1, dtype=torch.int32, device=dev)
         # the page table of compress_cache [T][cap][CROW] as one list of rows (a serving layer: the framework's, expanded to
         # pages of 128 rows)
         s["compress_pages"] = (torch.arange(T, device=dev)[:, None] * (cap // 128) +
                                torch.arange(cap // 128, device=dev)).to(torch.int32)
+        if mega_dsm:
+            s["dsm_compress_pages"] = s["compress_pages"] + 1
+    if mega_dsm:
+        s["window_lengths"] = torch.zeros_like(s["positions"])
+        if variant != "swa":
+            s["compress_lengths"] = torch.zeros_like(s["positions"])
     if variant in ("reindex", "full_r2", "full_r1"):
         s["index_k"] = torch.zeros(T, cap, IROW, dtype=torch.uint8, device=dev)
     if variant == "reindex" or csrc:
@@ -107,6 +128,32 @@ def state_tensors(variant: str, ratio: int, csrc: bool, cap: int, dev) -> dict:
         s["cmp_state"] = torch.zeros(T, ratio, 2, D, dtype=torch.float32, device=dev)   # per token, ring row: kv | score
         s["req_slots"] = torch.arange(T, dtype=torch.int64, device=dev)
     return s
+
+
+def mega_kv_from_legacy(rows: torch.Tensor) -> torch.Tensor:
+    """Import historical Mirage rows into V4 pages once, outside decode."""
+    width = rows.shape[-1]
+    raw = rows.reshape(-1, width)
+    assert raw.shape[0] % 128 == 0
+    if width == ROW:
+        codes = raw[:, :D].contiguous().view(torch.float8_e4m3fn).float().view(-1, 16, 32)
+        scales = torch.exp2(raw[:, D:].float() - 127)
+    elif width == CROW:
+        packed = raw[:, :D // 2]
+        lut = torch.tensor([0., .5, 1., 1.5, 2., 3., 4., 6.,
+                            0., -.5, -1., -1.5, -2., -3., -4., -6.], device=raw.device)
+        codes = lut[torch.stack((packed & 15, packed >> 4), dim=-1).view(-1, 32, 16).long()]
+        scales = raw[:, D // 2:].contiguous().view(torch.float8_e4m3fn).float()
+    else:
+        raise ValueError(f"Unsupported legacy KV row width {width}")
+    kv = (codes * scales[..., None]).reshape(-1, D)
+    nope = kv[:, :448].reshape(-1, 7, 64)
+    exp = torch.ceil(torch.log2(nope.abs().amax(-1).clamp_min(1e-4) / 448.0))
+    fp8 = (nope * torch.exp2(-exp)[..., None]).clamp(-448, 448).to(torch.float8_e4m3fn)
+    rope = kv[:, 448:].to(torch.bfloat16).contiguous().view(torch.uint8)
+    data = torch.cat((fp8.view(torch.uint8).reshape(-1, 448), rope), dim=-1)
+    sf = torch.nn.functional.pad((exp + 127).to(torch.uint8), (0, 1))
+    return torch.cat((data.reshape(-1, 128 * 576), sf.reshape(-1, 128 * 8)), dim=-1).view(*rows.shape[:-1], 584)
 
 
 def index_k_pages(rows: torch.Tensor) -> torch.Tensor:
@@ -131,6 +178,15 @@ def window_tables(w: dict):
     p, t = w["positions"].long(), torch.arange(T, device=w["positions"].device)
     w["window_loc"].copy_(t * W + p % W)
     w["window_rows"].copy_(t[:, None] * W + (p[:, None] - torch.arange(W, device=p.device)) % W)
+    if "window_lengths" in w:
+        w["window_lengths"].copy_((p + 1).clamp(0, W))
+
+
+def compress_lengths(w: dict, ratio: int):
+    if "compress_lengths" in w:
+        # Match indexer_topk's prefix; invalid candidate-filtered entries are still -1.
+        limit = min(w["compress_idx"].shape[1], w["compress_cache"].shape[1])
+        w["compress_lengths"].copy_(((w["positions"] + 1) // ratio).clamp(0, limit))
 
 
 def build_graph(mpk: StaticMegakernel, w: dict, variant: str, ratio: int, csrc: bool, heads: int, bind=None):
@@ -170,13 +226,15 @@ def build_graph(mpk: StaticMegakernel, w: dict, variant: str, ratio: int, csrc: 
     mpk.kv_post_layer(input=wkv_part, gamma=a("kv_norm_weight"), positions=pos, freqs=freqs, output=a("window_cache"),
                       window_loc=a("window_loc"))
     cx = {}
+    mega_dsm = mega_dsm_enabled()
+    kv_pages = "dsm_compress_pages" if mega_dsm else "compress_pages"
     if full:   # the compressor -> latent -> the compressed KV row and the index K row
         cmp_part, latent = nt((T, w["cmp_weight"].shape[0]), float32, "cmp_part"), nt((T, D), bfloat16, "latent")
         mpk.gemm_tile_layer(input=a("x"), weight=a("cmp_weight"), output=cmp_part)
         mpk.compressor_layer(input=cmp_part, gamma=a("cmp_norm_weight"), positions=pos, output=latent, ratio=ratio,
                              state=a("cmp_state") if ratio == 2 else None, req_slots=a("req_slots") if ratio == 2 else None)
         mpk.ckv_post_layer(input=latent, positions=pos, freqs=freqs, output=a("compress_cache"), ratio=ratio,
-                           pages=a("compress_pages"))
+                           pages=a(kv_pages))
         wk_part = nt((T, 128), float32, "wk_part")
         mpk.gemm_tile_layer(input=latent, weight=a("wk"), output=wk_part)
         mpk.index_k_post_layer(input=wk_part, gamma=a("k_norm_weight"), positions=pos, freqs=freqs, output=a("index_k"),
@@ -195,13 +253,20 @@ def build_graph(mpk: StaticMegakernel, w: dict, variant: str, ratio: int, csrc: 
         mpk.indexer_topk_layer(scores=scores, positions=pos, output=a("compress_idx"), ratio=ratio,
                                candidates_out=a("candidates") if csrc else None)
     if compressed:
-        cx = {"compress_cache": a("compress_cache"), "compress_idx": a("compress_idx"), "compress_pages": a("compress_pages")}
+        cx = {"compress_cache": a("compress_cache"), "compress_idx": a("compress_idx"), "compress_pages": a(kv_pages)}
     # DSV41_SA_FLASHMLA=1: stop before sparse_attn. Host runs FlashMLA + mega fused_rope_wo_a
     # (MXFP8 FlashInfer layout) + mxfp8_ll wo_b; static kernel only keeps projections + hc_coef.
     # Fused codes/scales are NOT mirage oa_q/zq_bytes — do not feed gemm_fp8_tile (FINDINGS 12.62.95).
     SA_FLASHMLA_OQ = os.environ.get("DSV41_SA_FLASHMLA_OQ", "0") != "0"
     SA_FLASHMLA = os.environ.get("DSV41_SA_FLASHMLA", "0") != "0" or SA_FLASHMLA_OQ
     # DSV41_WO_B_LL=1 (B=1, TP8): no static wo_b / in-kernel attn post. Host runs
+    if mega_dsm:
+        if SA_FLASHMLA or heads != 8 or w["wo_a_weight"].dtype != torch.bfloat16:
+            raise ValueError("DSV41_SA_MEGA_DSM requires internal attention and the 8-head BF16 wo_a path")
+        mpk.max_bufs = getattr(mpk, "max_bufs", MAX_BUFS) + (3 if compressed else 1)
+        cx["window_lengths"] = a("window_lengths")
+        if compressed:
+            cx["compress_lengths"] = a("compress_lengths")
     # FlashInfer mxfp8_ll on summed wo_a_part (or SA_FLASHMLA fused MXFP8), then AR+mHC.
     # SA_FLASHMLA_OQ keeps mirage wo_a/wo_b in attn_tail — do not force WO_B_LL.
     WO_B_LL = (os.environ.get("DSV41_WO_B_LL", "0") != "0" or SA_FLASHMLA) and not SA_FLASHMLA_OQ
@@ -212,9 +277,18 @@ def build_graph(mpk: StaticMegakernel, w: dict, variant: str, ratio: int, csrc: 
         o_q = nt((T, NQ), bfloat16 if wo_a_bf16 else uint8, "o_q")
         mpk.sparse_attn_layer(q=wq_b_part, window_cache=a("window_cache"), positions=pos, freqs=freqs, attn_sink=a("attn_sink"),
                               output=o_q, window_rows=a("window_rows"), output_bf16=wo_a_bf16, **cx)   # q from wq_b's K parts (its RoPE done there)
-        wo_a_part = nt((T, G * OL), float32, "wo_a_part")
+        wo_a_mx = mega_dsm or os.environ.get("DSV41_WO_A_MX_EPILOGUE", "0") == "1"
+        if wo_a_mx:
+            assert T == 1 and heads == 8 and wo_a_bf16 and not WO_B_LL
+            if not mega_dsm:
+                mpk.max_bufs = getattr(mpk, "max_bufs", MAX_BUFS) + 1
+        wo_a_part = nt((T, G * OL), uint8 if wo_a_mx else float32, "wo_a_part")
         if wo_a_bf16:
-            mpk.gemm_tile_layer(input=o_q, weight=a("wo_a_weight"), output=wo_a_part)
+            rope_in_woa = not mega_dsm and os.environ.get("DSV41_WOA_INVERSE_ROPE", "0") == "1"
+            assert not rope_in_woa or wo_a_mx
+            mpk.gemm_tile_layer(input=o_q, weight=a("wo_a_weight"), output=wo_a_part,
+                                output_mxfp8=wo_a_mx, input_polled=rope_in_woa,
+                                inverse_rope=(pos, freqs) if rope_in_woa else None, staged_rotated=mega_dsm)
         else:
             mpk.gemm_fp8_tile_layer(input=o_q, weight=a("wo_a_weight"), weight_scales=a("wo_a_scales"), output=wo_a_part, groups=G)
     if WO_B_LL or SA_FLASHMLA_OQ:
@@ -233,8 +307,18 @@ def build_graph(mpk: StaticMegakernel, w: dict, variant: str, ratio: int, csrc: 
     else:
         # fused only when each of wo_b's 4 K parts (hand_grids) is at most half the ring's stages (T <= 16: 5, 32: 4, 64: 3):
         # TP4 (K 2048) at T <= 32, not TP2 / TP1
-        fused = variant in OA_Q_FUSED_IN and G * OL // 4 // 256 <= ring_stages(T) // 2
-        if fused:   # wo_b's tasks quantize wo_a's K parts themselves (gemm_fp8_tile.cuh fp8_fused_act): no oa_q hop
+        warp_mxfp8 = (os.environ.get("DSV41_WO_B_WARP_MXFP8", "0") == "1" and
+                      T == 1 and G * OL == 1024 and mpk.num_gpus == 8 and
+                      "streams" in w and "h_comb" not in w and
+                      os.environ.get("DSV41_NO_ATTN_POST", "0") == "0" and
+                      os.environ.get("DSV41_ATTN_HOP_EPILOGUE", "0") == "1")
+        if warp_mxfp8:
+            # Separate quant output plus two pointer-backed weight tensors.
+            mpk.max_bufs = getattr(mpk, "max_bufs", MAX_BUFS) + 3
+        fused = not wo_a_mx and not warp_mxfp8 and variant in OA_Q_FUSED_IN and G * OL // 4 // 256 <= ring_stages(T) // 2
+        if wo_a_mx:
+            oa_q = wo_a_part
+        elif fused:   # wo_b's tasks quantize wo_a's K parts themselves (gemm_fp8_tile.cuh fp8_fused_act): no oa_q hop
             oa_q = wo_a_part
             # x_q still lands in "oa_q" (act_quant's layout; build returns it with the node buffers): wo_b's row block 0 copies it
             w.setdefault("oa_q", torch.zeros(zq_bytes(T, G * OL), dtype=torch.uint8, device=w["x"].device))
@@ -253,14 +337,25 @@ def build_graph(mpk: StaticMegakernel, w: dict, variant: str, ratio: int, csrc: 
             wo_b_part = a("wo_b_part")
         else:
             wo_b_part = sent if publish else nt((T, HID), float32, "wo_b_part")
-            mpk.gemm_fp8_tile_layer(input=oa_q, weight=a("wo_b_weight"), weight_scales=a("wo_b_scales"), output=wo_b_part,
-                                    tap=a("oa_q") if fused else None, publish=publish)
+            if warp_mxfp8:
+                if "wo_b_warp_weight" not in w:
+                    k = G * OL
+                    # Mega/muLLM fragment layout: [N/16, K/64, lane, 32 bytes].
+                    raw = w["wo_b_weight"].contiguous()
+                    w["wo_b_warp_weight"] = (raw.view(HID // 16, 2, 8, k // 64, 2, 4, 2, 4)
+                                             .permute(0, 3, 2, 5, 4, 1, 6, 7).contiguous().view(HID, k))
+                weight = a("wo_b_warp_weight")
+            else:
+                weight = a("wo_b_weight")
+            mpk.gemm_fp8_tile_layer(input=oa_q, weight=weight, weight_scales=a("wo_b_scales"), output=wo_b_part,
+                                    tap=a("oa_q") if fused else None, publish=publish, warp_mxfp8=warp_mxfp8)
         if "streams" in w and "h_comb" not in w:
             if in_kernel_post:
                 if not publish:
                     sent = nt((mpk.num_gpus * T, HID), bfloat16, "y_sent")
                     mpk.sum_store_layer(input=wo_b_part, output=None, sent=sent, external=_wob_nop)
-                mpk.dsv41_mhc_nodes(a, w, sent)
+                mpk.dsv41_mhc_nodes(a, w, sent,
+                                    cluster=publish and os.environ.get("DSV41_ATTN_HCP_CLUSTER", "0") == "1")
             else:
                 # the graph tensor (`nt`, what sum_store_layer's _dtypes/plan need) and the torch tensor the host binds
                 # a `tensor` buf_slot to, under the same name (like `y` / its `w` entry).
@@ -501,7 +596,8 @@ def hand_grids(heads: int, cap: int, cmp_rows: int = 0) -> dict:
         wkvp = int(os.environ["WKV_PARTS_NOCMP"])
     # wo_a's K is heads D, wo_b's G OL (TP4: 8192 / 2048, TP8: 4096 / 1024): 512 columns a K part keeps 4 parts at TP4 and 2 at
     # TP8, which is also the fused path's limit (RING_STAGES / 2 stages a task at T = 8)
-    wap = min(4, max(2, heads * D // 2048))
+    legacy_eight = os.environ.get("DSV41_WOA_INVERSE_ROPE", "0") == "1"
+    wap = 8 if mega_dsm_enabled() or legacy_eight else min(4, max(2, heads * D // 2048))
     # WO_B_PARTS: force K-part count (B26: 1 = full K=1024/task on TP8, fewer critical-SM waves)
     wbp = int(os.environ["WO_B_PARTS"]) if os.environ.get("WO_B_PARTS") else min(4, max(2, G * OL // 512))
     from mirage.mpk.static_megakernel import _flag_int
@@ -562,6 +658,9 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
         grid[node_name] = tuple(d3 + [1] * (3 - len(d3)))
     publishers = {n.graph_idx for n in nodes if n.info.get("publish_split_k")}
     grids = {idx: grid["wo_b_part" if idx in publishers else name] for idx, name in names.items()}
+    for node in nodes:
+        if node.graph_idx in publishers and not node.info["changeable_grid_dims"]:
+            grids[node.graph_idx] = node.grid
     # T > 8 (11-21): a node whose tasks of one token run at once along x (the post with the next input, the Engram gate)
     # token by token, so that a token's tasks land on different SMs (as moe_demo.hand_plan)
     conc = {n.graph_idx for n in nodes if n.info.get("concurrent_along_axis") == 0} if T > 8 else set()
@@ -618,9 +717,26 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
         lists[(off + len(mix) + i) % sms].append(tk)
     # (measurement: HCP_SMS = the first SM list of hc_post_combine's tasks, behind everything else on those SMs, instead of
     # their place in the round-robin of the nodes after sparse_attn)
-    hcp = [tk for tk in after if names[tk[0]] == "streams_out"] if os.environ.get("HCP_SMS") else []
+    cluster_nodes = {node.graph_idx: node for node in nodes
+                     if node.info.get("cluster_rank_axes") or compiler.wo_a_cluster_requested(node)}
+    hcp = [tk for tk in after if names[tk[0]] == "streams_out" and tk[0] not in cluster_nodes] \
+        if os.environ.get("HCP_SMS") else []
+    cluster_bases = {}
+    placed_groups = {}
     for i, tk in enumerate(tk for tk in after if tk not in hcp):
-        lists[(n + i) % sms].append(tk)
+        idx, pos = tk
+        if idx in cluster_nodes:
+            key, rank = compiler.cluster_group_rank(cluster_nodes[idx], pos)
+            if key not in placed_groups:
+                # Each node starts at an aligned CTA. Groups of the same node occupy distinct clusters.
+                base = cluster_bases.get(idx, ((n + i + 7) // 8) * 8)
+                if compiler.wo_a_cluster_requested(cluster_nodes[idx]) and base + 8 > sms:
+                    raise ValueError(f"wo_a group {key} needs eight CTA lists disjoint from attention")
+                placed_groups[key] = base % sms
+                cluster_bases[idx] = base + 8
+            lists[placed_groups[key] + rank].append(tk)
+        else:
+            lists[(n + i) % sms].append(tk)
     if egt and eg_wob:
         wob = next(idx for idx, name in names.items() if idx in publishers or name == "wo_b_part")
         cand = [sm for sm in range(m, sms) if any(t[0] == wob for t in lists[sm])]
@@ -723,12 +839,17 @@ def random_inputs(w: dict, variant: str, ratio: int, pos: int, seed: int = 1):
     w["x"].copy_(torch.randn(T, HID, generator=torch.Generator().manual_seed(seed)).bfloat16())
     w["positions"].fill_(pos)
     window_tables(w)
+    compress_lengths(w, ratio)
     e4m3 = rnd(T, W, D) & 0xFE                       # e4m3 bytes, never 0x7F / 0xFF (NaN)
-    w["window_cache"].copy_(torch.cat([e4m3, 118 + rnd(T, W, D // 32) % 8], -1))   # scales 2^-9 .. 2^-2
+    mega = w["window_cache"].shape[-1] == 584
+    win = torch.cat([e4m3, 118 + rnd(T, W, D // 32) % 8], -1)  # scales 2^-9 .. 2^-2
+    w["window_cache"].copy_(mega_kv_from_legacy(win) if mega else win)
     n = (pos + 1) // max(ratio, 1)
     if "compress_cache" in w:
         cap = w["compress_cache"].shape[1]
-        w["compress_cache"].copy_(torch.cat([rnd(T, cap, D // 2), 0x18 + rnd(T, cap, D // 16) % 0x20], -1))   # e4m3 scales
+        codes = rnd(T, cap, D // 2)
+        cc = torch.cat([codes & 0xFE if mega else codes, 0x18 + rnd(T, cap, D // 16) % 0x20], -1)
+        w.get("compress_cache_data", w["compress_cache"]).copy_(mega_kv_from_legacy(cc) if mega else cc)
     if "index_k" in w:
         cap = w["index_k"].shape[1]
         w["index_k"].copy_(index_k_pages(torch.cat([rnd(T, cap, 64), 120 + rnd(T, cap, 4) % 8], -1)))
@@ -943,6 +1064,8 @@ def main():
                     "of --layer instead")
     ap.add_argument("--cases", nargs="*", default=None, help="with --golden: these cases only")
     args = ap.parse_args()
+    if args.golden and mega_dsm_enabled():
+        raise ValueError("DSV41_SA_MEGA_DSM uses native KV and BF16 output; --golden compares legacy KV and FP8 output")
     if args.golden and any("STATIC_RESET_IN_KERNEL" in f for f in args.nvcc_flag):
         raise ValueError("--golden reads node buffers that a serving build's readers re-arm to 0xFF (sum_store re-arms wo_b's "
                          "K parts): use a host-reset build (no -DSTATIC_RESET_IN_KERNEL)")
