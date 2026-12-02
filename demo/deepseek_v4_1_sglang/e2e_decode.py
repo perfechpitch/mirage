@@ -313,6 +313,12 @@ if MEGA_FUSE_CHAIN or MEGA_GRAPH_SLOTS:
             _flags_to_remove.add("DSV41_SA_V4_SWAPAB_PV")
     else:
         _flags_to_remove = set()
+    # P's bf16 hi/lo pair through the PV product, as the reference's COMPENSATE
+    # pass carries it (off only to price the second mma).
+    if os.environ.get("DSV41_SA_PV_COMPENSATE", "1") == "1":
+        _mega_defines.add("DSV41_SA_PV_COMPENSATE")
+    else:
+        _flags_to_remove.add("DSV41_SA_PV_COMPENSATE")
     if parity:
         os.environ.setdefault("DSV41_HCP_DATA_RANKS", "5")
         os.environ["DSV41_MOE_FP32_MAILBOX"] = os.environ.get("DSV41_MEGA_MOE_FP32_MAILBOX", "0")

@@ -44,6 +44,9 @@
 #include "../core.cuh"
 #include "act_quant.cuh"
 #include <cstddef>
+#ifdef DSV41_WOA_LEGACY_O_ROUND
+#include <cuda_fp8.h>
+#endif
 
 namespace static_mk {
 
@@ -260,7 +263,7 @@ __device__ __forceinline__ void sa_v4_swapab_pv(char *sm, uint32_t tb) {
             uint32_t const dest = tb + (TILE_SOFTMAX ? 0 : blk * 64) + d * 16;
             asm volatile("{ .reg .pred p; setp.ne.u32 p, %4, 0; "
                          "tcgen05.mma.cta_group::1.kind::f16 [%0], %1, %2, %3, p; }"
-                         :: "r"(tb + blk * 64 + d * 16), "l"(a + 128 * k),
+                         :: "r"(dest), "l"(a + 128 * k),
                             "l"(pb + 2 * k), "r"(desc), "r"(accum) : "memory");
           }
         }
@@ -1148,6 +1151,12 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
   __nv_bfloat16 *const qs = reinterpret_cast<__nv_bfloat16 *>(sm + SA_OFF_Q);
   __nv_bfloat16 *const ks = reinterpret_cast<__nv_bfloat16 *>(sm + SA_OFF_K);
   __nv_bfloat16 *const ps = reinterpret_cast<__nv_bfloat16 *>(sm + SA_OFF_P);
+#if DSV41_SA_PV_COMPENSATE
+  // P's low half, in S's bytes: by the time P is written the pair's logits are
+  // in registers, and S is only rewritten by the next pair's QK, past a
+  // __syncthreads (decode_attention_sm100_gluon's COMPENSATE pass, same place).
+  __nv_bfloat16 *const pl = reinterpret_cast<__nv_bfloat16 *>(sm + SA_OFF_S);
+#endif
   float *const ss = reinterpret_cast<float *>(sm + SA_OFF_S);
   float *const rs = reinterpret_cast<float *>(sm + SA_OFF_R);
   unsigned char *const es = reinterpret_cast<unsigned char *>(sm + SA_OFF_E);
@@ -1644,6 +1653,13 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
 #endif
           {
             *reinterpret_cast<__nv_bfloat162 *>(ps + r * SA_PLD + base + 8 * k) = hi;
+#if DSV41_SA_PV_COMPENSATE
+            // P is carried at ~16 bits through the PV product, as the reference
+            // does: p_lo = (prob - float(p_hi)) rounded to bf16 as well
+            auto const f = __bfloat1622float2(hi);
+            *reinterpret_cast<__nv_bfloat162 *>(pl + r * SA_PLD + base + 8 * k) =
+                __floats2bfloat162_rn(x[k] - f.x, x[4 + k] - f.y);
+#endif
           }
         }
         s = __fadd_rn(s, __shfl_xor_sync(0xffffffffu, s, 4)); // 2 key halves
@@ -1737,6 +1753,9 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
 #endif
       {
         uint32_t const pa = su32(ps) + ((l & 15) * SA_PLD + (l >> 4) * 8) * 2;
+#if DSV41_SA_PV_COMPENSATE
+        uint32_t const pal = su32(pl) + ((l & 15) * SA_PLD + (l >> 4) * 8) * 2;
+#endif
         uint32_t const vb =
             su32(ks) +
             ((((l >> 3) & 1) * 8 + (l & 7)) * SA_QLD + 64 * w + (l >> 4) * 8) *
@@ -1769,6 +1788,10 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
             }
             uint32_t a[4];
             sa_ldsm_x4(pa + k * 32, a);
+#if DSV41_SA_PV_COMPENSATE
+            uint32_t alo[4];
+            sa_ldsm_x4(pal + k * 32, alo);
+#endif
 #pragma unroll
             for (int jj = 0; jj < 4; jj++) {
               uint32_t b[4];
@@ -1784,6 +1807,12 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
               }
               sa_mma(acc[2 * jj], a, b[0], b[1]);
               sa_mma(acc[2 * jj + 1], a, b[2], b[3]);
+#if DSV41_SA_PV_COMPENSATE
+              // the same V tile carries P's residual into the same fp32
+              // accumulator (a second pass of the reference's two tcgen05 mmas)
+              sa_mma(acc[2 * jj], alo, b[0], b[1]);
+              sa_mma(acc[2 * jj + 1], alo, b[2], b[3]);
+#endif
             }
           }
         }
@@ -1848,7 +1877,7 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
         x[e] = bf16r(__fdiv_rn(x[e], den));
       }
       if (c >= D - RD
-#ifdef DSV41_WOA_INVERSE_ROPE
+#if defined(DSV41_WOA_INVERSE_ROPE) && !defined(DSV41_WOA_LEGACY_O_ROUND)
           && !(V4 && BF16O && H == 8)
 #endif
       ) {
@@ -1862,6 +1891,27 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
         }
       }
       if constexpr (BF16O) {
+#ifdef DSV41_WOA_LEGACY_O_ROUND
+        if constexpr (V4 && H == 8) {
+          // Reproduce the legacy activation rounding while retaining the BF16 slot ABI.
+          float amax = 0.f;
+#pragma unroll
+          for (int e = 0; e < 8; ++e) amax = fmaxf(amax, fabsf(x[e]));
+          amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+          amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+          int const ex = xq_exponent(amax);
+          float const scale = __uint_as_float(uint32_t(127 + ex) << 23);
+#pragma unroll
+          for (int j = 0; j < 8; j += 4) {
+            uint32_t const q = xq_pack4(x + j, ex);
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+              auto const h = __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(q >> (8 * e)), __NV_E4M3);
+              x[j + e] = __half2float(__half(h)) * scale;
+            }
+          }
+        }
+#endif
         // the bf16 output: o = O / denominator, the inverse RoPE, written as bf16 -- SGLang's wo_a takes o in bf16
         // (wo_a_fp8_gemm_enabled: a checkpoint whose scale layout is not 128 x 128 dequantizes wo_a to bf16 at load, so
         // no act_quant of o happens there). The values are the same as the quantized path's input, bit for bit.
