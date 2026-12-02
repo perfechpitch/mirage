@@ -8466,3 +8466,40 @@ dequantized `K`, and a change in the order of a 64- or 128-term fp32 sum is the 
 of the *denominator-free* value, i.e. ~1e-7 relative, which would flip ~0.003% of the bf16 roundings -- three orders of
 magnitude below the 22.5% measured. The numpy replay above is simply underpowered: it is 6.4e-3 from the golden because
 it has no `mma.sync` tree at all, including when it replays the structure our kernel actually uses.)
+
+### The one concrete numeric difference left: the reference's PV keeps a bf16 hi/lo pair, ours keeps only `p_hi`
+
+`decode_attention_sm100_gluon.py` (the kernel the golden actually runs, via `swapab_attention(..., COMPENSATE=True)`):
+
+```python
+prob  = exp(scores - mx)              # fp32
+denom = sum(prob)                     # the denominator uses the *unrounded* fp32 prob
+p_hi  = prob.to(bfloat16)
+mma(kv^T, p_hi, out_tmem)             # first PV pass, fp32 accumulate
+if COMPENSATE:
+    p_lo = (prob - p_hi.to(float32)).to(bfloat16)
+    mma(kv^T, p_lo, out_tmem, use_acc=True)   # second pass, accumulated
+```
+
+So the reference's numerator is `K^T·p_hi + K^T·p_lo`, i.e. `P` carried at ~16 significant bits through the PV
+product, while the denominator is the exact fp32 sum. `sparse_attn.cuh` (and the tilelang `sparse_attn` it reproduces)
+computes `K^T·bf16(P)` only: the rounding error of `P` goes straight into `o`, deterministic and one-sided per element,
+~0.17% of each term's scale. That is the size and the shape of everything measured above:
+
+* the absolute error is ~`1.7e-3 × (Σ|P·K|)/denom`, which is below half an ulp of `o` for most elements (77.5%
+  bit-identical) and 1-2 ulps for the rest, more so for a diffuse head (where 128 terms are comparable and the errors
+  add coherently) and almost never for a peaked one -- the exact per-head ordering the ulp map shows;
+* it is 3.5e-3 on `o` at L0, i.e. 3.6x smaller than the reference's own 9.6e-3 distance from an exact computation, and
+  the two are *different in kind*: the reference's is bf16 rounding of a 16-bit `P`, ours is bf16 rounding of an 8-bit
+  `P`.
+
+This is the last local difference that is a *choice* rather than an accumulation tree, and it is the one that
+`§13.x`'s "the chain's numbers come from its `o`" was pointing at: with `p_hi` only, `oa`'s e4m3 buckets then double
+the error into `y` (~1e-2). The fix is one extra PV pass per key tile with `p_lo` (`use_acc=True`), which is what the
+reference pays for as well.
+
+Caveat worth stating before it is spent: from L2 on the reference is not repeatable (§12.13: its two launches differ by
+5.7e-3 at L2 and 1.06e-1 by L15, and its coefficients/residuals *are* bit-identical across launches, so the spread is in
+its own attention output). At L0/L1 -- where the band is exactly 0 -- the compensated pass should take us to bit-exact;
+past L2 it removes *our* contribution but leaves the reference's own coin flip, so the end-to-end number has to be read
+against that band (`cmp_logits_band.py`), not against 0.
