@@ -8525,3 +8525,22 @@ So "40 layers within 0.5% of `/tmp/dec_ref2`" is not a property the reference ha
 at 7.0e-2 from each other, because the fused layers 0/1/14/20 leave no valid intermediate checkpoint (§13.y)
 and the sparse layers' own attention output is not reproducible (§12.13). The reported end-to-end number is
 3.38% (§13.z), i.e. *smaller* than the reference's self-distance, and the greedy token matches.
+
+
+### The compensated PV pass, measured (§13.z)
+
+`DSV41_SA_PV_COMPENSATE=1` (default; the flag exists only to price it) writes `p_lo = bf16(prob - float(p_hi))`
+into S's bytes and feeds it with the same V tile into the same fp32 accumulator -- one extra `mma.sync` pair per
+k-step, 16 per key-64 block, no new shared memory and no new synchronisation (P's writer and PV's reader are the
+same warps, and S is rewritten only by the next pair's QK, past a `__syncthreads`).
+
+| | logits relRMS | scale | residual after scale | greedy |
+|---|---|---|---|---|
+| `p_hi` only | 4.732% | 1.011758 | 5.196% | 343 |
+| hi + lo | **3.383%** | 1.002473 | 3.418% | 343 |
+
+Per layer it moves the mean stream distance 7.476e-2 -> 7.022e-2, and the gain is concentrated where the layer
+is sparse (L4 6.4e-2 -> 3.2e-2, L6 5.0e-2 -> 3.4e-2); L0 is unchanged at 7.4e-3 and L1 1.34e-2 -> 1.30e-2, i.e.
+at the two deterministic layers this was not the dominant term. The `PV=tile` (tcgen05) path is not usable for
+this measurement: with the same flag it lands at 87% and a wrong argmax, so the comparison above is
+warp-PV against warp-PV.
