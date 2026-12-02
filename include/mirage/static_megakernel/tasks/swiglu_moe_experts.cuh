@@ -541,6 +541,13 @@ __device__ __forceinline__ void run_dynamic(G const &g,
            "nentries=%d\n", (int)blockIdx.x, LAT, OT2, MT13, IRP, n_live, n13,
            n2, nentries);
 #endif
+  // (blockIdx dispatch, as Mega's n_tile = blockIdx.y) this CTA's share of the plan's entry order: the contiguous
+  // block [k * E / N, (k + 1) * E / N). Disjoint and complete over the grid, the same in every launch, and read off the
+  // CTA's own index -- nothing is claimed, so two runs of the layer dispatch identically and no CTA can take another's
+  // tile. The h_q handshake between W13 and W2 does not depend on who runs which tile, so the result is unchanged.
+  int const ncta = (int)gridDim.x;
+  int const idx_lo = (int)((long long)blockIdx.x * nentries / ncta);
+  int const idx_hi = (int)((long long)(blockIdx.x + 1) * nentries / ncta);
   float *acc_s = reinterpret_cast<float *>(rt_sm() + Smem<RES>::OFF_ACC);
   auto entry_of = [&](int idx, QueueEntry &e) {
     if (idx < n13) {
@@ -635,26 +642,34 @@ __device__ __forceinline__ void run_dynamic(G const &g,
         w2q7[qpos][2] = e.b;
         mbar_arrive(rt.qfull7_0 + 8 * qpos);
       };
+      int idx = idx_lo;   // this CTA's entries [idx_lo, idx_hi), in the plan's order
+      auto take = [&](QueueEntry &o) {
+        if (idx < idx_hi) {
+          entry_of(idx, o);
+          idx++;
+        } else {
+          o.kind = QE_END;   // the block is served: this CTA's issuer loop stops here
+          o.a = o.b = 0;
+        }
+      };
       QueueEntry e;
-      entry_of(s_ints[2], e);
+      take(e);
       publish(e, qn);
       while (e.kind != QE_END) {
         QueueEntry en;
         if (e.kind == QE_W2) {
-          int const idx1 = (int)atom_inc_lane0(g.cnt + RES::W2NEXT);
           int const slot = e.a / OT2, ex = eid_s[slot], ot0 = e.a - slot * OT2;
           for (int i = 0; i < e.b; i++) {
             load_w2_job<RES, 0>(maps, g, base, gl, slot, ex, ot0 + i, chk);
           }
-          entry_of(idx1, en);
+          take(en);
           publish(en, qn + 1);
         } else {
           TileJob j;
           w13_job(e, j);
           load_job<128, 8192, true, RES::MEGA_GEMM2_PIPE>(j, base, gl, 0, 0, W13_TAKE_AT);
-          int const idx1 = (int)atom_inc_lane0(g.cnt + RES::W2NEXT);
+          take(en);
           load_job<128, 8192, true, RES::MEGA_GEMM2_PIPE>(j, base, gl, 0, W13_TAKE_AT);
-          entry_of(idx1, en);
           publish(en, qn + 1);
         }
         e = en;
@@ -985,7 +1000,7 @@ template <class SELF,
 __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
                                                        G const &g,
                                                        KernelLocals &L,
-                                                       StaticTask const &) {
+                                                       StaticTask const &tk) {
   static_assert(SELF::buf >= 0 && SELF::counter >= 0 && PAIRS::buf >= 0 &&
                     param_or0<PAIRS, 6>() == 1,
                 "swiglu_moe_experts: its output rows, its counter, the pairs "
@@ -1000,10 +1015,6 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
   if (threadIdx.x == 0) ph[0] = gtime(); // entry
 #endif
   __syncthreads(); // every warp is done with the placed tiles
-  uint32_t pre_idx = 0;
-  if (threadIdx.x == 0) {
-    pre_idx = atom_inc_lane0(g.cnt + RES::W2NEXT);
-  }
   for (int i = threadIdx.x; i < RES::NE; i += 256) {
     RES::cnt_e()[i] = 0;
   }
@@ -1095,7 +1106,11 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
   // the MOE_ROWS_POLL variant. Each CTA owns a disjoint range of columns.
   auto *const rows = reinterpret_cast<float4 *>(buf_at<float>(g, SELF::buf));
   constexpr int VEC = RES::LAT / 4;
-  for (int i = sm_id * blockDim.x + threadIdx.x; i < 3 * VEC; i += NSM * blockDim.x) {
+  // This task's slice of the rows, from its own position and not from blockIdx: with the claim queue
+  // (DSV41_MOE_CLAIM_QUEUE) a CTA runs whichever entry it takes, so blockIdx is no longer the task's position -- the
+  // range would then be written twice by two tasks and not at all by a third. (Static plans place this task at pos x =
+  // the CTA's index, so the two readings are the same bytes there.)
+  for (int i = tk.x * blockDim.x + threadIdx.x; i < 3 * VEC; i += NSM * blockDim.x) {
     int const ordinal = 2 * (i / VEC) + (group ^ 1);
     int const k = RES::MEGA_ROUTE ? pair_of_id_rank[ordinal] : ordinal;
     rows[k * VEC + i % VEC] = make_float4(0.f, 0.f, 0.f, 0.f);
@@ -1120,7 +1135,6 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
 #define MOE_RD_STAMPS L.stage_stamps
 #endif
   if (threadIdx.x == 0) {
-    s_ints[2] = (int)pre_idx;
   }
   __syncthreads();
   swiglu_moe::run_dynamic<RES>(g,
