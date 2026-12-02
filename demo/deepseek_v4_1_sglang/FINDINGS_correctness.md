@@ -9117,3 +9117,86 @@ bf16 store floor of 1.69e-3. A probe that splits a quantity already known to be 
 as 18.65 ms from a run made while a co-tenant held all eight GPUs at 100% (39 processes, ~100 GB per card). The idle
 figure for the previous configuration was 9.68 ms (103 tok/s) and the patch adds no work. It is a timing measurement,
 not an accuracy one, and the machine has not been idle since. Everything else in this section is measured.
+
+## 13.ae The experts on a launch of their own: a grid the routing sizes, a CTA's share read off `blockIdx`, and the same bytes at forty layers
+
+Mega does not run the routed experts as a phase of a resident kernel. `deepseek_v41/sm103/moe/routed_expert_gemm.py` builds the
+launch out of the routing's own parameters -- `max_ctas(rows, top_k, experts) = filled + (slots - filled) // TILE`, `TILE = 8` --
+so the decode step's grid is `9 x 8` for GEMM1 and `40 x 8` for GEMM2 (72 and 320 CTAs) on 148 SMs: a property of
+`(rows, top_k, experts)`, not of the device. A CTA then reads its work from the route table at a fixed offset
+(`gemm1.cu`: `n_tile = blockIdx.y`, `route[4 + n_tile]`). Nothing is claimed at run time, so no atomic appears in either path.
+
+The chain had the node inside the layer's resident kernel: 148 CTAs, one task list per SM, and an `atom_inc_lane0(g.cnt + W2NEXT)`
+handing out W13 and W2 tiles. Three things bring it to Mega's shape.
+
+**The grid is the routing's upper bound.** `swiglu_moe_experts_layer` declares the node's grid as
+`min(E, T K) * (I/64 + L/128)` -- the live slots times the per-slot entry count, both of them routing constants. For layer 0
+(`E = 384`, `T = 1`, `K = 6`, `I = 320`, `L = 5120`) that is `6 * (5 + 40) = 270` CTAs; the wider layers (`I = 576`) get
+`6 * (9 + 40) = 294`. Against `static_mk::NSM = 148` both are two waves, and neither number consults the SM count.
+
+**A CTA's share is read off `blockIdx`.** The plan's entry order is cut into contiguous blocks,
+`[k E / N, (k + 1) E / N)` with `N = gridDim.x` and `E` the entries the routing produced this step. The blocks are disjoint and
+complete over the grid, identical in every launch, and a tile cannot fall to two CTAs. `E` is 190 at layer 0 this step
+(`n13 = n_live MT13 = 30` W13 items, `n2e = 80` two-tile W2 entries, `t1 = 80` one-tile entries, from the task's own
+`[swiglu]` debug line), so 190 CTAs carry one entry each and the other 80 of the 270 are idle; on a wider layer `E` is 214 of
+294. The `h_q` handshake between W13 and W2 does not depend on who runs which tile, so the arithmetic does not change.
+
+**The node is a launch of its own** (`DSV41_MOE_SLOT=1`). The layer is cut at the node the way the Mega attention stage is
+already cut: `layer_kernel` (the nodes before it) -> `moe_stage_kernel` on its own 270/294-CTA grid -> `layer_kernel_resume`
+(the nodes after it). Stream order is the barrier between them, so the mode runs with PDL off. The generated `layer.cu` carries
+all of it: `static constexpr int MOE_STAGE_ENTRIES = 270` next to `static_mk::NSM = 148`, `cfg.gridDim = dim3(MOE_STAGE_ENTRIES,
+1, 1)`, and no `atomic` string anywhere in the file (the task source has none either; `atom_inc_lane0` is still used by other
+nodes). The two changes are one: a grid wider than the SM count requires the node to leave the resident launch, because the
+resident launch is one CTA per SM by construction.
+
+### 13.ae.1 The numbers do not move, at one layer or at forty
+
+| comparison | what is compared | result |
+|---|---|---|
+| one layer, slot in vs the static baseline (`nodes_base_recheck`) | 160 tensors | 0 differing, max abs diff 0.0 |
+| one layer, two launches of the slot build | logits | md5 `b93fabb30a38262b67226ebf2af462d8` in both |
+| 40 layers, slot in vs slot out, same plan | 9369 dump files | **9369 byte-identical**, logits md5 `00a40abe` in both |
+| 40 layers, two launches of the slot build | 9369 dump files | 9369 byte-identical, logits md5 `00a40abe` |
+| 40 layers, the shipped configuration at this HEAD vs 13.ab.2's accepted run | 8729 dump files | 8729 byte-identical, logits md5 `21715f8b` |
+
+The last row is the one that matters for the accuracy line: the tree that carries the `blockIdx` dispatch and the separate
+launch reproduces the accepted 40-layer run byte for byte, so 13.ab.2's table (logits 0.04327, 0.861 of the band; layers
+mean 7.314e-2 against the band's 7.532e-2) stands unchanged.
+
+### 13.ae.2 Where the three plans stand against the dumps
+
+Same references throughout: `dec_rep_a` and `dec_rep_b` are two launches of SGLang's 40-layer dump, so `A vs B` is the
+reference's own width at each layer (13.ab). `layers` is the mean over the 40 layers of the 4-stream row (`*_streams_out`)
+against `L{ll}_st`; logits are `||ours - ref|| / ||ref||`.
+
+| plan | L0 | L1 | layers mean | logits vs A | vs B | mean / band | argmax | step |
+|---|---|---|---|---|---|---|---|---|
+| **band** (`A vs B`) | 0 | 0 | 7.532e-2 | -- | -- | 0.05033 = 1.000 | 343 | -- |
+| shipped (projection slots, this HEAD) | 2.647e-3 | 9.253e-3 | 7.314e-2 | 0.04061 (0.807) | 0.04327 (0.860) | 0.04194 (0.833) | 343 | 14.73 ms |
+| plain plan, no slot | 2.042e-2 | 2.553e-2 | 9.101e-2 | 0.06021 (1.196) | 0.04352 (0.865) | 0.05186 (1.031) | 343 | 14.05 ms |
+| plain plan, **MoE slot** | same as above, bit for bit | | 9.101e-2 | 0.06021 (1.196) | 0.04352 (0.865) | 0.05186 (1.031) | 343 | **10.50 / 10.55 ms** |
+
+The MoE slot's row is the row above it: every digit identical, because every dumped byte is identical. What separates the
+first two rows is the attention tail's plan and not the experts -- the plain plan's L0 is 7.7x the shipped plan's, on a
+residual whose streams 0-2 are copies of the golden's own input bytes (13.ac), so the difference is in the wo_a/wo_b/mHC path
+that the projection slots cut out. That is the accuracy line's own open item, unchanged by this section.
+
+### 13.ae.3 The step: 14.05 ms -> 10.50 ms in the same contended conditions
+
+Four 40-layer runs were made inside one hour while a co-tenant held all eight GPUs at 100% (`nvidia-smi`: 100% utilisation,
+56-90 GB resident per card), and the number follows the plan, not the clock: 10.50, 14.05, 10.55, 14.73 ms in the order
+slot-in, slot-out, slot-in, shipped. The two launches of the slot build agree to 0.5%; the two without it agree to 5%.
+
+What this does not yet have is a mechanism. The MoE's own arithmetic is a rounding error at this shape (6 routed rows), so
+3.5 ms cannot be its compute; the plausible readings are the removal of the node's cross-rank waits from the resident grid,
+and the wave grid's 190-214 one-entry CTAs replacing 148 two-entry ones. Separating them needs an nsys timeline of both plans
+(the trace taken so far captured the graph build and not the step) and an idle machine for the absolute figure. Both are
+measurements, not arguments, and the correctness rows above do not depend on either.
+
+### 13.ae.4 What the slot does not do yet
+
+`generate_code` refuses a plan that has another staged kernel, so this mode and the shipped projection slots are exclusive:
+the shipped configuration keeps its own MoE launch (`mega_slot_moe`, one task per SM, 148 CTAs) and its own number,
+0.04327. Composing the two cuts -- `layer_kernel` -> attention slots -> `layer_kernel_mid` -> the experts' 294-CTA launch ->
+`layer_kernel_resume` -- is the next step, and the accepted accuracy live there, which is why the table above reports both
+plans rather than one.
