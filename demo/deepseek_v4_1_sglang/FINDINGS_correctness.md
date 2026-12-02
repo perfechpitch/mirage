@@ -8979,3 +8979,34 @@ and not a draw:
 
 That leaves the L0/L1 table as the acceptance criterion this work should be graded on: the logits cannot distinguish
 implementations (13.ab), and these two layers can.
+
+### 13.ab.2 Acceptance of the shipped configuration: the best of the four, bit-repeatable under a loaded machine
+
+13.ab.1's table was missing its own last row -- the configuration the code ships (the K-row patch on, `p_lo` off) had
+never been run over 40 layers. It has now been run twice (`e2e40_default.L3GhzV`, `e2e40_defrep.MfXVrU`), and it is the
+best of the four on every measure that can grade them:
+
+| configuration | L0 | L1 | logits: mean distance to the three references | size of that / band |
+|---|---|---|---|---|
+| base | 7.390e-3 | 1.337e-2 | 0.04396 | 0.875 |
+| `+ p_lo` | 7.438e-3 | 1.304e-2 | 0.04444 | 0.885 |
+| `+ p_lo + KNEW` | 3.275e-3 | 9.824e-3 | 0.05097 | 1.015 |
+| **shipped: KNEW, no `p_lo`** | **2.647e-3** | **9.253e-3** | **0.04327** | **0.861** |
+
+The L0 improvement over `+ p_lo + KNEW` (2.647e-3 against 3.275e-3, 19%) is a third of the total gain and it says
+something the earlier table could not: **`p_lo` makes the deterministic layers worse.** L0 and L1 are the two layers
+where the reference has no run-to-run width, so a 19% move there is a measurement and not a draw -- and it is in the
+opposite direction from what the single-dump comparison of 13.y suggested. Dropping `p_lo` is worth more than adding it.
+
+Layer by layer against the base configuration, the shipped one is closer at **21 of 40** layers, mean 0.0782 against
+0.0800, and better at **every layer from L0 to L13** (L4 is the widest single gap: 2.743e-2 against 6.405e-2). Past L14
+the two interleave inside the band, which is 13.ab's point restated at layer granularity.
+
+**Replay, on a loaded machine.** The two runs above were launched while another tenant held 55 GB per GPU and drove all
+eight to 100% utilisation (the step reports 18.65 and 18.66 ms, against 9.68 ms measured on an idle machine earlier the
+same day -- the timing here is contention, and it reproduced to 0.1%). Under that load the step is still **bit-identical**:
+1281 row files (logits, every `x_out`, every `streams_out`) and all 7448 aliased scratch files agree, `logits.bin` md5
+`21715f8bddd0f37f7f8b0115c05cd258` in both. That is a stronger statement than 13.aa's: there the machine was idle, so
+bit-equality could have been an absence of interference; here another process was saturating the SMs throughout.
+
+Timing must be re-measured on an idle machine before it is quoted; the correctness numbers above are not affected by it.
