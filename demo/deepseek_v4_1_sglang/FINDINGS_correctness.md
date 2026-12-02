@@ -8425,10 +8425,11 @@ structures on the golden's own q and K (`triton_chain.py`, 128 keys = two 64-til
 | per-tile partials + one combine (Triton, what the golden runs) | 6.45e-3 |
 | same, with `P` kept fp32 instead of bf16 | 6.39e-3 |
 
-The structure is not the gap (1.00x), and both numpy replays are *further* from the golden than our kernel's own `o`
-(3.5e-3) because they have no `mma.sync` accumulation tree. Combined with §12.18/12.19 (every quantised node and every
-GEMM's bf16 interface value bit-exact; `o` bit-exact against the kernel it targets) the 3.5e-3 is "a second correct
-implementation of the same 640-term reduction", i.e. ~0.9 bf16 ulp on `o`, which `oa`'s e4m3 buckets then widen to
+The two structures land within 0.2% of each other -- and both numpy replays are *further* from the golden than our
+kernel's own `o` (3.5e-3) because they have no `mma.sync` accumulation tree, so this test cannot resolve a sub-ulp
+difference. The ulp histogram below does, and it rules the structure out on size alone. Combined with §12.18/12.19
+(every quantised node and every GEMM's bf16 interface value bit-exact; `o` bit-exact against the kernel it targets) the
+3.5e-3 is "a second correct implementation of the same 128-term reduction", which `oa`'s e4m3 buckets then widen to
 ~1e-2 in `y`.
 
 ### What that means for the 0.5% target
@@ -8440,3 +8441,28 @@ walk (`4.7e-2 ≈ 2.65e-3 · √40` scaled by the residual's growth). Reaching 0
 SGLang's runtime kernel to well under 0.1 bf16 ulp -- bit-for-bit, against a kernel whose exact accumulation tree is
 Triton's `tl.dot` over the same `mma.sync`, and against a reference that is not bit-repeatable past L1 (§12.13's band:
 0 at L0/L1, 5.7e-3 at L2, 1.06e-1 by L15). There is no rounding bug left to remove; the remaining 9x is kernel identity.
+
+### The shape of what is left: 78% of `o` is bit-identical, ~20% sits two ulps away
+
+`ulp_map.py` / `ulp_hist2.py` (L0, all 8 ranks, `o` vs the golden's `o_rope`, elements above 0.25 of the row's rms so a
+near-zero value's ulp does not fake the histogram):
+
+| error, in bf16 ulps of the golden's value | share |
+|---|---|
+| < 0.1 (bit-identical) | **77.5%** |
+| 0.1 - 1.5 | 0.1% |
+| 1.5 - 2.5 | **18.2%** |
+| > 2.5 | 4.3% |
+
+So it is not "everything is one ulp off": four fifths of the elements are exactly right and the rest are wrong by ~2
+ulps. The map says that is not a code path: the share is flat in the columns (20-29% per 32-column block, 35-41% in the
+rope block) and follows the *head* (h6 11%, h4 18%, h3 20%, h5 26%, h1 28%, h7 33%, h2 37%, h0 40%), in the same order
+as the heads' relative errors (1.5e-3 ... 1.0e-2). A head whose softmax is peaked reproduces the golden almost exactly;
+a diffuse head -- 128 comparable terms, output much smaller than the terms' scale -- does not. That is the signature of
+two different accumulation trees over the same terms, not of a wrong term: the terms are the same bf16 `P` and the same
+dequantized `K`, and a change in the order of a 64- or 128-term fp32 sum is the only degree of freedom left.
+
+(A structural change in the combine cannot be the cause: `Σ_t p_t·e^(m_t-m)` and `O·sc + p` differ by one fp32 rounding
+of the *denominator-free* value, i.e. ~1e-7 relative, which would flip ~0.003% of the bf16 roundings -- three orders of
+magnitude below the 22.5% measured. The numpy replay above is simply underpowered: it is 6.4e-3 from the golden because
+it has no `mma.sync` tree at all, including when it replays the structure our kernel actually uses.)
