@@ -267,8 +267,12 @@ def hand_plan(mpk: StaticMegakernel, sms: int) -> dict:
     # wait_xq at 7.01 us and 24 SMs at 33-36 us against 7.7 us of MMA work, i.e. the MoE half idles on a 1-CTA producer.
     _xq_y = int(os.environ.get("DSV41_MOE_XQ_Y", "1"))
     assert 1 <= _xq_y and HID % (512 * _xq_y) == 0, "DSV41_MOE_XQ_Y: whole 512-column slices of HID"
+    # routed_rows is the expert node's output: its plan grid is that node's grid. One task per SM normally; with the
+    # dedicated MoE stage (DSV41_MOE_SLOT) the node's grid is the plan's entry upper bound, which the routing's shape (and
+    # not the GPU) bounds -- min(E, T K) experts x (MT13 + OT2) entries.
+    ex_grid = next(tuple(n.grid) for n in nodes if n.name == "swiglu_moe_experts")
     grid = {"logit_part": (E // 128, ROUTER_PARTS, 1), "pairs": (T, 1, 1), "x_q": (T, _xq_y, 1), "sgu_part": (blocks, kg, 1),
-            "hs_q": (T, 1, 1), "sd_part": (HID // 128, 1, 1), "routed_rows": (sms, 1, 1), "y": (HID // 128, 1, 1),
+            "hs_q": (T, 1, 1), "sd_part": (HID // 128, 1, 1), "routed_rows": ex_grid, "y": (HID // 128, 1, 1),
             "y_sent": (HID // 128, 1, 1)}
     grid.update({names[n.graph_idx]: n.grid for n in nodes if n.name in ("hc_coef", "hc_post_combine")})
     # the mixes as a gemm_tile: K 20480 in 32 parts of 5 K tiles. 32 CTAs cover 32 of the SMs and each task is ~69 us,
@@ -315,7 +319,15 @@ def hand_plan(mpk: StaticMegakernel, sms: int) -> dict:
         lists[len(order) % sms + i % idle].append(tk)
     for i, tk in enumerate(tasks("hc_coef")):
         lists[sms - 1 - i].append(tk)
-    lists = [lists[sm] + [(ex, (sm, 0, 0))] + ys[sm:sm + 1] for sm in range(sms)]
+    # (DSV41_MOE_SLOT) the expert node can be bigger than the GPU: with its own launch its grid is the plan's entry upper
+    # bound (294 for the decode shape, against 148 SMs), so the tasks past the SM count have no SM of their own. Their place
+    # in these lists is bookkeeping only -- both cut kernels skip the node by index, and the node's own kernel takes its
+    # CTA's work from blockIdx -- but they still have to sit before their consumers in their SM's list, or the plan reads as
+    # a circle: y_sent waits for the node's counter, so no node task may come after it on the same SM. One per SM.
+    more = [[] for _ in range(sms)]
+    for k in range(sms, grids[ex][0]):
+        more[k % sms].append((ex, (k, 0, 0)))
+    lists = [lists[sm] + [(ex, (sm, 0, 0))] + more[sm] + ys[sm:sm + 1] for sm in range(sms)]
     for i, tk in enumerate(tasks("streams_out")):
         lists[(len(ys) + i) % sms].append(tk)
     if eg or "streams_eg" in names.values():   # (11-20) Engram: eg_emb's act_quant before the experts on SMs with no front task of their own (their experts wait
@@ -398,6 +410,14 @@ def build(ws: list, out: str, profile: bool = False, extra_flags: list = None, p
     if T > 8:   # (11-21) the expert node's counter per expert slot (T K of them) and the per-token counters: T = 64 needs
         mpk.max_counter_lines = 32   # more than config.cuh's default 16 (the generated layer defines STATIC_NODE_COUNTER_LINES)
     mpk.moe_rows_poll = "-DMOE_ROWS_POLL" in (extra_flags or [])   # (C12, 11-18: sum_store polls the routed rows; default off)
+    # (DSV41_MOE_SLOT) the expert node becomes a launch of its own: the layer is cut at it, and its grid is the plan's
+    # entry upper bound (static_megakernel.swiglu_moe_experts_layer: min(E, T K) x (MT13 + OT2)), so the grid follows the
+    # routing's shape and can be wider than the GPU. The kernel before it is stream-ordered against it and the kernel
+    # after it stream-ordered after it, which is why the mode needs PDL off. Graphs without the node are unchanged: the
+    # attention stages each generate their own layer.cu.
+    mpk.moe_stage_slot = os.environ.get("DSV41_MOE_SLOT", "0") == "1"
+    if mpk.moe_stage_slot and (x_flag or "-DSTATIC_RESET_IN_KERNEL" not in (extra_flags or [])):
+        raise ValueError("a dedicated MoE stage requires in-kernel resets and XFLAG off")
     build_graph(mpk, w, valid_rows=valid_rows, mega_w2_pack=mega_w2_pack_enabled(extra_flags or []))
     if split:
         # The Lamport mailbox is read by mHC (or by an explicit graph

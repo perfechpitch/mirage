@@ -1106,11 +1106,10 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
   // the MOE_ROWS_POLL variant. Each CTA owns a disjoint range of columns.
   auto *const rows = reinterpret_cast<float4 *>(buf_at<float>(g, SELF::buf));
   constexpr int VEC = RES::LAT / 4;
-  // This task's slice of the rows, from its own position and not from blockIdx: with the claim queue
-  // (DSV41_MOE_CLAIM_QUEUE) a CTA runs whichever entry it takes, so blockIdx is no longer the task's position -- the
-  // range would then be written twice by two tasks and not at all by a third. (Static plans place this task at pos x =
-  // the CTA's index, so the two readings are the same bytes there.)
-  for (int i = tk.x * blockDim.x + threadIdx.x; i < 3 * VEC; i += NSM * blockDim.x) {
+  // This task's slice of the rows, from its own position inside the launch: the plan can put more CTAs on this node
+  // than the GPU has SMs (the dedicated stage, DSV41_MOE_SLOT), and then the stride is the launch's, not NSM. With the
+  // in-kernel plan the two are equal (one task per SM, tk.x = blockIdx.x < NSM), so the bytes written are unchanged.
+  for (int i = tk.x * blockDim.x + threadIdx.x; i < 3 * VEC; i += (int)gridDim.x * blockDim.x) {
     int const ordinal = 2 * (i / VEC) + (group ^ 1);
     int const k = RES::MEGA_ROUTE ? pair_of_id_rank[ordinal] : ordinal;
     rows[k * VEC + i % VEC] = make_float4(0.f, 0.f, 0.f, 0.f);
@@ -1166,6 +1165,32 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
   }
 }
 
+// (DSV41_MOE_SLOT) The expert node as a kernel of its own. The plan declares this node's grid as the entry upper bound
+// -- min(E, T K) experts x (MT13 + OT2) entries, a number from the routing's shape rather than from the GPU's SM count --
+// and every CTA runs the entries of its own contiguous block of the plan order (run_swiglu_moe_experts' [idx_lo,
+// idx_hi)), read off blockIdx alone. Nothing is claimed, so the dispatch is identical in every launch.
+//
+// Mega splits the same work into gemm1 and gemm2 kernels and reads its route table with blockIdx (gemm1.cu:
+// n_tile = blockIdx.y). Here the kernel boundary plays the part Mega's split plays: the layer is cut at this node, so
+// the kernel before it has finished every W13 it owns before this one reads h_q, and the kernel after it starts only once
+// this one has written every routed row. The in-kernel per-slot h_q counters only order W13 ahead of W2 inside this
+// launch; the plan order puts every W13 entry before every W2 entry, and this kernel's block order follows the plan, so
+// a W2 CTA is dispatched no earlier than the W13 CTAs it waits on -- the condition that keeps the wait finite when the
+// grid is wider than the GPU.
+//
+// Requires the serving build (-DSTATIC_RESET_IN_KERNEL: the kernel before this one ran the resets and advanced the
+// generation) and stream ordering (PDL off), as the layer's other staged kernels do.
+template <class NODE, class PARAMS, class BUF_SLOTS, class MAP_SLOTS, class... INPUTS>
+__global__ void __launch_bounds__(256, 1) moe_stage_kernel(const __grid_constant__ Maps maps, G g) {
+  KernelLocals L;
+  kernel_resume(g, L, (int)blockIdx.x % NSM);   // sm_id: the CTA prologue's index (the stamps' is diagnostic)
+  StaticTask tk{};
+  tk.node = 0;
+  tk.x = (int)blockIdx.x;
+  run_swiglu_moe_experts<NODE, PARAMS, BUF_SLOTS, MAP_SLOTS, INPUTS...>(maps, g, L, tk);
+  kernel_end(g, L);
+}
+
 // dynamic shared memory: the ring, then Smem's
 template <class SELF,
           class PARAMS,
@@ -1177,6 +1202,12 @@ template <class SELF,
 constexpr int smem_swiglu_moe_experts() {
   return swiglu_moe::Smem<
       SwigluSlotsOf<SELF, PARAMS, BUF_SLOTS, MAP_SLOTS, XQ, PAIRS>>::BYTES;
+}
+
+// (DSV41_MOE_SLOT) the dedicated stage's dynamic shared memory: the same ring, sized from the same arguments
+template <class SELF, class PARAMS, class BUF_SLOTS, class MAP_SLOTS, class XQ, class PAIRS, class... REST>
+constexpr int smem_moe_stage() {
+  return smem_launch_bytes(smem_swiglu_moe_experts<SELF, PARAMS, BUF_SLOTS, MAP_SLOTS, XQ, PAIRS, REST...>());
 }
 
 } // namespace static_mk

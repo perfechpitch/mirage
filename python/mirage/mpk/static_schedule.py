@@ -349,6 +349,17 @@ def mega_attention_node(nodes: Dict[str, dict]):
     return matches[0] if matches else None
 
 
+MOE_STAGE_NODE = "swiglu_moe_experts"
+
+
+def moe_stage_node(nodes: Dict[str, dict]):
+    """The expert node a DSV41_MOE_SLOT plan gives its own launch (the layer is cut at it), or None."""
+    matches = [(int(idx), n) for idx, n in nodes.items() if n["name"] == MOE_STAGE_NODE]
+    if len(matches) > 1:
+        raise ValueError("a static layer supports only one dedicated MoE stage")
+    return matches[0] if matches else None
+
+
 def kernel_code(nodes: Dict[str, dict], profile: bool = False, *, name="layer_kernel",
                 resume=False, stage_filter=None, slot_lists=None, slot_pdl=False) -> List[str]:
     """layer_kernel:
@@ -462,11 +473,17 @@ def host_code(pk, schedules: List[dict], profile: bool = False, projection_slots
     num_gpus = len(schedules)
     cs = 1 if projection_slots else cluster_size(schedules)
     mega = mega_attention_node(schedules[0]["nodes"])
+    moe_stage = moe_stage_node(schedules[0]["nodes"]) if getattr(pk, "moe_stage_slot", False) else None
     collect = bool(collect_slots)
     resume_slots = projection_slots or collect_slots[1:]
     stage_launch = ""
     if mega:
         stage_launch = ("launch_mega_attention(s.stream, static_host::g_gpus[gpu].g);\n    " +
+                        launch_code(cs).replace("layer_kernel", "layer_kernel_resume"))
+    elif moe_stage:
+        if MAPS_PTR:
+            raise ValueError("the dedicated MoE stage takes the maps by value (STATIC_MAPS_PTR off)")
+        stage_launch = ("launch_moe_stage(s.stream, static_host::g_gpus[gpu].maps, static_host::g_gpus[gpu].g);\n    " +
                         launch_code(cs).replace("layer_kernel", "layer_kernel_resume"))
     if resume_slots:
         stage_launch = "\n    ".join(launch_code(width, name=name, grid=len(lists), smem=smem)
@@ -509,10 +526,12 @@ def host_code(pk, schedules: List[dict], profile: bool = False, projection_slots
   }}""")
     fill = {
         "@LAUNCH@": launch_code(cs) + ("\n    " + stage_launch if stage_launch else ""),
-        "@MEGA_CODE@": "\n".join(mega_stage_code(mega[1])) if mega else "",
-        "@MEGA_SETUP@": "setup_mega_attention();" if mega else "\n  ".join(slot_setup),
+        "@MEGA_CODE@": "\n".join(mega_stage_code(mega[1])) if mega
+                       else ("\n".join(moe_stage_code(moe_stage[1])) if moe_stage else ""),
+        "@MEGA_SETUP@": "setup_mega_attention();" if mega
+                        else ("setup_moe_stage();" if moe_stage else "\n  ".join(slot_setup)),
         "@MEGA_CHECK@": ('if (pdl) return "staged Mega kernels require stream ordering (PDL off)";'
-                         if mega or projection_slots or collect else ""),
+                         if mega or moe_stage or projection_slots or collect else ""),
         "@MEGA_STREAM@": stage_launch.replace("s.stream", "stream"),
         "@MEGA_RESUME_OCCUPANCY@": (
             "int resume_clusters = 0;\n    "
@@ -584,6 +603,38 @@ static void launch_mega_attention(cudaStream_t stream, static_mk::G const &g) {{
   auto cfg = mega_attention_config(stream, attr);
   ST_CK(cudaLaunchKernelEx(&cfg, mega_attention, g));
 }}
+"""]
+
+
+def moe_stage_code(node: dict) -> List[str]:
+    """The expert node as a kernel of its own: one CTA per plan entry (the node's grid is that upper bound), each running
+    the entries of its own block of the plan order (tasks/swiglu_moe_experts.cuh moe_stage_kernel)."""
+    entries = int(node["grid"][0])
+    args = task_args(node)
+    kernel = f"static_mk::moe_stage_kernel<{args}>"
+    smem = f"static_mk::smem_moe_stage<{args}>()"
+    return [f"static auto const moe_experts = {kernel};",
+            f"static constexpr int MOE_STAGE_ENTRIES = {entries};",
+            f"static constexpr int MOE_STAGE_SMEM = {smem};", """
+static void setup_moe_stage() {
+  ST_CK(cudaFuncSetAttribute(moe_experts, cudaFuncAttributeMaxDynamicSharedMemorySize, MOE_STAGE_SMEM));
+  ST_CK(cudaFuncSetAttribute(layer_kernel_resume, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             STATIC_SMEM_BYTES));
+  int per_sm = 0;
+  ST_CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, moe_experts, @THREADS@, MOE_STAGE_SMEM));
+  if (per_sm < 1) {
+    fprintf(stderr, "MoE stage: no resident CTA at %d bytes of shared memory\\n", MOE_STAGE_SMEM);
+    exit(1);
+  }
+}
+static void launch_moe_stage(cudaStream_t stream, static_mk::Maps maps, static_mk::G g) {
+  cudaLaunchConfig_t cfg = {};
+  cfg.gridDim = dim3(MOE_STAGE_ENTRIES, 1, 1);
+  cfg.blockDim = dim3(@THREADS@);
+  cfg.dynamicSmemBytes = (size_t)(MOE_STAGE_SMEM);
+  cfg.stream = stream;
+  ST_CK(cudaLaunchKernelEx(&cfg, moe_experts, maps, g));
+}
 """]
 
 
@@ -678,7 +729,25 @@ def generate_code(pk, schedules: List[dict], profile: bool = False) -> str:
     mega = mega_attention_node(nodes)
     slots = mega_projection_slots(pk, schedules)
     collect_slots = downstream_collect_slots(pk, schedules)
-    if collect_slots:
+    moe_stage = moe_stage_node(nodes) if getattr(pk, "moe_stage_slot", False) else None
+    if moe_stage:
+        if mega or slots or collect_slots or profile:
+            raise ValueError("the dedicated MoE stage requires a plan with no other staged kernel and profiling off")
+        idx = moe_stage[0]
+        for schedule in schedules:
+            tasks = schedule["all_tasks"]
+            for task in tasks:
+                side = (task["node"] > idx) - (task["node"] < idx)
+                if any(((tasks[d]["node"] > idx) - (tasks[d]["node"] < idx)) > side
+                       for d in task["deps"]):
+                    raise ValueError("MoE stage launch cut crosses a reverse dependency")
+        pre = {k: n for k, n in nodes.items() if int(k) < idx}
+        post = {k: n for k, n in nodes.items() if int(k) > idx}
+        lines += smem_code({**pre, **post})
+        lines += task_tables(schedules)
+        lines += kernel_code(pre, stage_filter=idx)
+        lines += kernel_code(post, name="layer_kernel_resume", resume=True, stage_filter=idx)
+    elif collect_slots:
         if mega or slots or profile:
             raise ValueError("collector slots require an unstaged, non-profiled producer plan")
         (pre_name, pre, _, _, _), (post_name, post, _, _, post_smem) = collect_slots

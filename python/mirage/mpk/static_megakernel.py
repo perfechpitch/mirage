@@ -1694,8 +1694,14 @@ class StaticMegakernel(PersistentKernel):
                  self._map("act8kt", ("b", hq, 0), (IRP, NSLOT * T, 2)), self._map("sf", ("b", hsf, 0), (NSLOT * KT2, 1)),
                  self._map("act8", ("b", hq, 0), (IRP, NSLOT * T)), self._map("sf", ("b", hsf, 0), (NSLOT * KT2, 2))]
         tensors = [x_q, pairs, w13, w2, output]
-        self._add_node("swiglu_moe_experts", (self._num_sms(), 1, 1), block_dim, tensors, [(-1, -1, -1)] * len(tensors),
-                       [I, float_bits(swiglu_limit)] + ([1] if mega_w2_pack else []), one_task_per_sm=True,
+        # (DSV41_MOE_SLOT) the node's own launch: grid = the plan's entry upper bound, min(E, T K) experts x (MT13 + OT2)
+        # entries -- a bound from the routing's shape, as Mega's max_ctas is, not from the SM count. Without the flag the
+        # node stays in the resident kernel, one task per SM. See tasks/swiglu_moe_experts.cuh moe_stage_kernel.
+        entries = (min(E, T * K) * (I // 64 + L // 128)) if getattr(self, "moe_stage_slot", False) else None
+        self._add_node("swiglu_moe_experts", (entries, 1, 1) if entries else (self._num_sms(), 1, 1), block_dim,
+                       tensors, [(-1, -1, -1)] * len(tensors),
+                       [I, float_bits(swiglu_limit)] + ([1] if mega_w2_pack else []),
+                       one_task_per_sm=entries is None,
                        out_buffer=(lambda n: (T * K * L * 4, 0xFF, True)) if self.moe_rows_poll else   # (C12: polled, re-armed)
                        # (DSV41_HOP_GRAPH) reset even when not polled: the graph replay read a stale routed_rows at
                        # its third replay (only the MoE's sum_store reads these rows; the attention hop was stable).
