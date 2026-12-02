@@ -171,16 +171,58 @@ def main():
                                          np.uint16).view(np.float32).astype(np.float64)
                              for r in range(8)]) if False else None
         import torch as _T
+        # The golden's own rotation, fitted from its two dumps (o_rope -> o_inv), so the chain's rope-space o can be
+        # compared where the model actually consumes it.
+        _n = _T.zeros(RD // 2, 2, dtype=_T.float64)
+        _d = _T.zeros(RD // 2, 2, 2, dtype=_T.float64)
+        for _r in range(8):
+            _ro = _T.frombuffer(bytearray(open(os.path.join(PRE, "layers", "step1", "io", f"L{L:02d}_r{_r:02d}_o_rope.bin"),
+                                                "rb").read()), dtype=_T.uint16).view(_T.bfloat16).float().double()
+            _iv = _T.frombuffer(bytearray(open(os.path.join(PRE, "layers", "step1", "io", f"L{L:02d}_r{_r:02d}_o_inv.bin"),
+                                                "rb").read()), dtype=_T.uint16).view(_T.bfloat16).float().double()
+            for _h in range(8):
+                _a = _ro[_h * D + D - RD:(_h + 1) * D].reshape(-1, 2)
+                _b = _iv[_h * D + D - RD:(_h + 1) * D].reshape(-1, 2)
+                for _j in range(RD // 2):
+                    _m = _T.stack([_T.stack([_a[_j, 0], _a[_j, 1]]), _T.stack([_a[_j, 1], -_a[_j, 0]])])
+                    _n[_j] += _m.T @ _b[_j]
+                    _d[_j] += _m.T @ _m
+        _cs = _T.stack([_T.linalg.solve(_d[_j], _n[_j]) for _j in range(RD // 2)])
+
+        def _rot(v):
+            w = v.clone().reshape(8, D)
+            t = w[:, D - RD:].reshape(8, RD // 2, 2).clone()
+            c, sn = _cs[None, :, 0], _cs[None, :, 1]
+            x, y = t[..., 0].clone(), t[..., 1].clone()
+            w[:, D - RD:] = _T.stack([c * x + sn * y, c * y - sn * x], -1).reshape(8, RD)
+            return w.reshape(-1).numpy().astype(np.float64)
+
         for r in range(8):
             gr = _T.frombuffer(bytearray(open(os.path.join(PRE, "layers", "step1", "io", f"L{L:02d}_r{r:02d}_o_inv.bin"),
                                               "rb").read()), dtype=_T.uint16).view(_T.bfloat16).float().numpy().astype(np.float64)
-            d = _T.load(os.path.join(a.run, "all", f"attn{L:02d}_rank{r}.pt"), map_location="cpu")
-            cr = _T.frombuffer(bytearray(d["buf.o_q"].numpy().tobytes()), dtype=_T.bfloat16).float().numpy().astype(np.float64)
+            _pt = os.path.join(a.run, "all", f"attn{L:02d}_rank{r}.pt")
+            if os.path.exists(_pt):
+                d = _T.load(_pt, map_location="cpu")
+                _raw = d["buf.o_q"].numpy().tobytes()
+            else:
+                _bin = os.path.join(a.run, "dump", f"attn{L:02d}_buf_o_q.bin") if os.path.isdir(os.path.join(a.run, "dump")) \
+                    else os.path.join(a.run, f"attn{L:02d}_buf_o_q.bin")
+                _raw = open(_bin, "rb").read()
+            cr = _T.frombuffer(bytearray(_raw), dtype=_T.bfloat16).float().numpy().astype(np.float64)
+            cr = _rot(_T.from_numpy(cr))
             sl = o[r * 8:(r + 1) * 8].reshape(-1)
             print("  o rank%d: |fp64-golden| %.3e  |fp64-chain| %.3e  |chain-golden| %.3e   (|fp64| %.4f)"
                   % (r, np.linalg.norm(sl - gr) / np.linalg.norm(gr),
                      np.linalg.norm(sl - cr) / np.linalg.norm(cr),
                      np.linalg.norm(cr - gr) / np.linalg.norm(gr), np.linalg.norm(sl)))
+            for h in range(8):
+                sh = o[r * 8 + h]
+                gh, ch = gr[h * D:(h + 1) * D], cr[h * D:(h + 1) * D]
+                print("     head%02d  fp64-golden %.3e  chain-golden %.3e  fp64-chain %.3e   |o| rms %.4f"
+                      % (8 * r + h, np.linalg.norm(sh - gh) / np.linalg.norm(gh),
+                         np.linalg.norm(ch - gh) / np.linalg.norm(gh),
+                         np.linalg.norm(sh - ch) / np.linalg.norm(ch),
+                         np.linalg.norm(sh) / np.sqrt(D)))
 
     # o -> y: the server feeds bf16 `o` straight into a bf16 wo_a (no act_quant -- see FINDINGS 12.9: the chain's own
     # wo_a_part buffer reproduces this to 2.9e-7, while act_quant(o) is off by 3.5%), then wo_b over the block-diagonal

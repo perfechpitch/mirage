@@ -8336,3 +8336,107 @@ The remaining big unknown is the **MoE sublayer**, which is still unmeasured: th
 the MoE post's streams (`rel(L02_mpost, L03_in)` is 0.42 *inside* the golden, while `L02_apost == L03_in` exactly),
 and the chain's `moe{ll}.w["streams_out"]` shares its slot with the attention's (`SHARE_ALIAS`). Measuring it needs a
 recorded row from SGLang's MoE post or a graph tensor from the MoE's own plan.
+## 13.y End to end, replayed: 4.73% on the fixture the golden was recorded at, and where the last 4x lives
+
+### The measurement path that actually produces the head's logits
+
+The one-step path (`DSV41_E2E_ONE=1`, T=1) has no head node: `moe[-1].w["logits"]` is never filled, so
+`DSV41_E2E_DUMP_LOGITS` writes an uninitialised `[155366]` float buffer (that is what `runs/golden_b.KMBmns/logits.bin`
+is; its values run to 1e35). The head only exists in the T=8 build, so the end-to-end number has to come from a full
+`--dump` run at T=8 (token 0's row does not depend on the other seven, and indeed the T=1 and T=8 chains give identical
+logits bit for bit):
+
+```
+TAG=a /tmp/run_e2e40.sh        # 40 layers, row 0, pos 31906, --inputs-dir /tmp/dec_ref2, T=8, --dump
+python cmp_logits_final.py runs/e2e40_a.*/dump/logits.bin
+```
+
+| | relRMS | best scale | resid after scale | argmax | \|logits\| |
+|---|---|---|---|---|---|
+| six-slot chain, 40 layers | **0.04732** | 1.011758 | 0.05196 | **343 / 343** | 1985.33 |
+| the golden (`L39` head, same step) | -- | -- | -- | 343 | 2010.79 |
+
+### Replay: the model's outputs are bit-identical, the aliased slots are not observations
+
+Two runs of the same script (`TAG=a`, `TAG=b`):
+
+* `logits.bin`: **md5 `155af49b…` in both runs**.
+* 1092 dumped `.bin` files: **732 identical**, 360 differ -- and the 360 are exactly the nine *aliased* slots per layer
+  (`attn*_buf_o_q`, `attn*_buf_wo_a_part`, `attn*_buf_wq_b_part`, and the MoE's `hs_q`, `swiglu_moe_experts.h_q`,
+  `…h_q_scales`, `sgu_part`, `sd_part`, `routed_rows`). Every `x_out` / `streams_out` agrees bit for bit. Those nine
+  are scratch whose content depends on which stage wrote the slot last, so they are not a statement about the step;
+  the step itself replays exactly.
+
+### The golden's `_in` / `_mpost` rows are hook artifacts, not residuals
+
+This settles the open item from 13.x. The mHC post is `R'[k] = post[k]·x + Σ_j comb[j][k]·R[j]`, so any recorded row can
+be inverted for the `x` that produced it. Doing that with the golden's own `ct_post`/`ct_comb` (comb in the column
+orientation; the wrong orientation is 30x worse):
+
+| layer | attn post inverted vs `L_NN_apost_x` | `rel(L_NN_apost, L_NN+1_in)` |
+|---|---|---|
+| L00 | 1.90e-3 | 0.000e+00 |
+| L01 | 2.33e-3 | 0.000e+00 |
+| L02 | 6.51e-01 | 0.000e+00 |
+| L03 | 1.33e+00 | 0.000e+00 |
+| L04 | 7.60e-01 | 0.000e+00 |
+
+`L_NN_apost == L_NN+1_in` bit for bit at *every* layer, and the inversion stops working at L02 -- the first `full_r2`
+layer, i.e. the first layer whose MoE post is fused into the next layer's boundary. The hook's `_in` row is therefore a
+copy of the previous layer's *attention* post: it misses the MoE update entirely. `_mpost` cannot be inverted to
+`L_NN_mpost_x` either (rel 3.1 - 4.3). So no per-layer MoE claim can be made from these rows, and the earlier ladder's
+MoE rows were measuring the hook. The attention rows are sound (L0/L1 close to 2e-3, which is the bf16 ambiguity of the
+inverted quantity itself).
+
+### Per head and per column: our `o` sits inside the reference's own rounding spread
+
+From the 40-layer dump (`buf.o_q` read as bf16), against the golden's `o_rope`, over all 8 ranks:
+
+| | relative error |
+|---|---|
+| body columns 0-447 | **4.15e-3** (flat: 3.4e-3 - 4.9e-3 per 32-column block) |
+| rope columns 448-511 | 5.54e-3 (cols 448-479 5.6e-3, 480-511 1.06e-2) |
+| per head | 1.5e-3 - 1.04e-2 (local head 0 worst on 5 of 8 ranks) |
+
+`attn64.py`'s float64 reference of the same sublayer lands **2.7e-3 - 2.26e-2** from the golden on the same heads -- the
+chain is closer than an exact computation on most of them. The head-to-head spread is the golden's own bf16 rounding,
+not a chain defect.
+
+### The reference does not run the kernel we reproduce
+
+`inference/kernel.py`'s tilelang `sparse_attn` is what `sparse_attn.cuh` matches bit for bit (32768/32768), but the
+golden run does not execute it: `l2_check.py` starts the engine with `tp_size=8`, no PD disaggregation, so
+`dsv4_attn_backend="auto"` resolves to `flashmla` (the doc: "'flashmla' where ... outside PD disaggregation, where
+attention is tensor-parallel across ranks"), and its decode path is
+`sglang/kernels/ops/attention/dsv4/decode_attention_sm100.py`:
+
+```
+partial_gluon[...]   per 64-key tile: own max, own denominator, own fp32 partial
+_combine[...]        m = max(max_t, sink);  out = Σ_t p_t·e^(m_t-m) / (Σ_t den_t·e^(m_t-m) + e^(sink-m))
+                     -> bf16 -> inverse RoPE on the rounded value
+```
+
+That is one combine over per-tile partials, not the running `O = O·sc + …` the tilelang kernel uses. Replaying both
+structures on the golden's own q and K (`triton_chain.py`, 128 keys = two 64-tiles, sink folded once):
+
+| structure | vs the golden's `o_rope`, mean over 8 ranks |
+|---|---|
+| running online softmax (tilelang, what our kernel does) | 6.44e-3 |
+| per-tile partials + one combine (Triton, what the golden runs) | 6.45e-3 |
+| same, with `P` kept fp32 instead of bf16 | 6.39e-3 |
+
+The structure is not the gap (1.00x), and both numpy replays are *further* from the golden than our kernel's own `o`
+(3.5e-3) because they have no `mma.sync` accumulation tree. Combined with §12.18/12.19 (every quantised node and every
+GEMM's bf16 interface value bit-exact; `o` bit-exact against the kernel it targets) the 3.5e-3 is "a second correct
+implementation of the same 640-term reduction", i.e. ~0.9 bf16 ulp on `o`, which `oa`'s e4m3 buckets then widen to
+~1e-2 in `y`.
+
+### What that means for the 0.5% target
+
+Per-layer residual difference at L0 is 2.65e-3 while the *reference* is 9.56e-3 from the exact answer at the same step
+(`attn64.py`: "R' from fp64 vs SGLang 0.00956, vs static chain 0.00956" -- no common-mode error, we are 3.6x closer to
+SGLang than SGLang is to exact). The 40-layer end-to-end 4.73% is that per-layer difference accumulated as a random
+walk (`4.7e-2 ≈ 2.65e-3 · √40` scaled by the residual's growth). Reaching 0.5% needs ~8e-4 per layer, i.e. `o` matching
+SGLang's runtime kernel to well under 0.1 bf16 ulp -- bit-for-bit, against a kernel whose exact accumulation tree is
+Triton's `tl.dot` over the same `mma.sync`, and against a reference that is not bit-repeatable past L1 (§12.13's band:
+0 at L0/L1, 5.7e-3 at L2, 1.06e-1 by L15). There is no rounding bug left to remove; the remaining 9x is kernel identity.
