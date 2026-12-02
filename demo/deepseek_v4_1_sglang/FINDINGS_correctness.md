@@ -8686,3 +8686,22 @@ representable step", which is the floor for any implementation that stores `o` i
 
 Everything else in this file stands -- the compensated-PV measurement, the per-rank comparison against float64, the
 acceptance band, the MoE isolation -- but where it says "2 ulp" it means "1 ulp".
+
+
+### Correction: there is no global scale error in the logits
+
+`cmp_logits_final.py` reported a "best scale" as `(x·G)/(x·x)`. That coefficient expresses x in units of G; the
+least-squares scale of G onto x -- the one that minimises `||x - aG||` -- is `a = (x·G)/(G·G)`. The old residual was
+therefore not a minimum, which is why it came out *larger* than the unscaled error (5.196% against 4.732%). Corrected:
+
+| run | relRMS | a = (x·G)/(G·G) | residual after scaling |
+|---|---|---|---|
+| `p_hi` only | 4.732% | 0.986298 | 4.530% |
+| hi + lo | 3.383% | 0.996397 | 3.364% |
+
+Two things this settles. First, the optimum rescaling is within 1.4% of 1 and buys 0.02-0.20 points, so the error is
+not a systematic gain: it is distributed across the vocabulary, which is what a per-layer rounding difference
+accumulated over forty layers looks like. Second, the earlier sentence "our logits are 1.2% smaller in norm" had both
+the sign and the interpretation wrong -- `|x|/|G|` is 0.9874 (smaller) but the least-squares scale is 0.986 (x larger
+along G), and the two disagree exactly because most of the error is perpendicular to G. The reported relRMS values
+themselves were always correct; only the scale/residual pair was not.
