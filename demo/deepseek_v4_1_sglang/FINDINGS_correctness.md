@@ -9185,7 +9185,8 @@ that the projection slots cut out. That is the accuracy line's own open item, un
 
 Four 40-layer runs were made inside one hour while a co-tenant held all eight GPUs at 100% (`nvidia-smi`: 100% utilisation,
 56-90 GB resident per card), and the number follows the plan, not the clock: 10.50, 14.05, 10.55, 14.73 ms in the order
-slot-in, slot-out, slot-in, shipped. The two launches of the slot build agree to 0.5%; the two without it agree to 5%.
+slot-in, slot-out, slot-in, shipped. The two launches of the slot build agree to 0.5% (10.50 and 10.55), and the two plans
+that run the experts inside the layer sit together at the far end (14.05 for the plain plan, 14.73 for the shipped one).
 
 What this does not yet have is a mechanism. The MoE's own arithmetic is a rounding error at this shape (6 routed rows), so
 3.5 ms cannot be its compute; the plausible readings are the removal of the node's cross-rank waits from the resident grid,
