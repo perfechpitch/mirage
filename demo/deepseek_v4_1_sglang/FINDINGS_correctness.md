@@ -8846,3 +8846,48 @@ Which sets the ceiling on the 0.5% end-to-end target plainly: the reference is n
 logits, and the distance between two of its launches is the floor any implementation can be measured against. What
 is worth optimizing is the part that is deterministic -- layers 0..7, where the reference agrees with itself to
 0.000e+00 at L0/L1 -- and there this change is 1.5-2.3x closer at every layer.
+
+## 13.aa Acceptance on the patch: graph and PDL intact, the step bit-repeatable, and where L0's last 16% is
+
+The change in 13.z is inside a CUDA-graph-captured megakernel, so it has to be shown not to have cost the capture or the
+dependent-launch dependency, and the replay has to be re-established rather than assumed.
+
+**The launch is unchanged.** `run_e2e40c.sh` (the fixture run) exports `DSV41_E2E_GRAPH=1`, `DSV41_GRAPH_PDL=1` and
+passes `--pdl 0`, so the step is the graph with programmatic dependent launch across the layers. 40 layers at position
+31906: **9.68 ms** (103 tok/s), against 10.10 ms before the patch -- the e4m3 of the new key's RoPE columns costs a
+shuffle and two `cvt` in 8 of `kv_post`'s 64 threads and does not move the step's critical path.
+
+**Replay, bit for bit** (`replay_bits.py`, `e2e40_knew2.HyDrza` vs `e2e40_knew3.XfemHf`, two independent launches):
+
+| | files | identical | differ |
+|---|---|---|---|
+| rows: `logits.bin`, every `*_x_out`, every `*_streams_out` | 1281 | **1281** | 0 |
+| aliased per-rank scratch (`*_part`, `*_buf_*`) | 7448 | **7448** | 0 |
+
+`logits.bin` md5 `ac915be96a8321900c56fc3d7c8b4024` in both. This is stronger than 13.y's replay, which had 360 scratch
+files differing between runs of the same code: with the K row on the reference's grid, the step is bit-repeatable
+including its aliased scratch, so a difference between any two later runs is a real difference and not noise.
+
+**Where L0's last 16% is.** 13.z left `o` at 1.277e-3 against the golden, below the bf16 store floor, and the layer's
+residual stream at 3.275e-3 -- one bf16 ulp of a row whose norm is 4.6. `residual_ulp.py` and `l0_last_bit.py` take that
+apart:
+
+* Our L0 residual is **83.8% bit-identical** to the reference's and averages **0.78 bf16 ulp** over the rest (7.8% at
+  1 ulp, 3.4% at 2, 5.0% at 3 or more). The reference's own row is 100% on the bf16 grid, so this is two roundings of
+  nearly the same pre-value, not a scale error.
+* **The mHC mixing coefficients are bit-identical** to the reference's: our `hc_coef` buffer holds this layer's
+  `ct_post` (4 values) and `ct_comb` (16) and all 20 match the reference's recorded `L00_ct_comb` / `L00_ct_post` to
+  the bit. So the mixing is not where the ulp lives.
+* **The stage stores account for the size of it.** On the reference's *own* `o_rope`, de-rotated in fp64, the
+  reference's stored `o_inv` differs on 12.5% of elements at relRMS 1.402e-3 -- one bf16 store at a stage, at the same
+  scale as L0's whole gap. L0's remaining error is the sum of these stage-level bf16 stores and the fp32 accumulation
+  order under them, not a formula or a coefficient that is wrong.
+* Consequence for the ladder: L1's 4.25 ulp mean and L2's 6.34 are that 16% of L0 amplified through the next layers,
+  which is why no layer past L0 has a single clean cause left to fix.
+
+**The L0/L1 rows were being read wrong, and this corrects it.** `band_layers.py` compares against `L{ll}_st.f32`, and in
+`/tmp/dec_ref2` **`L00_st.f32` and `L00_apost.f32` are the same bytes** (md5 `44a7941ab9dfdf7f12071123765c52ac`), while
+`_mpost` only exists from L02 on. So for L0/L1 that row is the post-attention residual, not the layer's output: the
+3.275e-3 at L0 is entirely the attention sublayer, and an earlier reading of it as an MoE gap (`moe_audit`/`moe_ref`
+against the chain's MoE slots) was comparing the wrong tensors -- `moe_ref.py`'s routed-vs-chain cosine comes out 0.03
+because the chain's `routed_rows` slot is an aliased partial, not the sublayer's y.
