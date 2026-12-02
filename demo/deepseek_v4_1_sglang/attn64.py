@@ -27,7 +27,7 @@ HID, D, RD, HEADS, GROUPS, OL = 5120, 512, 64, 64, 8, 1024
 QL = 1280
 W = 128
 EPS = 1e-20
-PRE, CK = "/tmp/dec_coef8", "/opt/dlami/nvme/saboxu/models/DeepSeek-V4.1-Flash-1017"
+PRE, CK = "/tmp/dec_ref2", "/opt/dlami/nvme/saboxu/models/DeepSeek-V4.1-Flash-1017"
 IDX = json.load(open(os.path.join(CK, "model.safetensors.index.json")))["weight_map"]
 
 
@@ -109,12 +109,15 @@ def main():
     ap.add_argument("--layer", type=int, required=True)
     ap.add_argument("--pos", type=int, default=31906)
     ap.add_argument("--chain", default="/tmp/chain40")
+    ap.add_argument("--run", default="", help="a run dir with all/attn{L}_rank{r}.pt")
     a = ap.parse_args()
     L, pos = a.layer, a.pos
     p = f"layers.{L}.attn."
     G = os.path.join(PRE, "layers", "step1")
-    cf = np.fromfile(os.path.join(a.chain, f"attn{L}_coef.bin"), np.float32).reshape(-1, 32)[0]
-    post, comb = cf[4:8].astype(np.float64), cf[8:24].reshape(4, 4).astype(np.float64)
+    G0 = os.path.join(PRE, "layers", "step1")
+    # the coefficients: the golden's own rows (the chain reproduces them to 1.9e-7; its hc_coef dump is a byte slot)
+    post = np.fromfile(os.path.join(G0, f"L{L:02d}_ct_post.f32"), np.float32).astype(np.float64)
+    comb = np.fromfile(os.path.join(G0, f"L{L:02d}_ct_comb.f32"), np.float32).astype(np.float64).reshape(4, 4)
 
     # ---- the residual this sublayer reads, and the two outputs, all through R' = post y + comb[i][j] R_i
     def resid(name):
@@ -161,6 +164,23 @@ def main():
     e = np.exp(s - m[:, None])
     o = (e @ kv) / (e.sum(1) + np.exp(sink - m))[:, None]
     o = rope(o, pos, inverse=True)
+
+    # whose o is closer to the exact one: SGLang's or the chain's
+    if a.run:
+        g_o = np.concatenate([np.fromfile(os.path.join(PRE, "layers", "step1", "io", f"L{L:02d}_r{r:02d}_o_inv.bin"),
+                                         np.uint16).view(np.float32).astype(np.float64)
+                             for r in range(8)]) if False else None
+        import torch as _T
+        for r in range(8):
+            gr = _T.frombuffer(bytearray(open(os.path.join(PRE, "layers", "step1", "io", f"L{L:02d}_r{r:02d}_o_inv.bin"),
+                                              "rb").read()), dtype=_T.uint16).view(_T.bfloat16).float().numpy().astype(np.float64)
+            d = _T.load(os.path.join(a.run, "all", f"attn{L:02d}_rank{r}.pt"), map_location="cpu")
+            cr = _T.frombuffer(bytearray(d["buf.o_q"].numpy().tobytes()), dtype=_T.bfloat16).float().numpy().astype(np.float64)
+            sl = o[r * 8:(r + 1) * 8].reshape(-1)
+            print("  o rank%d: |fp64-golden| %.3e  |fp64-chain| %.3e  |chain-golden| %.3e   (|fp64| %.4f)"
+                  % (r, np.linalg.norm(sl - gr) / np.linalg.norm(gr),
+                     np.linalg.norm(sl - cr) / np.linalg.norm(cr),
+                     np.linalg.norm(cr - gr) / np.linalg.norm(gr), np.linalg.norm(sl)))
 
     # o -> y: the server feeds bf16 `o` straight into a bf16 wo_a (no act_quant -- see FINDINGS 12.9: the chain's own
     # wo_a_part buffer reproduces this to 2.9e-7, while act_quant(o) is off by 3.5%), then wo_b over the block-diagonal

@@ -76,6 +76,10 @@ def main():
                      max_running_requests=a.batch, cuda_graph_max_bs_decode=a.batch, context_length=ctx,
                      max_total_tokens=ctx * a.batch + 4096, mem_fraction_static=a.mem_fraction,
                      disable_radix_cache=True, disable_cuda_graph=True, log_level="warning",
+                     # the prefill runner captures its own graph, and a capture suppresses every record the
+                     # dump makes: with it on, the layer rows and the logits were never written.
+                     disable_prefill_cuda_graph=True,
+                     cuda_graph_backend_prefill=os.environ.get("DSV41_PREFILL_GRAPH", "disabled"),
                      watchdog_timeout=a.watchdog, **extra)
     t0 = time.perf_counter()
     # the same prompt `batch` times: identical rows keep the check honest (every row

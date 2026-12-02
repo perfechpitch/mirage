@@ -7635,4 +7635,704 @@ The 40-layer run (`runs/balanced_ep_40l.MnDseY/run.log`, 4 warmups, 16 replays, 
 
 Matched correctness-only captures (`runs/tp8_correctness_40l.6Hhgqb` and `runs/balanced_ep_correctness_40l.fwq4Fv`, post-graph `final.pt` plus `tp8_chain_31906` / `balanced_ep_chain_31906`): both use token 5, position 31906, deterministic synthetic KV, and Hop A. Relative RMS is `||EP2 - TP8||_2 / ||TP8||_2` over each output. L0 attention `x_out` matches exactly, L0 MoE is 0.001063, and L1 attention rises to 0.05309. L39 MoE `x_out` is 1.31684; final logits are 1.34474 and the greedy IDs differ (TP8 55647; EP2 107484). **This arm fails end-to-end parity on the timing fixture and stays default-off.** The first large increase is between L0 MoE and L1 attention. This synthetic fixture has Engram disabled (`EG_ON` requires a prefill dump).
 
-Matched L1 input probe (`runs/balanced_ep_pin_l1_4l.bvVNsl`, 4-layer graph): `DSV41_E2E_PIN_LAYER=1` and `DSV41_E2E_PIN_CHAIN=.../runs/tp8_chain_31906` replace L1's x and residual with the saved TP8 L0 MoE outputs. L0 MoE retains its 0.001063 relative RMS difference. With the pinned inputs, L1 attention `x_out` and `streams_out` both match TP8 bit-for-bit, and the L1 MoE `x_out` difference is 0.00003424. Once the unpinned chain resumes, L2 attention reaches 0.01258. This isolates the L1 jump to sensitivity to the incoming MoE state on this fixture; it does not explain which TP4 arithmetic or reduction step first changes that state.
+Matched L1 input probe (`runs/balanced_ep_pin_l1_4l.bvVNsl`, 4-layer graph): `DSV41_E2E_PIN_LAYER=1` and `DSV41_E2E_PIN_CHAIN=.../runs/tp8_chain_31906` replace L1's x and residual with the saved TP8 L0 MoE outputs. L0 MoE retains its 0.001063 relative RMS difference. With the pinned inputs, L1 attention `x_out` and `streams_out` both match TP8 bit-for-bit, and the L1 MoE `x_out` difference is 0.00003424. Once the unpinned chain resumes, L2 attention reaches 0.01258. On this fixture, the L1 jump follows the change in its incoming MoE state. The L0 rank dumps below locate the first material difference.
+
+L0 per-rank dump (`DSV41_E2E_DUMP_MOE0=1`, `runs/moe0_tp8_2l.ySBank` and `runs/moe0_ep2_2l.zmw2wh`): all 16 router records match, shared down partials match per rank, and every non-owned EP2 row is zero. The six routed expert outputs summed over ranks differ by at most 3.74e-8 relative RMS. Reconstructing `sum_store` on CPU (six routed rows in order, then shared down, all FP32) followed by cross-rank reduction gives 5.50e-8 relative RMS before mailbox quantization. With the runtime's per-rank BF16 cast and final BF16 cast, the relative RMS is 2.85e-3, affecting 2449/5120 channels. Keeping the reconstructed mailbox partials FP32 and casting only after the rank-ordered FP32 sum makes all 5120 final BF16 channels identical between the two layouts for L0. This offline reconstruction compares the two layouts at the same FP32 mailbox precision. Changing the mailbox precision also changes the TP8 numerical reference.
+
+GPU follow-up: `DSV41_MOE_FP32_MAILBOX=1` leaves the attention exchange unchanged and uses FP32 for MoE rank partials until the existing post-reduction BF16 cast. Run `DSV41_MOE_FP32_MAILBOX=1 HOP_EXTRA_FLAGS=-DDSV41_MOE_BALANCED_EP=1 MIRAGE_STATIC_BUILD_CACHE=$PWD/static_cache_fp32_ep2 bash run_balanced_ep.sh --dump <dump-dir>` from the launcher directory. The two-layer smoke captured and replayed successfully. The 40-layer single-graph run (`runs/fp32_ep2_40l.jyLKjm`) measured 3460.8 us median (p10 3454.1, p90 3482.8), 51.8 us faster than the recorded 3512.6 us Hop A TP8 arm and 49.9 us slower than BF16 EP2. Post-graph outputs (`runs/fp32_ep2_dump_40l.w9N6uh`) against the recorded BF16 TP8 output at the same token and position: L0 attention is exact, L0 MoE relative RMS 0.000989, L1 attention 0.03761, L39 MoE 1.34636, and logits 1.36504 (greedy 114391 vs 55647). This run used an explicit opt-in; the current default policy is recorded below. Matched-precision follow-up (`runs/fp32_tp8_40l.48D1tp`, `runs/fp32_tp8_dump_40l.nt8RBJ`): with FP32 mailboxes on both sides, all 161 post-graph binary outputs (40 layers × attention/MoE × x_out/streams_out, plus logits) were byte-identical; greedy is 114391 in both runs. On this fixture, switching the mailbox precision changes the old TP8 reference's result; switching expert layout at fixed FP32 precision does not. The TP8+FP32 run used one timed replay (3661.5 us) for diagnostics, not a stable timing control.
+
+Default policy: B=1, world 8, FUSE+GRAPH with in-kernel MoE post now selects TP4 × EP2 and FP32 MoE mailboxes by default in `e2e_decode.py`. To reproduce the original TP8/BF16 control, use `HOP_EXTRA_FLAGS=-DDSV41_MOE_BALANCED_EP=0 DSV41_MOE_FP32_MAILBOX=0` with the launcher. Standalone MoE and the SGLang hook keep their previous defaults.
+
+### 12.62.114 In-FUSE 64-key window split
+
+`DSV41_SA_WINDOW64=1` changes only B=1, 8-local-head window-only layers: two CTAs each process 64 of the 128 keys, with the existing split partial exchange, sink, inverse RoPE, and output quantization. `wo_a` and the compressed-layer task grids are unchanged. This tests Mega's 64-key work granularity inside FUSE with global scratch. The cluster shared-memory variant is measured separately below.
+
+Reproduce with `DSV41_SA_WINDOW64=1 HOP_EXTRA_FLAGS=-DDSV41_MOE_BALANCED_EP=0 DSV41_MOE_FP32_MAILBOX=0 LAYERS=40 REPS=16 MIRAGE_STATIC_BUILD_CACHE=$PWD/static_cache_window64_v3 bash run_balanced_ep.sh --dump <dump-dir>`. `runs/window64_40l.aGXBtw` captured one graph over all 40 layers at token 5 / position 31906. Median was 3518.8 us (p10 3512.0, p90 3541.6), +6.2 us versus recorded Hop A TP8 (3512.6 us). All 160 attention/MoE x_out and streams_out artifacts and the final logits were byte-identical to the recorded TP8 reference; greedy 55647. This implementation remains opt-in: 64-key window splitting with the global exchange did not show an end-to-end gain.
+
+Cluster follow-up: add `DSV41_SA_WINDOW64_CLUSTER=1` alongside `DSV41_SA_WINDOW64=1`, keeping the default TP4 × EP2 + FP32 mailbox. The two window CTAs exchange softmax statistics and output partials in distributed shared memory; the output epilogue and projection stay unchanged. `runs/window_cluster_40l.LkMF0y` measured 3465.0 us (p10 3449.8, p90 3476.5) for 16 replays, versus the recorded 3460.8 us FP32 EP2 reference. All 161 post-graph outputs, including logits, matched `runs/fp32_ep2_dump_40l.w9N6uh` byte for byte. Only L0–L1 use window-only attention on this fixture. This result supports keeping the window cluster path opt-in; it does not measure compressed-layer splitting or fused `wo_a`.
+
+### 12.62.114 In-FUSE 64-key split for window-only attention
+
+`DSV41_SA_WINDOW64=1` changes the B=1, eight-local-head window-only grid from `(1,1,1)` to `(1,1,2)`. Each CTA computes QK and PV for one 64-key half, then uses the existing split-attention global scratch to merge in key order and produce the quantized input to the existing in-FUSE `wo_a`. The older half does not wait for the newest KV write. Compressed layers keep their existing grids and arithmetic. This isolates Mega's 64-key work partition while retaining Mirage's merge transport and projection; it does not include Mega's cluster merge or fused projection.
+
+Four-layer GPU smoke (`runs/window64_4l.SvQpIo`) captured one graph over layers 0–3 and matched the saved TP8 `x_out` exactly for both sublayers at all four layers. The initial compile failure was a declaration-order issue; the subsequent illegal address came from invoking compressed-cache staging for the second window split. The tested implementation guards compressed staging with `NC > 0`. To reproduce the 40L arm, run `DSV41_SA_WINDOW64=1 LAYERS=40 REPS=16 MIRAGE_STATIC_BUILD_CACHE=$PWD/static_cache_window64_v3 bash run_balanced_ep.sh --dump <dump-dir>` from the launcher directory with BF16 MoE mailboxes and TP8 routed experts.
+
+### 12.62.115 In-FUSE compressed split-local softmax
+
+`DSV41_SA_LOCAL_SOFTMAX=1` selects split-local softmax in the concurrent compressed-attention branch for B=1 and eight local heads. Each CTA computes its two 64-key tiles' PV with a local running maximum. The output merge rescales the CTA numerators and denominators to the running global maximum and then applies the sink and existing inverse-RoPE/output epilogue. This removes the earlier-split maximum wait before PV. The CTA grid, global partial scratch, and `wo_a` are unchanged.
+
+On idle 8×B300, reproduce from the launcher directory with `DSV41_SA_LOCAL_SOFTMAX=1 LAYERS=40 REPS=60 RUN_PREFIX=sa_local MIRAGE_STATIC_BUILD_CACHE=$PWD/static_cache_sa_local bash run_balanced_ep.sh --dump <dump-dir>`. `runs/sa_local_40l.ZRqPjE/run.log` captured one graph across all 40 layers at position 31906 and measured 3460.3 us median (p10 3453.6, p90 3490.2). Recorded TP4 × EP2 + FP32 mailbox control `runs/fp32_ep2_40l.jyLKjm/run.log`: 3460.8 us median (p10 3454.1, p90 3482.8). The 0.5 us median difference is within observed replay spread, so the flag remains opt-in. The 160 post-graph attention/MoE `x_out` and `streams_out` tensors and final `logits.bin` in `runs/sa_local_dump_40l.I8adfy` are byte-identical to `runs/fp32_ep2_dump_40l.w9N6uh`; both greedy IDs are 114391. This parity applies to the tested fixture. The wall-clock result covers split-local softmax with the existing global merge; it does not measure a distributed shared-memory compressed merge or fused `wo_a`.
+
+### 12.62.116 In-FUSE 64-key compressed tiles with global merge
+
+`DSV41_SA_COMPRESSED64=1` keeps one 128-key window CTA and runs one independent CTA per 64 compressed keys (nine CTAs total for 512 compressed keys, versus five for 128-key tiles). Each compressed CTA stages/dequantizes only its own keys, computes QK/softmax/PV, and participates in split-local global-scratch merge. The projection remains the existing separate in-FUSE `wo_a` task.
+
+Reproduce on idle 8×B300 with `DSV41_SA_COMPRESSED64=1 LAYERS=40 REPS=60 RUN_PREFIX=sa_c64 MIRAGE_STATIC_BUILD_CACHE=$PWD/static_cache_sa_c64 bash run_balanced_ep.sh --dump <dump-dir>`. `runs/sa_c64_40l.u5wmuZ/run.log`: one graph over 40 layers at position 31906, 4110.9 us median (p10 4102.4, p90 4133.7), +650.1 us (+18.8%) versus the recorded 3460.8 us TP4 × EP2 + FP32 mailbox control. All 161 post-graph outputs in `runs/sa_c64_dump_40l.biL4AT` match the saved control byte for byte, including greedy ID 114391. The arm stays opt-in. This measures the larger CTA grid together with its global merge fan-out; it does not isolate the cost of the merge or test Mega's cluster transport.
+
+### 12.62.117 Compact compressed-attention partials at the original tile size
+
+`DSV41_SA_COMPACT_PARTIALS=1` keeps the original 128-key tile, CTA grid, and softmax arithmetic. It packs global output partials to the eight live heads on TP8, halving the numerator scratch allocation (softmax metadata retains its 16-row layout). The same transport and downstream `wo_a` remain in use.
+
+Reproduce with `DSV41_SA_COMPACT_PARTIALS=1 LAYERS=40 REPS=60 RUN_PREFIX=sa_compact MIRAGE_STATIC_BUILD_CACHE=$PWD/static_cache_sa_compact bash run_balanced_ep.sh --dump <dump-dir>`. `runs/sa_compact_40l.g8oEmx/run.log`: 3465.4 us median (p10 3456.9, p90 3481.8) at position 31906 with one graph over the 40 layers. The saved control is 3460.8 us; the 4.6 us difference is within replay spread. All 161 outputs in `runs/sa_compact_dump_40l.bXVqGc` match the saved FP32 EP2 control byte-for-byte, greedy 114391. Keep opt-in. This experiment reduces global partial bytes at constant grid size; it leaves the cross-CTA synchronization and global polling in place.
+
+### 12.62.118 Stage-ready handoff from sparse attention to `wo_a`
+
+`DSV41_SA_WOA_STAGE_READY=1` makes each compressed-attention CTA signal readiness for its output share. The in-FUSE `wo_a` loader waits only for the share or shares that cover each 256-column activation stage. The schedule, intermediate layout, and GEMM arithmetic are unchanged.
+
+Reproduce with `DSV41_SA_WOA_STAGE_READY=1 LAYERS=40 REPS=60 RUN_PREFIX=sa_woa_stage MIRAGE_STATIC_BUILD_CACHE=$PWD/static_cache_sa_woa_stage bash run_balanced_ep.sh --dump <dump-dir>`. `runs/sa_woa_stage_40l.Pb6En7/run.log`: 3475.9 us median (p10 3464.6, p90 3491.2), +15.1 us versus the recorded 3460.8 us default. All 161 artifacts in `runs/sa_woa_stage_dump_40l.rGto6Z` match the saved control byte-for-byte, greedy 114391. Keep opt-in. This arm measures readiness granularity, with no change to the GEMM body or the global activation handoff.
+
+### 12.62.119 In-FUSE warp MXFP8 `wo_b`
+
+`DSV41_WO_B_WARP_MXFP8=1` uses Mega-style fragment-packed weights and warp-level FP8 MMA for the B=1 TP8 output projection. It preserves Mirage's two split-K tasks per output tile and its direct multicast mailbox. The candidate reads a separate `act_quant` node's output; the default compressed-attention path quantizes inside `wo_b`.
+
+Reproduce with `DSV41_WO_B_WARP_MXFP8=1 LAYERS=40 REPS=60 RUN_PREFIX=wo_b_warp_mxfp8 MIRAGE_STATIC_BUILD_CACHE=$PWD/static_cache_wo_b_warp_mxfp8 bash run_balanced_ep.sh`. At position 31906, `runs/wo_b_warp_mxfp8_40l.kE1dJh/run.log` reports 3511.2 us median (p10 3501.9, p90 3529.8), +50.4 us (+1.46%) versus the recorded 3460.8 us default. All attention and MoE `x_out` tensors and final logits passed the finite check; no layer dumps or parity comparison. Keep opt-in. This delta covers both the MMA replacement and the activation handoff.
+
+### 12.62.120 FlashMLA + BF16 einsum with live compressed KV
+
+`DSV41_SA_FLASHMLA_EINSUM=1` selects the stock SGLang TP8 sequence documented by Mega: FlashMLA, inverse RoPE, BF16 einsum, MXFP8 quantization and `wo_b`. The Mirage bridge gathers live compressed rows with the layer's selected indices and page table, and converts the selected FP4 rows to FlashMLA's FP8 KV format on every replay. SWA-only layers read the window alone.
+
+On 8xB300 at position 31906, `runs/flashmla_einsum_40l.YNQYSD/run.log` reports 8024.6 us median (p10 8006.5, p90 8052.8), with all 40 attention and 40 MoE outputs and final logits finite. No activation dumps or parity comparison. The run used B=1 attention TP8, balanced MoE EP, `DSV41_E2E_FUSE=0 DSV41_E2E_GRAPH=1 DSV41_WO_A_BF16=1 DSV41_WO_B_POST=1`, and `--layers 40 --reps 60 --warmup 4 --pdl 1 --flush-l2-mb 0`. The candidate is +4563.8 us versus the recorded 3460.8 us FUSE+GRAPH default. This is an integration comparison: TPOT includes the cache conversion and extra graph nodes, and does not isolate FlashMLA or einsum. Keep opt-in.
+
+### 12.62.121 Native BF16 `wo_a` in FUSE+GRAPH
+
+Run only the BF16 candidate: `DSV41_WO_A_BF16=1 LAYERS=40 REPS=60 RUN_PREFIX=wo_a_bf16_current bash run_balanced_ep.sh`. This keeps native Mirage attention and compressed KV, with FP32 MoE mailbox and balanced routed TP4×EP2. At position 31906 on idle 8×B300, `runs/wo_a_bf16_current_40l.eBby3u/run.log` reports **3484.8 us** median (p10 3479.0, p90 3506.0), +24.0 us (+0.69%) vs the recorded 3460.8 us default. All 40 attention and 40 MoE `x_out` tensors and logits were finite, with no dumps. This measures the existing BF16 GEMM path, not Mega's inverse-RoPE + GEMM + MXFP8 fusion. Keep opt-in.
+
+The attention shard shapes match Mega TP8 (8 heads, 1 output group per rank, `wo_b` local K=1024). The benchmark's routed path matches Mega's optional balanced placement: both groups store all 384 experts with local intermediate 2304/4, and alternate top-6 route slots at runtime. The shared expert is independently TP8 in both paths (2304/8 = 288 intermediate per rank; Mega's `test_deepseek_v41_moe_ep.py` checks gate/up N=576). Mega's default EP2 places only 192 routed experts per group. Disabling balanced EP in this Mirage loader instead returns routed TP8 over all 384 experts; that flag alone does not select Mega's fixed 192/192 placement.
+
+### 12.62.122 FlashMLA with Mega's original fused `wo_a_g1`
+
+The existing `DSV41_SA_FLASHMLA=1` graph splice now binds the live compressed KV bridge for Mega's `fused_rope_wo_a` as well as for the stock einsum arm. The original Mega kernel uses the same TP8 BF16 `wo_a` shard, runs inverse RoPE + projection + MXFP8 quantization locally, and passes its output to the same MXFP8 `wo_b`. The graph still includes FlashMLA's FP4→FP8 KV bridge and a copy of the eight live heads. Graph PDL is off.
+
+From the launcher directory: `DSV41_E2E_FUSE=0 DSV41_SA_FLASHMLA=1 DSV41_WO_A_BF16=1 DSV41_WO_B_POST=1 HOP_EXTRA_FLAGS=-DDSV41_MOE_BALANCED_EP=1 LAYERS=40 REPS=60 RUN_PREFIX=flashmla_mega_woa bash run_balanced_ep.sh`. On idle 8×B300, `runs/flashmla_mega_woa_40l.R9EYhu/run.log` captured one graph over 40 layers at position 31906 and measured **7955.6 us** median (p10 7940.2, p90 7977.6); all 40 attention outputs, 40 MoE outputs, and logits were finite. This is 69.0 us (0.86%) faster than the recorded 8024.6 us einsum splice and 4494.8 us slower than the recorded 3460.8 us FUSE+GRAPH path. The 69.0 us is the end-to-end difference between the two splice variants, including the fused variant's copy. It is not the isolated `wo_a_g1` timing or a bound on in-FUSE performance.
+
+### 12.62.123 Mega `swapab_h8` + `wo_a_g1` graph splice
+
+Reproduce with the §12.62.122 command, replacing `DSV41_SA_FLASHMLA=1` with `DSV41_SA_MEGA_SWAPAB=1` and using `RUN_PREFIX=mega_swapab_woa`. This selects the original Mega swap-AB kernel (cluster merge where eligible), feeds its eight local heads directly to the original `wo_a_g1`, and preserves the TP8 weight shards and MXFP8 `wo_b`. The timed graph converts both Mirage's window KV and its selected compressed KV to Mega's 584-byte paged format on every replay.
+
+`runs/mega_swapab_woa_40l.7bfxiQ/run.log` captured one graph over 40 layers on 8×B300 (position 31906); median **9302.0 us** (p10 9287.0, p90 9318.2), with all attention and MoE `x_out` tensors and final logits finite. This is +1346.4 us versus the FlashMLA + `wo_a_g1` splice and +5841.2 us versus the native FUSE+GRAPH baseline. The result measures the external splice with both KV layout conversions and does not isolate swap-AB or bound a path that writes native KV at its source.
+
+### 12.62.124 Mega swap-AB with native V4 KV writers
+
+Reproduce §12.62.123 with `DSV41_SA_MEGA_NATIVE_KV=1`, `RUN_PREFIX=mega_native_kv`, and `REPS=60`. Mirage's SWA and compressed KV writers emit V4 pages directly (128 rows of 576 data bytes, then 128 rows of 8 scale bytes). Mega reads these buffers and the live compressed top-k indices directly. Legacy historical KV is converted once at initialization; this run used the fixed-position synthetic KV fixture.
+
+`runs/mega_native_kv_40l.ztuFJS/run.log`: 40 layers, B=1 TP8, 8×B300, position 31906, FUSE=0 + GRAPH=1. Median **4670.3 us** (p10 4652.4, p90 4694.8). All 40 attention outputs, 40 MoE outputs and final logits were finite. This is **4631.7 us faster** than the recorded 9302.0 us repacking splice, and 1209.5 us slower than the recorded 3460.8 us FUSE+GRAPH baseline. The first delta covers the native-KV path as a whole, including the change in live KV quantization, rather than an isolated timing of the repacker. The remaining gap motivates measuring the native layout inside Mirage's persistent graph.
+
+### 12.62.125 Mirage persistent attention reads V4 KV directly
+
+On idle 8×B300, run `DSV41_E2E_FUSE=1 DSV41_SA_MEGA_NATIVE_KV=1 HOP_EXTRA_FLAGS=-DDSV41_MOE_BALANCED_EP=1 LAYERS=40 REPS=60 RUN_PREFIX=fuse_mega_v4_kv MIRAGE_STATIC_BUILD_CACHE=$PWD/static_cache_fuse_mega_v4_kv bash run_balanced_ep.sh` from the benchmark root. The existing Mirage attention MMA and projection pipeline consume V4 pages in place: the reader expands the 448 E4M3 dimensions into BF16 in its K tile and loads the 64 BF16 RoPE dimensions as stored. The legacy cache layout remains the default.
+
+`runs/fuse_mega_v4_kv_40l.NgFmXM/run.log`: B=1 TP8, FUSE+GRAPH, position 31906, median **3749.5 us** (p10 3744.2, p90 3767.2). All 40 attention and 40 MoE `x_out` tensors and final logits were finite. This arm is **288.7 us slower (+8.34%)** than the recorded 3460.8 us FUSE+GRAPH baseline, and 920.8 us faster than the 4670.3 us external native-KV splice. This tests the V4 layout with Mirage's current reader/MMA; it does not measure Mega's swap-AB attention inside the persistent kernel.
+
+### 12.62.126 Mirage `wo_a` with a direct MXFP8 epilogue
+
+On idle 8×B300, run `DSV41_E2E_FUSE=1 DSV41_WO_A_BF16=1 DSV41_WO_A_MX_EPILOGUE=1 HOP_EXTRA_FLAGS=-DDSV41_MOE_BALANCED_EP=1 LAYERS=40 REPS=60 RUN_PREFIX=fuse_wo_a_mx_epilogue MIRAGE_STATIC_BUILD_CACHE=$PWD/static_cache_fuse_wo_a_mx_epilogue bash run_balanced_ep.sh` from the benchmark root. The final split-K contributor reduces the FP32 partials and emits MXFP8 directly for `wo_b`. This arm uses the default Mirage KV layout and keeps inverse RoPE in the existing attention path.
+
+`runs/fuse_wo_a_mx_epilogue_40l.w0SRNC/run.log`: B=1 TP8, FUSE+GRAPH, position 31906, median **3490.3 us** (p10 3481.2, p90 3502.3). All 40 attention and 40 MoE `x_out` tensors and final logits were finite. The median is **29.5 us higher (+0.85%)** than the recorded 3460.8 us baseline. This is the end-to-end result for the BF16 `wo_a` plus direct MXFP8 configuration; it does not isolate the epilogue's latency.
+
+### 12.62.127 Persistent swap-AB QK on native V4 KV
+
+On idle 8×B300, run `DSV41_E2E_FUSE=1 DSV41_SA_MEGA_NATIVE_KV=1 HOP_EXTRA_FLAGS="-DDSV41_MOE_BALANCED_EP=1 -DDSV41_SA_V4_SWAPAB_QK=1" LAYERS=40 REPS=60 RUN_PREFIX=fuse_v4_swapab_qk MIRAGE_STATIC_BUILD_CACHE=$PWD/static_cache_fuse_v4_swapab_qk bash run_balanced_ep.sh` from the benchmark root. The experimental QK path stages the decoded V4 KV rows and Q into 128-byte swizzled shared-memory bands and issues BF16 `tcgen05` with KV as A. Each 64-channel band reuses the same scratch and waits for MMA completion before the next band. The score tile returns through Mirage's existing softmax scratch, PV, and output path. Cluster merge and Mega's fused projection remain separate work.
+
+`runs/fuse_v4_swapab_qk_40l.30Jjfw/run.log`: B=1 TP8, FUSE+GRAPH, position 31906, median **4098.9 us** (p10 4095.1, p90 4119.6). All 40 attention and 40 MoE `x_out` tensors and final logits were finite; one CUDA graph covered layers 0–39. This arm is **638.1 us higher (+18.44%)** than the recorded 3460.8 us baseline and **349.4 us higher** than the recorded 3749.5 us native-V4 arm. The measurement covers the band-staged QK implementation.
+
+### 12.62.128 Whole-tile persistent swap-AB QK on native V4 KV
+
+From the benchmark root on idle 8×B300, run `DSV41_E2E_FUSE=1 DSV41_SA_MEGA_NATIVE_KV=1 HOP_EXTRA_FLAGS="-DDSV41_MOE_BALANCED_EP=1 -DDSV41_SA_V4_SWAPAB_TILE=1" LAYERS=40 REPS=60 RUN_PREFIX=fuse_v4_swapab_tile MIRAGE_STATIC_BUILD_CACHE=$PWD/static_cache_fuse_v4_swapab_tile bash run_balanced_ep.sh`. The CTA dequantizes the V4 page rows into the full swizzled KV tile and issues all 32 QK MMAs before one completion wait. Mirage's existing softmax and warp-MMA PV reuse that tile; Mega's compensated tensor-core PV and cluster merge are not part of this arm.
+
+`runs/fuse_v4_swapab_tile_40l.RZRYGf/run.log`: B=1 TP8, FUSE+GRAPH, position 31906, median **3666.3 us** (p10 3660.1, p90 3684.0). All 40 attention and 40 MoE `x_out` tensors and final logits were finite. The median is 432.6 us lower than band-staged QK, 83.2 us lower than Mirage's original V4 reader/MMA, and 205.5 us higher than the recorded 3460.8 us baseline.
+
+### 12.62.129 Compensated tensor-core PV in persistent swap-AB
+
+From the benchmark root on idle 8×B300, run `DSV41_E2E_FUSE=1 DSV41_SA_MEGA_NATIVE_KV=1 HOP_EXTRA_FLAGS="-DDSV41_MOE_BALANCED_EP=1 -DDSV41_SA_V4_SWAPAB_TILE=1 -DDSV41_SA_V4_SWAPAB_PV=1" LAYERS=40 REPS=60 RUN_PREFIX=fuse_v4_swapab_pv MIRAGE_STATIC_BUILD_CACHE=$PWD/static_cache_fuse_v4_swapab_pv bash run_balanced_ep.sh`. PV reuses the swizzled V4 KV tile as an MN-major operand. Two BF16 probability planes carry the rounded probabilities and their residuals. PV computes both 64-key blocks in TMEM, then stages the results through shared memory for Mirage's existing running-softmax accumulator and split merge.
+
+`runs/fuse_v4_swapab_pv_40l.Rf7qx9/run.log`: B=1 TP8, FUSE+GRAPH, position 31906, median **3736.9 us** (p10 3727.0, p90 3752.1). All 40 attention and 40 MoE `x_out` tensors and final logits were finite. The median is 70.6 us higher than whole-tile QK with warp-MMA PV and 276.1 us higher than the recorded baseline. The next design uses tile-local softmax and narrow cluster combine to consume the compensated PV tile in its native orientation.
+
+### 12.62.130 Tile-local softmax and direct TMEM PV output
+
+From the benchmark root on idle 8×B300, run `DSV41_E2E_FUSE=1 DSV41_SA_MEGA_NATIVE_KV=1 DSV41_SA_LOCAL_SOFTMAX=1 HOP_EXTRA_FLAGS="-DDSV41_MOE_BALANCED_EP=1 -DDSV41_SA_V4_SWAPAB_TILE=1 -DDSV41_SA_V4_SWAPAB_PV=1 -DDSV41_SA_V4_TILE_SOFTMAX=1" LAYERS=40 REPS=60 RUN_PREFIX=fuse_v4_tile_softmax MIRAGE_STATIC_BUILD_CACHE=$PWD/static_cache_fuse_v4_tile_softmax bash run_balanced_ep.sh`. The two 64-key blocks share one tile max. Compensated PV accumulates both blocks into one TMEM result and writes directly to the existing output scratch, bypassing the warp accumulator conversion. Compressed layers still use Mirage's existing split exchange and merge.
+
+`runs/fuse_v4_tile_softmax_40l.mqRfOT/run.log`: B=1 TP8, FUSE+GRAPH, position 31906, median **3587.0 us** (p10 3581.2, p90 3604.5). All 40 attention and 40 MoE `x_out` tensors and final logits were finite. The median is 149.9 us lower than §12.62.129 and 126.2 us higher than the recorded 3460.8 us baseline.
+
+### 12.62.131 Window tile-local softmax with DSM cluster merge
+
+From the benchmark root on idle 8×B300, run `DSV41_E2E_FUSE=1 DSV41_SA_MEGA_NATIVE_KV=1 DSV41_SA_LOCAL_SOFTMAX=1 DSV41_SA_WINDOW64=1 DSV41_SA_WINDOW64_CLUSTER=1 HOP_EXTRA_FLAGS="-DDSV41_MOE_BALANCED_EP=1 -DDSV41_SA_V4_SWAPAB_TILE=1 -DDSV41_SA_V4_SWAPAB_PV=1 -DDSV41_SA_V4_TILE_SOFTMAX=1" LAYERS=40 REPS=60 RUN_PREFIX=fuse_v4_window_cluster MIRAGE_STATIC_BUILD_CACHE=$PWD/static_cache_fuse_v4_window_cluster bash run_balanced_ep.sh`. The two SWA CTAs compute independent tile maxima, sums and compensated PV. They exchange those results in distributed shared memory, rescale both contributions to a common max, and add the sink once. Compressed layers retain their existing split merge.
+
+`runs/fuse_v4_window_cluster_40l.cEXmV3/run.log`: two-CTA cluster launch confirmed, B=1 TP8, FUSE+GRAPH, position 31906, median **3580.8 us** (p10 3573.2, p90 3602.6). All 40 attention and 40 MoE outputs and final logits were finite. The median is 6.2 us lower than §12.62.130 (the percentile ranges overlap) and 120.0 us higher than the recorded baseline.
+
+### 12.62.132 Inverse RoPE fused into persistent `wo_a` staging and MXFP8 output
+
+From the benchmark root on idle 8×B300, run `DSV41_E2E_FUSE=1 DSV41_SA_MEGA_NATIVE_KV=1 DSV41_SA_LOCAL_SOFTMAX=1 DSV41_SA_WINDOW64=1 DSV41_SA_WINDOW64_CLUSTER=1 DSV41_WOA_INVERSE_ROPE=1 DSV41_WO_A_BF16=1 DSV41_WO_A_MX_EPILOGUE=1 HOP_EXTRA_FLAGS="-DDSV41_MOE_BALANCED_EP=1 -DDSV41_SA_V4_SWAPAB_TILE=1 -DDSV41_SA_V4_SWAPAB_PV=1 -DDSV41_SA_V4_TILE_SOFTMAX=1 -DDSV41_WOA_INVERSE_ROPE=1" LAYERS=40 REPS=60 RUN_PREFIX=fuse_v4_rope_woa_mx MIRAGE_STATIC_BUILD_CACHE=$PWD/static_cache_fuse_v4_rope_woa_mx bash run_balanced_ep.sh`. Attention emits normalized unrotated BF16. The `wo_a` CTAs poll their input slices, apply inverse RoPE while staging, and emit MXFP8 for the existing `wo_b` consumer after split-K reduction. This arm uses Mirage's polling, BF16 GEMM and split-K epilogue; Mega's clustered `wo_a` reduction is a separate port.
+
+`runs/fuse_v4_rope_woa_mx_40l.UGYcoJ/run.log`: B=1 TP8, FUSE+GRAPH, position 31906, median **4191.2 us** (p10 4183.9, p90 4206.3). All 40 attention and 40 MoE `x_out` tensors and final logits were finite. The median is 610.4 us higher than §12.62.131 and 730.4 us higher than the recorded baseline. This comparison covers the combined change in weight dtype, staging, split-K, and output epilogue.
+
+### 12.62.133 Counter-based attention → `wo_a` → `wo_b` handoff
+
+Attention publishes one completion counter per normalized, unrotated BF16 output share. A `wo_a` CTA preloads weights, waits on the shares covering its K slice, and reads that slice once while applying inverse RoPE. The last split-K contributor publishes each 128-column MXFP8 tile's codes and scales. The `wo_b` TMA loader waits for the two tiles used by each stage and keeps the existing TP8 output mailbox. This arm retains Mirage's global split-K sum and balanced MoE path; Mega's native DSM projection reduction is still separate.
+
+From the benchmark root, run `DSV41_E2E_FUSE=1 DSV41_SA_MEGA_NATIVE_KV=1 DSV41_SA_LOCAL_SOFTMAX=1 DSV41_SA_WINDOW64=1 DSV41_SA_WINDOW64_CLUSTER=1 DSV41_WOA_INVERSE_ROPE=1 DSV41_WOA_SHARE_READY=1 DSV41_WOB_STAGE_READY=1 DSV41_WO_A_BF16=1 DSV41_WO_A_MX_EPILOGUE=1 HOP_EXTRA_FLAGS="-DDSV41_MOE_BALANCED_EP=1 -DDSV41_SA_V4_SWAPAB_TILE=1 -DDSV41_SA_V4_SWAPAB_PV=1 -DDSV41_SA_V4_TILE_SOFTMAX=1 -DDSV41_WOA_INVERSE_ROPE=1" LAYERS=40 REPS=60 RUN_PREFIX=fuse_v4_wo_ready MIRAGE_STATIC_BUILD_CACHE=$PWD/static_cache_fuse_v4_wo_ready bash run_balanced_ep.sh`.
+
+`runs/fuse_v4_wo_ready_40l.f6ofoj/run.log`: idle 8×B300, 40 layers, B=1 TP8 FUSE+GRAPH, position 31906. Median **4318.9 µs** (p10 4307.6, p90 4330.1), 232 tok/s. All 40 attention and 40 MoE `x_out` tensors and final logits were finite. This arm was 127.7 µs slower than §12.62.132 and 858.1 µs slower than the recorded 3460.8 µs baseline, which was not rerun. The measurement covers both counter-based handoffs together. Keep this arm opt-in and prioritize the native cluster-reduced `wo_a` port.
+
+### 12.62.134 In-FUSE clustered `wo_a` and warp MXFP8 `wo_b` integration
+
+`DSV41_MEGA_FUSE_CHAIN=1` selects V4 swap-AB attention, TMA staging of the unrotated BF16 attention output, and an eight-CTA split-K `wo_a` cluster. Each projection CTA owns one head and rotates the final 64 channels in shared memory. The cluster reduces the eight FP32 partials in split order and publishes one MXFP8 tile at a time. Warp MMA `wo_b` consumes those tiles and publishes to the TP8 attention mailbox. The fused mHC post feeds the balanced TP4×EP2 Mirage MoE via its existing graph edges and FP32 output mailbox. Each `wo_b` cluster handles four output tiles, with two K splits per tile. The second split reads the first partial via DSM and publishes BF16 vectors directly to the TP8 mailbox. Attention mHC reduces the four RMSNorm sums through DSM in the same 8-CTA launch: four ranks own output columns and four join the barriers. The fused MoE keeps its FP32 transport. Window attention uses its global-memory merge in this launch.
+
+Build-only run `runs/fuse_mega_chain_build_40l.rTQF6U/run.log`: CUDA reported 15 resident eight-CTA clusters for the first attention kernel on each B300. The residency guard rejected the 144-list plan (18 clusters) before decode. The revised build uses 120 lists via `STATIC_FREE_SMS_ATTN=28 STATIC_FREE_SMS_MOE=28`.
+
+Candidate reproduction from `/opt/dlami/nvme/saboxu`: `STATIC_FREE_SMS_ATTN=28 STATIC_FREE_SMS_MOE=28 DSV41_E2E_FUSE=1 DSV41_SA_MEGA_NATIVE_KV=1 DSV41_MEGA_FUSE_CHAIN=1 LAYERS=40 REPS=60 RUN_PREFIX=fuse_mega_chain MIRAGE_STATIC_BUILD_CACHE=$PWD/static_cache_fuse_mega_chain bash run_balanced_ep.sh`. Append `--build-only` to build and load without starting decode. `runs/fuse_mega_chain_build120_40l.pp8W4p/run.log` confirmed that all 40 fused layers loaded on all eight ranks.
+
+**120-CTA acceptance:** `runs/fuse_mega_chain_40l.kRlEQH/run.log`, idle 8×B300 at launch, B=1 TP8, 40 fused layers in one CUDA graph, position 31906, 60 timed replays. Median **4367.0 µs** (p10 4351.1, p90 4386.2), 229 tok/s. The untimed full-chain step reported finite `x_out` for all 40 attention sublayers and 40 MoE sublayers, and finite `[1,129280]` logits. The median is 906.2 µs above the recorded 3460.8 µs baseline and 1867.0 µs above the 2500 µs target. The baseline was not rerun. This run measures the combined kernel and schedule change; it does not attribute the difference to an individual stage.
+
+### 12.62.135 Eight-warp Mega attention and where the staged split's time goes
+
+Mega's DSM stage required `SA_MEGA_THREADS == 16 * 32`, so it could only run as its own launch: the fused persistent kernel is `__launch_bounds__(THREADS, 1)` with `THREADS = 256`. The stage's geometry needs sixteen warps nowhere except `PV`, which gives each warp 32 output columns of `D = 512`. `QK` already maps one warp per 16 keys (`warp < K / 8` = 8 warps) and softmax one warp per head (`warp < H` = 8 warps), so eight warps cover both exactly.
+
+`PV` now runs `PV_PASSES = D / (32 * warps)` passes, accumulating every pass before writing. The write must wait because `SaMegaShared` overlays `o` on `k` in a union: a write after the first pass would destroy the `K` the next pass reads. Each output column keeps its own accumulation chain (same `k` order, same `m`, same lane mapping), so the change is bit-identical; it only reassigns which pass owns a column. `SA_MEGA_THREADS` is now `256` and the `static_assert` requires `8 * 32`.
+
+The other two stateful loops adapt without change: the sparse merge branch guards on `tid < D / 2` (256 threads are all inside it) and the window branch's trip count is `N / (2 * SPLITS * THREADS)`, which grows from 2 to 4 and still divides.
+
+**Bit-exact check.** Two four-layer runs at position 31906, dumping every layer's `x_out` and `streams_out` plus each node's buffers: all **16 output tensors are byte-identical** between the sixteen-warp and eight-warp builds. Thirty-five `_buf_` dumps differ, but running the *same* build twice also differs in 36 of them, so those buffers are cross-run nondeterministic pipeline residue and carry no signal. Four layers: 792.0 µs (16 warps) vs 788.7 µs (8 warps). Forty layers: 6625.8 µs vs 6672.6 µs. Eight warps neither helps nor hurts; it exists so the stage's `blockDim` matches the megakernel's.
+
+**Where the staged split's time actually goes.** A four-layer `--spans` run (`runs/sp_span`, 705.5 µs) reports four launches, not twelve: `fused0 100.8`, `fused1 102.5`, `fused2 123.0`, `fused3 98.7`, sum **425.0 µs**, with **280.5 µs (39.8%)** outside them. `attention total 0.0 us` is the tell: the dedicated stage is not a node, so nothing about it is attributed. Per layer that is a **106 µs fused span plus 70 µs** of attention kernel and its two boundaries.
+
+That number reframes the target. At 106 µs per fused layer, the megakernel's own forty layers are **4.24 ms**, and the recorded 4367.0 µs in-FUSE run is exactly that plus logits — the fused span, not the boundaries, is the bulk. The 3460.8 µs FUSE+GRAPH baseline is **86.5 µs per layer** and it is Mirage's own earlier configuration, not sgl-nvidia-mega's number. Mega runs about 2.3 ms, which is **57.5 µs per layer**, so this fused layer is 1.50x Mega rather than 23% slower than it; 12.62.149 has the corrected arithmetic. A 2500 µs target needs **62.5 µs per layer**, which is 8.7% *slower* than Mega per layer, so the target sits above Mega rather than below it.
+
+Inlining the stage cannot close that. It removes two boundaries per layer and, more importantly, lets the eight attention CTAs overlap with the other 112 CTAs' MoE work instead of idling them for the whole stage, so the per-layer critical path goes from `106 + 70 = 176` toward `max(106, 75) ≈ 130 µs`, or roughly **4.9 ms** over forty layers. Eight warps per CTA also halves the stage's parallelism, so a CTA owning two of the ten splits doubles that stage's own time; only the overlap recovers it.
+
+**Three blockers found while preparing the inline.**
+
+1. PDL cannot rescue the staged split. `static_schedule.py` emits `if (pdl) return "staged Mega attention requires stream ordering (PDL off)"`, and a `--pdl 1` run stops there. The three launches have genuine data dependencies, so overlapping them is not available.
+2. `--task-times` refuses the stage outright: `ValueError: dedicated Mega attention has no per-task profile layout`. The staged structure cannot even be profiled per node, which is why section 12.62.134 could only attribute the whole kernel.
+3. The split count and the cluster size disagree. `sa_mega_stage` computes `SPLITS = NC > 0 ? 10 : 2` and traps unless `%%cluster_nctarank == SPLITS`, while `compiler.py` fixes `cluster_size = 8` for the `wo_a` eight-CTA reduction (`num_sms % cluster_size` is then checked). Ten splits need ten cluster ranks; the cluster has eight.
+
+The split count can be kept without changing any split's key range: assign the ten splits to the eight CTAs as `first(c) = c * 10 / 8`, which gives `{0} {1} {2} {3,4} {5} {6} {7} {8,9}` — one CTA pair takes two. Each split still covers its own 64 keys, so the reduction order `i = 0..9` is unchanged and the result stays bit-identical; the cost is that the two double CTAs set the stage's critical path. That needs a second `o` and `stats` slot per CTA (`SaMegaShared` is 115728 B for sparse; adding a 16640 B `o` slot puts it at about 132 KB, inside the 227 KB dynamic limit and inside the megakernel's `static_smem_need`, which takes the maximum over nodes rather than the sum).
+
+The remaining structural risk is synchronization, not memory: the megakernel is persistent, so the eight CTAs reach the attention node from independent task queues while `sa_mega_stage` waits on `barrier.cluster.arrive/wait`. Any CTA still blocked on another node's counter stalls the other seven with it.
+
+`include/mirage/static_megakernel/tasks/sparse_attn.cuh` still refuses the stage inside the task dispatch: `static_assert(SPLIT_MODE != SA_MEGA_MODE, "dispatch Mega DSM in its dedicated stage");`.
+
+Reproduction, from `/opt/dlami/nvme/saboxu`: the eight-warp build is the working tree `dsv41_pv8_working.patch` (27 files, 6675 lines). The bit-exact pair is `runs/bx_base` (sixteen warps) against `runs/bx_pv8` (eight warps), both `--layers 4 --reps 2 --dump`, and `runs/bx_pv8b` is the same-build control. Spans: `runs/sp_span/run.log` with `--spans --layers 4`.
+
+### 12.62.136 The staged DSM split costs 2305.6 us; the in-FUSE chain already carries the port
+
+`DSV41_SA_MEGA_DSM` is new in this working tree (absent from `HEAD`), so the 4367.0 us acceptance in 12.62.134 ran **without** the staged split. Turning it on and leaving every other flag identical gives **6672.6 us** (`runs/ab_pv8_40.osEfTd`, 40 layers, B=1 TP8, FUSE+GRAPH, position 31906, 16 timed replays, idle node). The staged structure therefore costs **2305.6 us, or 57.6 us per layer**. It buys exactly one thing: Mega's ten-CTA cluster-merge attention, which cannot run inside the fused kernel because the kernel's cluster is eight CTAs (12.62.135).
+
+**The split cannot be profiled or overlapped.** `--task-times` refuses it (`ValueError: dedicated Mega attention has no per-task profile layout`), and `--pdl 1` refuses it (`staged Mega attention requires stream ordering (PDL off)`). Both refusals are properties of the design, not of the flags: the three launches have real data dependencies, and the stage is not a node, so it has no place in the per-task table.
+
+**Per-task evidence that attention is not where the time is.** `runs/opt_b70_tt40/task_times.json` is an in-FUSE 40-layer capture (3713.9 us, mean critical path 81.6 us) with 148 SM lists per layer and node names. Summed busy time per node, averaged over the 40 layers:
+
+| node | us (all SMs) | tasks | us/task | share |
+|---|---|---|---|---|
+| `swiglu_moe_experts` | 4119.7 | 148 | 27.84 | **39.1%** |
+| `gemm_fp8_tile` | 3763.2 | 235 | 16.00 | **35.7%** |
+| `gemm_tile` | 1784.0 | 111 | 16.09 | 16.9% |
+| `sum_store` | 217.1 | 80 | 2.71 | 2.1% |
+| `indexer_score` | 184.9 | 20 | 9.08 | 1.8% |
+| `hc_post_combine` | 184.1 | 8 | 23.01 | 1.7% |
+| `sparse_attn` | 172.0 | 5 | 35.82 | **1.6%** |
+| `indexer_topk` | 10.5 | 0.1 | **52.37** | 0.1% |
+
+Attention is 1.6% of the fused layer's SM-time. `swiglu_moe_experts` and the two GEMM nodes are 91.7%. Making attention a separate launch therefore removes the smaller side of the work from the overlap and serializes it, which is why the split regresses.
+
+The capture also localizes the slow layers. The mean critical path is 81.6 us and the modal layer is 71-74 us, but `fused20` reaches **134.0 us** because one SM spends **112.3 us** inside a single `swiglu_moe_experts` task; `fused24`/`fused28`/`fused32`/`fused36` sit at 113.7-116.3 us the same way. Those SMs are 100% busy, so the loss is assignment, not waiting.
+
+**What this means for the target.** The ledger in 12.62.106 and 12.62.88 already names the route: widen the one-CTA tasks (`sparse_attn` window 29 us on one CTA, `indexer_topk` 36-75 us, `topk_route` 11 us) for about 1.2 ms, and cut `swiglu_moe_experts`/`gemm` SM-time through K-tile depth and weight-read overlap for about 0.78 ms, which is the item that breaks the 2.85 ms bit-exact SM-mean floor. The per-task table above agrees with that table node for node, and disagrees with treating attention as the lever.
+
+**Base for the next measurement.** The tree keeps both paths and the choice is a flag: `DSV41_SA_MEGA_DSM=0` with `DSV41_SA_MEGA_NATIVE_KV=1` leaves Mega's swap-AB attention, inverse RoPE + `wo_a` + MXFP8, warp `wo_b` and the mHC-to-MoE handoff in the fused kernel (4367.0 us). The native V4 paged KV layout is independent of the split and is measured without it at 3749.5 us (12.62.125) and 3666.3 us with whole-tile swap-AB QK (12.62.128). The eight-warp change in 12.62.135 only alters `SA_MEGA_THREADS`, which the in-FUSE nodes do not use, so it is inert on this path.
+
+### 12.62.137 The 3713.9 us step, decomposed from per-task data
+
+`runs/opt_b70_tt40/task_times.json` holds 148 SM lists per layer for all 40 layers, each entry a named task with its own start/end and busy time. That is enough to split a step without measuring anything new. Per layer, over the 148 SMs:
+
+| component | us/layer | 40 layers |
+|---|---|---|
+| mean busy per SM (the balance floor) | 71.2 | **2849** |
+| critical SM above that mean (imbalance) | 10.4 | 417 |
+| outside the kernels (inter-launch) | 11.2 | 448 |
+| **step** | **92.8** | **3714** |
+
+The 2849 us floor is derived from the busy sums alone and lands on the 2.85 ms SM-mean floor recorded independently in 12.62.73 and restated in 12.62.106/12.62.88, so the two agree without sharing an assumption. The 11.2 us outside the kernels agrees with 12.62.106's finding that every megakernel-to-megakernel graph edge is already a programmatic launch and the residue is prologue and the TP start barrier.
+
+**This fixes the target's arithmetic.** Reaching 2500 us needs all three of: balance the lists (-417), remove the inter-launch residue (-448, which only lands exactly on 2849), and cut **349 us of total SM-time (-12.3%)**, because 2499 is below the floor that balancing alone can reach. The K-tile depth / weight-read overlap item in 12.62.88 is the only lever on record large enough: `swiglu_moe_experts` plus the two GEMM nodes are 91.7% of the 71.2 us mean, and 30% of that is 19.6 us/layer, or 784 us.
+
+**The heavy layers are heavy in work, not in wait.** Six layers (`fused20`, `fused24`, `fused28`, `fused32`, `fused36`, `fused39`) have a *mean* busy of 103.7-123.5 us against a modal 61-64 us, and `fused39` is 97.0% busy, so no assignment can help them. The A-layers at 81-83 us mean are the same effect, smaller. Their excess is ~42 us each and it is work: those layers carry the extra indexer and full-attention nodes.
+
+**The imbalance is real but small and concentrated.** Every layer's critical SM is 3.3-13.9 us above its own mean, and `fused20` shows the mechanism directly: one SM runs a single `swiglu_moe_experts` task of **112.3 us** while the layer's mean is 123.5 us across 148 SMs, so that one task is most of a whole SM's layer.
+
+Reproduce with `python3 an_floor.py` over the capture (the script sums `busy` per SM from each layer's `rows`, and takes each SM's span as `max(end) - min(start)`).
+
+### 12.62.138 Offline correctness audit of the working tree
+
+The node was held by another user from 14:58 UTC, so this round verified what does not need the device.
+
+**Two stray debug `printf`s removed from the MoE hot path.** `swiglu_moe_experts.cuh` printed `[addr]` once per task (`blockIdx.x == 0`, every layer, unconditionally) and `[poll2]` for the first six routing pairs of every layer on CTA 1, also unconditionally. Both were left from the mailbox investigation; nothing parses either tag (`grep` over `*.py`, `*.sh`, `*.md` and the headers finds no reference). The `[poll]` print stays: it fires only when a published pair holds an expert id outside `[0, NE)`, which is a real fault, and it is gated on `blockIdx.x % 20 == 0`.
+
+**Compiling the edit proved it inside the branch that actually runs.** `MEGA_ROUTE` is `#if DSV41_MEGA_PARITY_WIP` *and* `T <= 8 && NE <= 384 && NE % 32 == 0 && T * K <= 256`, so a build without the define discards the block containing `[poll2]` and would validate nothing. Compiling `build/dsv41_moe/build/layer.cu` (the only generated layer that instantiates `run_swiglu_moe_experts`, `swiglu=1`) with `-DDSV41_MEGA_PARITY_WIP=1 -DDSV41_MOE_MEGA_W2_PACK=1 -DDSV41_MOE_MEGA_W13_PACK=1` exits 0, and `strings` on the object shows `[poll]` present with `[poll2]` and `[addr]` absent. Without the define the same object has no `[poll]` string at all, which is the control that shows the first attempt would have been vacuous. nvcc needs no GPU for this (`-c`, `-arch=compute_103a,code=sm_103a`).
+
+**The three dispatch sites of the earlier crash stay uniform.** `phase_switch` in `swiglu_moe_experts.cuh` runs unguarded, then sets `L.ring_relaid = true`. `expert_phase_switch` (`moe_experts.cuh`) and `phase_switch_begin` (`scaled_moe_experts.cuh`) do the same. The fourth, `gemm_fp8_tile.cuh`, assigns `L.ring_relaid` after `wob_mega_task` with no guard. Reading `L.ring_relaid` in `gemm_fp8_tile.cuh` gates a `__syncthreads(); ring_reinit(true); __syncthreads();` sequence, which is only legal because every assignment is CTA-uniform; that property is what the 12.62.135 fix restored.
+
+`scaled_moe_experts.cuh:1908` reads `bool const relay = true;` with three `if (relay)` blocks around the phase switch and the flag's assignment. As written it is a compile-time constant, so the branches are uniform and the code is correct. It is a latent hazard, not a defect: flipping it to `false` would restore the per-thread-flag-guarded CTA-wide step that caused the warp-arrival mismatch. Left as is, because that file is not instantiated by any build in this tree and so cannot be compile-verified here.
+
+**Barrier initialization.** `ring_reinit` invalidates every `full`, `empty`, `acc_full` and `acc_empty` slot before its `mbar_init`. The remaining init sites (`moe_experts.cuh:459`, `indexer_score.cuh:486`, `sparse_attn.cuh:177/240/293`, `runtime.cuh:636`) each sit behind a `fence.mbarrier_init.release.cluster` and were already clean under `compute-sanitizer --tool synccheck` (12 errors before the fix, 0 after), all of them in the ring barriers.
+
+**Validator.** `e2e_decode.py` now asks for logits only when `a.layers == 40`, the one configuration whose builder creates the head, and still checks `_fin` on any logits that exist. Partial-stack probes therefore report on the layers they ran instead of failing on `head`.
+
+**Queued for the device, in this order.**
+1. `compute-sanitizer --tool synccheck` on the **in-FUSE** path (`DSV41_SA_MEGA_DSM=0`, `DSV41_SA_MEGA_NATIVE_KV=1`). The 0-error result above was measured on the staged path, which ran `layer_kernel_resume`; the path we intend to ship has a different kernel and has not been checked.
+2. Bit-exact `--dump` pair on that same path against the recorded 4367.0 us acceptance, so the `printf` removal is shown to change no output.
+3. 40-layer acceptance, idle 8xB300, B=1 TP8, FUSE+GRAPH, verifying all 40 attention and MoE `x_out` plus `[1,129280]` logits are finite and recording the TPOT median against 3460.8 us.
+
+A static sweep for divergent `__syncthreads()` was attempted and abandoned: a brace-matching scan over these headers reports 120-165 candidates, and every one inspected (`sum_store.cuh:284` at function scope, `topk_route.cuh:275` in a bare block) was a false positive from C++ initializer braces. The barrier sites were audited by reading the three dispatch paths instead.
+
+### 12.62.139 The in-FUSE chain is the port the objective asks for; the staged stage is a detour
+
+Verified against the code rather than the earlier notes. `DSV41_MEGA_FUSE_CHAIN=1` refuses to start unless `FUSE and GRAPH and WORLD == 8 and STATIC_TOKENS == 1 and SA_MEGA_NATIVE_KV and not SA_FLASHMLA and not HOP_ON and not WO_B_LL` and both in-kernel post switches are on (`e2e_decode.py:240`), then sets the rest itself:
+
+| objective item | switch it resolves to |
+|---|---|
+| one in-kernel launch | `FUSE`, `GRAPH`, 8 ranks, T=1 enforced by the guard |
+| native V4 paged KV, no repack | `DSV41_SA_MEGA_NATIVE_KV` (required), asserted against `kv_layout == "v41_new"` and `get_extra_key_bytes_per_token == 288` |
+| swap-AB attention | `DSV41_SA_V4_SWAPAB_TILE`, `DSV41_SA_V4_SWAPAB_PV`, `DSV41_SA_V4_TILE_SOFTMAX` |
+| fused inverse RoPE + `wo_a` + MXFP8 | `DSV41_WOA_INVERSE_ROPE`, `DSV41_WO_A_BF16`, `DSV41_WO_A_MX_EPILOGUE`, `DSV41_WOA_CLUSTER`, `DSV41_WOA_SHARE_READY` |
+| `wo_b` | `DSV41_WO_B_WARP_MXFP8`, `DSV41_WOB_CLUSTER`, `DSV41_WOB_STAGE_READY`, `WO_B_PARTS` |
+| MoE / communication handoff | `DSV41_MOE_FP32_MAILBOX`, `DSV41_ATTN_HOP_EPILOGUE`, `DSV41_ATTN_HCP_CLUSTER`, and under `MEGA_PARITY_WIP` the Lamport and packed-weight variants |
+
+**The 584-byte layout matches Mega's spec byte for byte.** `sgl-nvidia-mega/sgl_nvidia_mega/deepseek_v41/spec.py:221` describes the serving layout as "448 FP8 + 64 BF16 RoPE + 7 scales a token", i.e. 576 data + 8 scale bytes. `sa_v4_load16` reads exactly that: channels `l < 28` come from `row + 16 * l` (448 FP8 values, 16 per `ld16_relaxed`) with the scale byte at `row - (id % 128) * 576 + 128 * 576 + (id % 128) * 8`, i.e. a page's 128 rows of 576 data bytes followed by 128 rows of 8 scale bytes; and `l >= 28` reads the 64 RoPE channels as BF16 from `row + 448`. No repacking step exists on this path, which is what the objective's "decode without repacking" asks for.
+
+**Consequence for the plan.** The dedicated stage (`DSV41_SA_MEGA_DSM`) carries a comment saying its operands are Mirage's Q parts and its own cache pointers. That is the detour, and 12.62.136 measures it at +2305.6 us. The in-FUSE chain is both the faster path and the one that actually satisfies the layout and port requirements; the staged stage adds a second, slower attention implementation without adding capability.
+
+Two comments in `sparse_attn.cuh` were corrected while checking this: the stage's geometry note still claimed a 512-thread stage after 12.62.135 moved it to eight warps, and a newly added line read as if the in-FUSE reader were also Mirage-only, which it is not. Both are comments only. `build/dsv41_attn/build/layer.cu` and `build/dsv41_moe/build/layer.cu` recompile clean with `-DDSV41_MEGA_PARITY_WIP=1` (`-O3 -std=c++17 -arch=compute_103a,code=sm_103a`, no device needed), so nothing structural moved.
+
+### 12.62.140 What each MEGA_PARITY_WIP sub-switch actually changes
+
+`DSV41_MEGA_PARITY_WIP=1` is not one lever. Read from the code, its sub-switches fall into two groups, and the objective asks for only some of them.
+
+| switch | what the code does under it | changes values? |
+|---|---|---|
+| `DSV41_MOE_MEGA_SWIGLU` | routed GEMM1 epilogue keeps FP32 (no `bf16r` on the two operands), applies `limit` clamps, computes sigmoid as `ex2.approx.ftz` of `-gate*log2(e)` then `rcp.approx.ftz` on `1+e`, and scales with `mega_swiglu_scale` (an all-zero group gets scale 1) instead of `xq_exponent` | **yes** |
+| `DSV41_MOE_MEGA_FINALIZE` | narrows the routed subtotal and the separately reduced shared output to BF16 each, then adds them | **yes** |
+| `DSV41_MOE_MEGA_ROUTE` | the "small-batch record" routing tables (one eight-row tile per selected expert), gated on `T <= 8 && NE <= 384 && NE % 32 == 0 && T*K <= 256` | **yes** (record and table format) |
+| `DSV41_MOE_MEGA_W13_PACK` | W13 packed for the M128xN8 MMA tile | layout |
+| `DSV41_MOE_MEGA_W2_PACK` | W2 likewise (`static_assert(!MEGA_W2_PACK || (TW == 8 && T <= 8))`) | layout |
+| `DSV41_MOE_LAMPORT` | `sum_store` takes the Lamport-flag reduction instead of the mailbox path (`LAMPORT = GPUS > 1 && RK > 0 && !LOCAL_ONLY && !FP32_MAILBOX && slot < 0`) | protocol |
+
+The objective names the attention-side port (swap-AB, inverse RoPE + `wo_a` + MXFP8, `wo_b`) and "the corresponding MoE/communication handoff". `MEGA_SWIGLU` and `MEGA_FINALIZE` change MoE *arithmetic*, and `MEGA_ROUTE` changes the routing record format; they are extra alignment, not part of the named port. `W13_PACK`, `W2_PACK` and `LAMPORT` are a layout and a protocol, both of which change speed without changing a result.
+
+**The +960 us penalty attributed to this group in an earlier round is not usable as recorded.** It does not appear in FINDINGS and cannot be recovered from the run directories, so the claim has no archived evidence and is not a basis for a decision. What can be said from the code: `MEGA_SWIGLU` puts two approximate-SFU ops per value on the routed activation path, which the BF16 default does not have, so if the penalty is real it is most likely concentrated there. That needs a measurement, not an inference.
+
+**Consequence for the plan.** `W13_PACK`, `W2_PACK` and `LAMPORT` are the safe candidates to keep on (no value change). `MEGA_SWIGLU`, `MEGA_FINALIZE` and `MEGA_ROUTE` should stay on while the goal is bit-alignment to Mega, and are the first things to weigh if the remaining budget needs them: turning them off moves values, so it forfeits "aligned to Mega" for speed and must be recorded as such rather than folded into a performance win.
+
+### 12.62.141 The eight-CTA wo_a cluster caps the fused chain at 120 of 148 SMs
+
+The recorded 4367.0 us acceptance ran with `STATIC_FREE_SMS_ATTN=28 STATIC_FREE_SMS_MOE=28`, which resolves to `(148 - 28) // 8 * 8 = 120` CTA lists. The build log states the reason directly (`runs/fuse_mega_chain_build_40l.rTQF6U/run.log`, every GPU):
+
+```
+GPU 0: 144 CTA lists need 18 resident 8-CTA clusters, device supports 15;
+        rebuild the graph and plan for at most 120 CTA lists
+```
+
+So the machine has 148 SMs and the chain uses 120. **Twenty-eight SMs, 18.9% of the device, cannot be scheduled**, and the guard in `static_schedule.py:667` refuses any plan that needs more clusters than are resident.
+
+**Why it is structural.** `compiler.py:436` sets `cluster_size = 8` whenever a node requests eight-CTA reduction, and `wo_a` is the node that does: Mega's projection splits K across eight CTAs with one head each, so eight heads means eight CTAs. A cluster must be wholly resident, so the grid has to be a whole number of clusters, and the device admits 15 of them. `pair_clusters(..., width=8)` then places every list inside one of those clusters. `144` was rejected; `120` is the largest legal grid.
+
+**This is a separate tax from the ledger in 12.62.88.** That ledger was computed on the non-mega configuration, whose capture (`runs/opt_b70_tt40`) uses **all 148 SMs** — verified by reading `task_times.json`: 148 rows, `sm` 0..147, and every row carries tasks across all 40 layers. The mega chain does not have that capacity.
+
+**Scale of the loss.** On SM-time-bound work the loss tracks the CTA count: `4367.0 * 120 / 148 = 3541 us`. That lands on the recorded 3519.3 us floor of the non-mega configuration, which is the expected coincidence if the fused span is SM-time bound in both. So recovering the idle SMs is worth roughly **820 us**, larger than any single item in the 12.62.88 ledger, and it is not in that ledger at all.
+
+**What it would take.** Two routes, both real work rather than a flag:
+
+1. **Four-CTA `wo_a` clusters** (each CTA owning two heads). `148 / 4 = 37` clusters, so residency stops binding. This changes the split-K reduction in the `wo_a` path — a different partial count, a different merge order, and therefore different values unless the reduction is re-derived to match. It also halves the number of CTAs that publish one head each, so the projection's own latency rises and only the extra SMs on the MoE side pay it back.
+2. **Keep eight-CTA clusters and give the 28 SMs a second role.** Not available inside one persistent launch: a grid of 148 does not divide by 8, and a grid of 144 would need 18 clusters resident at once, which the device refuses. The 28 SMs can only be used by work outside this cluster launch.
+
+Route 1 is the only one that keeps a single fused launch, and its numerical cost has to be settled by the same bit-exact dump comparison used in 12.62.135. It is the first item to try once the device is free, because it is worth more than balancing (417 us) and the inter-launch residue (448 us) combined.
+
+**Correction to an earlier inference.** A previous turn reasoned that the fused span was 106 us per layer by dividing a four-layer `--spans` result. That run used the staged DSM path at 120 CTAs, so the figure mixed the cluster cap with the staging cost. The per-task capture at 148 SMs gives the clean number: the step is 92.8 us per layer and its floor is 2849 us (12.62.137).
+
+### 12.62.142 Who actually forces the eight-CTA cluster, and the route to all 148 SMs
+
+12.62.141 measured the cap (120 of 148 SMs) but named `wo_a` only from the compiler's error path. Read from the code, the chain is:
+
+`static_megakernel.py:454` computes `mx_cluster = staged_rotated or (output_mxfp8 and DSV41_WOA_CLUSTER == "1")`. When it is true, `:472-479` sets `parts = 8` and `cluster_params = params + [2]`, and the node is registered as `gemm_tile` with grid `(N // 128, 8, 1)`, `concurrent_along_axis=1` and that `cluster_pair_params` (`:486-490`). `compiler.py:295` then classifies it as `wo_a_cluster_requested`, `:436` sets `cluster_size = 8`, and `:453` calls `pair_clusters(..., width=8)`.
+
+So the 8-CTA width is a consequence of `wo_a` splitting K eight ways with one head per CTA and reducing the eight FP32 partials over DSM. Every node in the launch inherits that width, which is what forces the grid to 120.
+
+**`DSV41_WOA_CLUSTER` is the switch.** Read from `:440-451`, the non-clustered branch sets `parts = 1` and `changeable = {"store": {}, "store_bf16": {0: (64, 1, 2)}}.get(combine, {0: (64, 1, 2), 1: (128, 2, None)})`, i.e. the compiler may still split K, but the partials go through the `woa_mx_parts` global scratch (`:469`, `buf_slots = [... _scratch("woa_mx_parts", ...)]`) and a combine step instead of DSM. With no `wo_a_cluster_requested` node, `compiler.py:436` never runs and the launch falls to the `elif paired:` branch at `:463`, `cluster_size = 2` — the width the `wo_b`/window/`hcp` pairs already ask for.
+
+**Why that frees the machine.** At width 2 the grid needs `148 / 2 = 74` resident clusters of 2 CTAs each, one CTA per SM, which is exactly what a 148-SM device provides. The 15-cluster limit is a property of eight-CTA clusters, not of clustering itself.
+
+**What it costs.** The non-clustered `wo_a` writes its K partials to global memory and reads them back for the combine, where the clustered path does one DSM exchange inside the cluster. It also gives up `share_ready` (`:470`, gated on `inverse_rope is not None and DSV41_WOA_SHARE_READY`), so the inverse-RoPE rotation that the clustered epilogue folds into the reduce becomes a separate step. That is real work, and it is why this has to be measured rather than assumed: the exchange is worth up to 820 us by 12.62.141's scaling, and the global round trip is the price.
+
+**This is the largest single lever identified so far**, larger than balancing (417 us) and the inter-launch residue (448 us) combined, and it is absent from the 12.62.88 ledger because that ledger was computed on the non-clustered configuration where the SMs were never lost.
+
+**Numerics.** K split over 8 CTAs versus over however many the non-clustered plan chooses changes the number of FP32 partials and the order they are summed. It is not bit-identical to the clustered epilogue, so it needs the same `--dump` treatment as 12.62.135: compare every layer's `x_out` and `streams_out` against the current chain and record which tensors move.
+
+**Experiment to run when the device is free.** `DSV41_MEGA_FUSE_CHAIN=1` with `DSV41_WOA_CLUSTER=0` and `STATIC_FREE_SMS_ATTN=0 STATIC_FREE_SMS_MOE=0`, keeping `DSV41_MEGA_PARITY_WIP=1` so the MoE side is unchanged. Expected signature in the build log: `cluster launch (2 CTAs)` instead of `(8 CTAs)`, and `swiglu_moe_experts` grid `[148, 1, 1]` instead of `[120, 1, 1]`. Confirm residency passes the guard at `static_schedule.py:667` before trusting a timing.
+
+### 12.62.143 Correction to 12.62.142, and the measured cluster ceiling per width
+
+12.62.142 named `DSV41_WOA_CLUSTER` as *the* switch that forces the eight-CTA width. That is wrong, and the code says so in two more places. `static_megakernel.py:844` gives native `wo_b` `cluster_rank_axes=((0, 2), (1, 4))`, product 8, when `DSV41_WOB_CLUSTER==2`; `:2411` gives `hc_post_combine` `cluster_rank_axes=((0, 8),)` whenever `DSV41_ATTN_HCP_CLUSTER` turns its cluster on. `MEGA_FUSE_CHAIN` sets `DSV41_WOB_CLUSTER=1` and `DSV41_ATTN_HCP_CLUSTER=1` in its own env block (`e2e_decode.py:270-276`), and `DSV41_MEGA_PARITY_WIP=1` raises `wo_b` to mode 2. `compiler.py:436` takes the eight-CTA branch on `wo_a or placed`, where `placed` is any node with `cluster_rank_axes` — so any one of the three keeps the whole launch at width 8.
+
+The first sign that this mattered was the planning stage, not the launch: with the grid at 148 and `wo_a` unclustered, `dsv41_csa2/demo.py:737` raised `IndexError: list index out of range` from `lists[placed_groups[key] + rank]`. The reason is at `:731`, `base = cluster_bases.get(idx, ((n + i + 7) // 8) * 8)`: explicit cluster groups are placed on eight-aligned CTA lists, and only the `wo_a` branch guards `base + 8 > sms` (`:733`). At `sms=148` a base of 144 plus rank 7 lands outside the list. The eight-alignment is a second place where the width is baked in.
+
+**The ceiling, measured.** `/tmp/pc.cu` calls `cudaOccupancyMaxActiveClusters` — the same call `static_schedule.py:665` gates the launch with — on a 256-thread kernel that touches its whole dynamic request, sweeping shared memory against cluster width, on one B300:
+
+| smem/CTA | w=2 | w=4 | w=8 |
+|---|---|---|---|
+| 32 KB | 444 | 213 | 104 |
+| 64 KB | 222 | 104 | 48 |
+| 96 KB | 148 | 71 | 33 |
+| 128 KB | 74 = 148 CTAs | 33 = 132 CTAs | 15 = 120 CTAs |
+| 160–224 KB | 74 = 148 | 33 = 132 | 15 = 120 |
+
+Two things follow. The resident cluster count stops moving at 128 KB, so the limit at the widths we run is GPC geometry, not shared memory — shrinking the tile will not buy residency. And **width 4 does not reach the device either**: 33 clusters of 4 is 132 of 148 CTAs, so a four-CTA restructure of the three reductions tops out at 132, not 148. Only width 2 fills the machine.
+
+**What that means for the budget.** 12.62.137 put the SM-mean floor at 2849 us for a 120-CTA grid. Scaling that floor alone, 120 to 132 is 2590 us and 120 to 148 is 2311 us. So width 4 leaves the floor above the 2.5 ms target and width 2 is the only width whose floor sits below it. The 8-to-2 restructure has to cover all three reductions together — `wo_a` (eight-way K split), native `wo_b` (four-way split over a 2x4 rank map), and `hc_post_combine` (five data ranks) — because any one at eight holds the launch at 120.
+
+**The cheap measurement that comes first.** `wo_a`, `wo_b` and `hc_post_combine` all have a non-clustered path that is already implemented and reachable: `wo_a` via `DSV41_WOA_CLUSTER=0` (`static_megakernel.py:439-451`, partials through the `woa_mx_parts` scratch), `wo_b` via `DSV41_WOB_CLUSTER=0` (`:833`, grid `(N // 128, 1, 1)`), `hc_post_combine` via `DSV41_ATTN_HCP_CLUSTER=0` (`:2399`, the plain branch of `(8 if cluster else parts, T, 1)`). With the three off, no node carries rank axes, `cluster_size` falls out of the `elif paired` branch, and a 148-CTA grid is legal. That configuration runs the same native V4 paged KV, the same swap-AB attention, the same inverse-RoPE + `wo_a` + MXFP8 epilogue and the same MXFP8 `wo_b`, but does every one of the three reductions in global memory instead of DSM. Run against the 120-CTA acceptance number it separates the two effects that a width-2 port would otherwise blend: how much the 28 missing CTAs are worth, and how much the DSM reductions are worth. If 148 plain CTAs does not beat 120 clustered CTAs, the width-2 port is not worth its engineering and the effort belongs in the MoE K-tile depth instead.
+
+### 12.62.144 The 148-CTA plain launch runs, and why one layer cannot price it
+
+Reaching 148 CTAs needed three planning facts to line up, all read off the code rather than guessed:
+
+1. With `DSV41_WOA_CLUSTER=0`, `DSV41_WOB_CLUSTER=0` and `DSV41_ATTN_HCP_CLUSTER=0`, no node carries `cluster_rank_axes` and no node is `wo_a_cluster_requested`, so `compiler.py:436` is never reached.
+2. `can_pair` (`:298`) requires `not wo_a_cluster_requested(node)` but not "not placed", so the window/`hcp` pairs are still *candidates*. The `elif paired:` branch at `:463` then tries `pair_clusters(..., width=2)` and can raise `ValueError`, which `:465` catches and turns into a plain launch with `cluster_size = 1`. That is what happens here: under `MEGA_FUSE_CHAIN` the 2-CTA pairs are already on their global-memory path because a 2-CTA barrier cannot share an 8-CTA contract, so nothing is left to pair.
+3. So the contract is **width 1**, not 2. The guard at `dsv41_static_layer.py:1765` originally demanded `cluster_size == _want` with `_want = 2`, and failed with `selected cluster width 1, the plan needs 2`. Relaxed to the real invariant: no 8-CTA cluster when the three reductions are off. The build then reports `plain launch` for every sublayer and a fused grid whose `swiglu_moe_experts` entry is `[148, 1, 1]` instead of `[120, 1, 1]`, against a 148-CTA executable — so the plan and the launch agree at 148.
+
+One layer, measured on identical checkpoints and flags (`--row 0 --pos 31906 --layers 1 --reps 2 --warmup 4 --pdl 0`), the only difference being the cluster contract:
+
+| arm | grid | weighted reductions | median | p10 | p90 |
+|---|---|---|---|---|---|
+| acceptance | 120 | DSM (`wo_a` 8-way, `wo_b` 2x4, `hcp` 5 data ranks) | 263.3 us | 217.5 | 263.3 |
+| this one | 148 | global scratch + combine | 263.6 us | 258.1 | 263.6 |
+
+**0.3 us apart, which prices nothing.** A one-layer step is not a throughput measurement. The 40-layer numbers divide to 92.8 us per layer for the 3713.9 us run and 118.4 us per layer for the 4734.4 us arm, while a one-layer step costs 263 us, so roughly 170 us of a one-layer step is fixed cost — kernel entry, the grid-wide reset barrier, weight fetch latency — that no amount of SM count touches. Until the step is long enough for the fixed part to amortize, the two arms are measuring the same overhead.
+
+The 148-CTA number that matters is the 40-layer step, compared against the recorded 4367.0 us acceptance figure rather than a re-run of it. That comparison decides the width-2 port: if 148 plain CTAs do not beat 120 clustered ones, the DSM reductions were carrying real work and trading them for the SM count buys nothing.
+
+**A caveat this arm does not remove.** Going to 148 also removes `inverse_rope`'s folding into the `wo_a` reduce (`static_megakernel.py:470`, `share_ready` is gated on the clustered epilogue) and turns each of the three reductions into a global round trip. So this arm measures *the sum* of "+28 CTAs" and "-DSM epilogues" — it cannot separate them, and it is the pessimistic reading of the SM headroom. A width-2 port that keeps the reductions inside 2-CTA clusters is the optimistic reading, and only gets built if this arm shows the SMs are worth something at all.
+
+### 12.62.145 The 148-CTA plain launch measured: the SM count and the DSM epilogues cancel
+
+12.62.143's cheap measurement is done. With `DSV41_WOA_CLUSTER=0`, `DSV41_WOB_CLUSTER=0` and `DSV41_ATTN_HCP_CLUSTER=0` the build reports `plain launch` for all 960 sublayer launches and every fused grid names `swiglu_moe_experts` `[148, 1, 1]`, so the plan, the executable and the grid all agree at 148 CTAs. Same checkpoint, same `--row 0 --pos 31906 --layers 40 --warmup 4 --pdl 0`, serial runs on an otherwise idle node:
+
+| arm | CTAs | reductions | median | p10 | p90 |
+|---|---|---|---|---|---|
+| clustered | 120 | DSM: `wo_a` 8-way, `wo_b` 2x4, `hcp` 5 data ranks | 4734.4 us | — | — |
+| plain | 148 | global scratch + combine | 4748.9 us | 4728.8 | 6386.2 |
+
+**15.5 us apart on the median: the 28 CTAs and the three DSM epilogues are worth almost exactly the same.** The 23% more SMs buy nothing net, which is the pessimistic reading 12.62.144 set up — but it is now measured rather than assumed, and it closes the cluster-width line. There is no point building the width-2 port: the optimistic version of it would have to keep `wo_a`'s eight-way split-K reduction inside two-CTA clusters, and the ceiling on that is the same 148 that this arm already fails to profit from.
+
+Why they cancel is visible in what each arm gives up. The plain arm spends a global-memory round trip on each of the three reductions and drops `inverse_rope`'s folding into the `wo_a` reduce (`static_megakernel.py:470`'s `share_ready`). Those together cost roughly what 28 of 120 CTAs of SM time are worth, which is consistent with the reductions not being a rounding error in a step whose MoE is 39% of SM busy time.
+
+**One layer cannot see any of this.** The same two arms at `--layers 1`: 263.3 us clustered, 263.6 us plain. A one-layer step carries about 170 us of cost that no CTA count touches — kernel entry, the grid-wide reset barrier, weight fetch — so at 40 layers dividing to 92.8 us of marginal layer cost, one layer measures only that fixed part. Any future SM-count experiment has to run the full stack.
+
+**A correction to the base number.** The recorded 4367.0 us acceptance (`runs/fuse_mega_chain_40l.kRlEQH`) predates several mega-parity defines that the current tree compiles with: `DSV41_MOE_MEGA_W13_PACK`, `DSV41_MOE_MEGA_W2_PACK`, `DSV41_MOE_LAMPORT`, `DSV41_MOE_MEGA_FINALIZE`, `DSV41_MOE_MEGA_SWIGLU`, `DSV41_MOE_BALANCED_EP` and the swap-AB pair. Dropping `-DDSV41_MOE_MEGA_W2_PACK=1` no longer builds at all (`nvcc` exit 2, required by the current source), so the two are not the same configuration and 4367.0 is not this tree's baseline. The recorded fused parity arm measured **4734.4 us**, 1273.6 us above the saved Mirage TP4 × EP2 + FP32-mailbox baseline (3460.8 us) and 2234.4 us above the 2500 us target.
+
+### 12.62.146 Mega Graph slots with full PDL and packed MoE
+
+The 40-layer B=1 decode uses Attention TP8 and routed MoE TP4 × EP2 over eight B300s. Each layer has independent Attention, inverse RoPE + `wo_a` + MXFP8, `wo_b` publish, TP reduce + mHC, and MoE launches. The capture assigns programmatic dependencies to 160 within-layer and 39 cross-layer edges. Consumers wait for producer completion before reading inputs.
+
+The Mega MoE arm enables W13/W2 packing, Mega SwiGLU and finalize, and Lamport exchange (FP32 mailbox off). On this node, reproduce with `DSV41_GRAPH_PDL=1 DSV41_MEGA_XLAYER_PDL=1 DSV41_MEGA_PARITY_WIP=1 MOE_EXTRA_FLAGS=-DDSV41_MOE_MEGA_W2_PACK=1 bash /tmp/run_projection_parity.sh 40`. The launcher selects native KV, separate slots, row 0, position 31906 and one correctness replay. `runs/projection_correctness_40l.4jZHs3/run.log` reports 199/199 programmatic edges, zero edge conversion failures, and finite Attention/MoE `x_out` for every layer and all eight ranks, including final logits of shape `(1, 129280)`.
+
+This shared-node run verifies finite outputs for one replay. Cross-implementation numerical comparison and idle-node TPOT remain pending. The saved 3460.8 us baseline is a timing reference for the full new configuration, which also changes MoE mailbox precision.
+
+Follow-up: `runs/projection_correctness_40l.sZU2qN/run.log` reports a 4525.7 us median over 60 fixed-position replays on the shared node. With `DSV41_MEGA_CHECK_REPLAYS=4`, `runs/projection_correctness_40l.zLdrGC/run.log` confirms 199/199 programmatic edges and four finite, byte-identical replays of 161 outputs on each of eight ranks. Each rank is compared with its own first replay. The check ran with `MOE_EXTRA_FLAGS=-DDSV41_MOE_MEGA_W2_PACK=1`; projection-slot parity now enables the same packing by default. Nsight Compute counter access is blocked by `ERR_NVGPUCTRPERM`.
+
+The six-slot variant adds a separate MoE Lamport collect + mHC slot, an opt-in split-loader W2 pipeline, and consumer-side shared expert SwiGLU/MXFP8 fusion. Routed experts remain TP4×EP2; shared weights remain TP8. `runs/projection_correctness_40l.GRGwgZ/run.log` confirms 239/239 programmatic edges (39 cross-layer) and four finite, byte-identical fixed-position replays of 161 outputs on each of eight ranks. The single timed replay was 4484.7 us on the shared node. The recorded 3460.8 us reference was not rerun.
+
+Reproduce on this node with `DSV41_MOE_MEGA_SHARED_FOLD=1 DSV41_MEGA_HOP_B_SPLIT=1 DSV41_MEGA_CHECK_REPLAYS=4 DSV41_GRAPH_PDL=1 DSV41_MEGA_XLAYER_PDL=1 DSV41_MEGA_PARITY_WIP=1 MOE_EXTRA_FLAGS=-DDSV41_MOE_MEGA_GEMM2_PIPE=1 DSV41_E2E_ONE=0 REPS=1 WARMUP=0 bash /tmp/run_projection_tpot.sh 40`. The collect slot retains Mirage's BF16 output ABI, the shared fold runs in the down consumer, and the W2 pipeline retains Mirage's ring. Cross-implementation numerics and idle-node TPOT below 2500 us remain open.
+
+### 12.62.147 The launch structures side by side, and the one arm nobody timed
+
+Every TPOT this thread has recorded — 4367.0, 4734.4, 4748.9, 6672.6 — runs one launch structure. The tree contains a second one that is Mega's, is already verified correct at 40 layers, and has never been timed. That is the structural gap.
+
+**Arm A, in-FUSE (everything measured so far).** `DSV41_E2E_FUSE=1 DSV41_MEGA_FUSE_CHAIN=1`. One persistent megakernel per layer, `fl.run()` inside `for i in range(a.layers)` at `e2e_decode.py:1278`. Forty launches per step. Each kernel is a whole-device persistent schedule that needs one fully resident wave (the guard at `static_schedule.py:667`), and a captured graph edge means *the upstream node completed*. So layer `i+1` cannot begin until layer `i` has drained across all 120 or 148 CTAs. `DSV41_GRAPH_PDL=0` in every runner, so not one edge is programmatic.
+
+**Arm B, Mega graph slots (correct, untimed).** `DSV41_E2E_FUSE=0 DSV41_MEGA_GRAPH_SLOTS=1 DSV41_MEGA_PROJECTION_SLOTS=1`. Five launches per layer, named for their stage: `mega_slot_attn`, `mega_slot_wo_a`, `mega_slot_wo_b`, `mega_slot_mhc`, `mega_slot_moe`. Two hundred launches per step, and `_pdl_edges` (`:1624`) rewrites **160 within-layer plus 39 cross-layer** edges to `cudaGraphDependencyTypeProgrammatic` through `cuGraphAddDependencies_v2` (from_port 1, to_port 0, type 1). The cross-layer edges are `mega_slot_moe -> mega_slot_attn`, i.e. **layer `i`'s MoE overlapping layer `i+1`'s attention** — 39 of them for 40 layers, exactly the layer-to-layer pipeline.
+
+That is the real structural difference, and it is not a constant per-launch tax. Arm A's 118.4 us per layer is a genuine whole-device drain between layers; Arm B can start the next layer's attention before this layer's MoE finishes. Mega reaches about `2.3 ms` with the same shape of work (12.62.149), so the layer-to-layer overlap is worth on the order of 2.4 ms of the gap rather than a boundary residue.
+
+`sgl_nvidia_mega/deepseek_v41/sm103` is the same design at a finer grain: 254 sites using `griddepcontrol.launch_dependents` / `gdc_wait`, one small kernel per stage (`q_cluster`, `wo_a`, `wo_b_split`, `core_lean`, `reindex_select`), overlapping within and across layers.
+
+**Why it was never priced.** The only runner for it is `/tmp/run_projection_parity.sh`, whose invocation is `--reps 1 --warmup 0` — the run exists to prove `199/199` edges convert and the outputs are finite, which it does (`runs/projection_correctness_40l.4jZHs3`). 12.62.146 states the remainder plainly: *"Numerical comparison and idle-node TPOT remain pending."* So the second structure has a correctness result and no performance result.
+
+**Two hard constraints read off the guard at `:242`.** `MEGA_PROJECTION_SLOTS` requires `MEGA_GRAPH_SLOTS and not a.pdl`, so it cannot be run with `--pdl 1`; PDL has to be expressed as captured graph edges via `DSV41_GRAPH_PDL=1`. And `MEGA_GRAPH_SLOTS` requires `not (FUSE or MEGA_FUSE_CHAIN or SA_MEGA_DSM)`, so Arms A and B are mutually exclusive by construction — they are two launch structures for the same arithmetic, not two flags on one.
+
+**The measurement that settles it.** `/tmp/run_projection_parity.sh` with `--reps 16 --warmup 4` instead of `--reps 1 --warmup 0`, `DSV41_GRAPH_PDL=1 DSV41_MEGA_XLAYER_PDL=1`, 40 layers, idle node. Nothing about the arithmetic changes between the arms, so a median under 4734.4 us would show the per-layer drain is worth more than every kernel-internal optimisation this thread has attempted, and the gap to 2500 us would be a scheduling problem rather than a GEMM problem. `DSV41_E2E_ONE=1` in that runner also needs checking against `--reps`, since a single-pass harness may not be the timing harness.
+
+### 12.62.148 Why the Mega launch structure cannot be replayed: `gen` is carried across the very edge PDL opens
+
+12.62.147 left two facts needing one explanation: the projection-slots arm is correct for exactly one replay, and the comment at `e2e_decode.py:2624` says a barrier-less chain "can spin in the *next* launch". Both are the same defect, and it sits in `core.cuh`.
+
+**The launch number is a value passed backwards in time.** Under `STATIC_RESET_IN_KERNEL`, `kernel_begin` self-arms the kernel off a device counter:
+
+- `core.cuh:686` — at kernel entry, thread 0 of every SM does `gen = *(unsigned const volatile *)g.gen_ptr + 1;`
+- `core.cuh:785` — at kernel exit, SM 0 does `*g.gen_ptr = gen;` under the comment *"read by the next launch (after this one ends)"*
+
+Every per-launch piece of state hangs off that number: `dbuf_par = gen & 1u` (`:640`, `:751`) indexes this GPU's double-buffered state — `par_bytes`, the counters, `tmem_alloc` — and `rg_set() = gen % EXCHANGE_SETS` (`:217`) picks which exchange set a publish lands in.
+
+**The grid barrier depends on `gen` being unique.** `core.cuh:769` and `:781` are `while ((int)(cnt_ld(g.arrive) - gen * gridDim.x) < 0) { }`. Both wait for this launch's `gen * gridDim.x`-th arrival, so it is an identity, not a delta: it is only a barrier while no earlier launch has already produced that many arrivals.
+
+**PDL removes exactly the property `gen` is built on.** The end-of-kernel write at `:785` is ordered against the next launch by the graph edge, whose meaning is *the upstream node completed*. A programmatic edge changes that meaning to *the upstream node has signalled* (`griddepcontrol.launch_dependents`), so the dependent kernel's CTAs launch while the upstream one is still running. The dependent reads `g.gen_ptr` **before** the upstream wrote it, computes the same `gen` as the launch already in flight, and then:
+
+1. `cnt_ld(g.arrive) - gen * gridDim.x >= 0` is already true from the previous launch's arrivals, so the "grid barrier" passes immediately and tasks start before their peers of this launch are there;
+2. `dbuf_par` and `rg_set()` select the buffer generation the in-flight launch is still using, so a publish overwrites the set a peer is reading;
+3. `*g.gen_ptr = gen` at the exit writes back an unchanged value, so the next dependent reads the same number again — the state is stuck rather than advancing one per launch.
+
+Items 1-2 are the measured symptom `e2e_decode.py:173` describes (first replay bit-identical, later replays a different fixed point that moves with the warm-up count, first divergence at `attn3.x_out`); item 3 is the hang at `:2624`. Both are races on `gen`, not parity bugs — which is what that comment already concluded without naming the counter.
+
+**So the two facts are one defect.** The fused arm never meets it because a whole-device drain between layers means the dependent cannot start early, so `:785` is always visible in time; it pays ~92.8 us per layer for that ordering. The projection-slots arm opens the edge and inherits the race, which is why its only runner is `--reps 1 --warmup 0` and why 12.62.146's *"idle-node TPOT remain pending"* has no way to be filled in as written.
+
+**The shape of the fix.** `gen` has to be claimed rather than inherited: `gen = atomicAdd(g.gen_ptr, 1) + 1` at kernel entry, with the end-of-kernel store at `:785` deleted. A claim at entry is unique per launch no matter how many launches overlap, so all three items above hold: the barrier identity is fresh, the parity and exchange-set selectors differ from the in-flight launch, and nothing is left to be written back. The exchange protocol's own requirement — *"a consumer reads in launch n what its peers publish in launch n"* (`core.cuh:695`) — is about `n` being unique, not about `n` being written by the previous launch, so it survives the change. Two things need care and are worth checking in the code before running anything: whether any reader depends on `g.gen_ptr` meaning *last completed launch* rather than *this launch* (`:154`'s comment describes the value as the launch number in device memory, and `MEGA_GRAPH_SLOTS` has a different, host-set path at `:793`), and whether `EXCHANGE_SETS` is wide enough for the extra launches that can now be simultaneously live.
+
+This is the highest-value item found in this thread: it is the only blocker between the tree and a timed Mega-structure measurement, and the fused arm's per-layer drain is worth more than every kernel-internal change attempted so far.
+
+### 12.62.149 The reference is 2.3 ms, not 3460.8 us: what that does to the target
+
+The tree had no record of sgl-nvidia-mega's own timing. The only place a Mega number appeared was 12.62.135's line "*sgl-nvidia-mega's 3460.8 µs baseline is 86.5 µs per layer*", and that is wrong: **3460.8 µs is Mirage's own earlier FUSE+GRAPH configuration**, cited everywhere else as where every later Mirage arm is compared from (12.62.125 through 12.62.134). Mega runs about **2.3 ms**. Corrected in that entry, in 12.62.145 and in 12.62.147.
+
+The per-layer ledger, 40 layers:
+
+| configuration | step | per layer | vs Mega |
+|---|---|---|---|
+| sgl-nvidia-mega | ~2300 us | 57.5 us | 1.00x |
+| **target** | 2500 us | 62.5 us | 1.087x |
+| Mirage best recorded FUSE+GRAPH (3460.8) | 3460.8 us | 86.5 us | 1.505x |
+| Mirage current tree, fused parity arm | 4734.4 us | 118.4 us | 2.058x |
+| Mirage 148-CTA plain launch | 4748.9 us | 118.7 us | 2.065x |
+
+**Three consequences, and the first one changes the feasibility judgement.**
+
+The target sits *above* Mega, not below it. 12.62.135 concluded "*62.5 µs per layer, which is 28% faster than Mega*", which framed 2500 µs as requiring Mirage to beat the architecture it was ported from. At 57.5 µs per layer Mega leaves **8.7% of headroom** over the target. The goal is to land within 8.7% of Mega, which is a materially different problem from beating it by 28%.
+
+Mirage's own best was never at parity either. 3460.8 µs is **1.50x Mega** — 1160.8 µs, or 29 µs per layer, of structural gap that predates every change in this thread. So the gap is not something the recent mega-parity work introduced; it was there in the configuration that was quoted as the reference. That also means the 2.5 ms target needs **960.8 µs** off the best recorded number, not 2234 µs off the current tree.
+
+The current tree is 1273.6 µs behind its own best. Six mega-parity defines (`DSV41_MOE_MEGA_W13_PACK`, `DSV41_MOE_MEGA_W2_PACK`, `DSV41_MOE_LAMPORT`, `DSV41_MOE_MEGA_FINALIZE`, `DSV41_MOE_MEGA_SWIGLU`) and `DSV41_MOE_BALANCED_EP` all entered after the 3460.8 configuration, and `DSV41_MOE_MEGA_W2_PACK` has since become mandatory to compile. So "aligned to Mega" and "as fast as Mirage's best" are two different targets, and the tree currently satisfies neither: it is 2.06x Mega and 1.37x its own best.
+
+**Why this makes the launch structure the whole story.** At 118.4 µs per layer against Mega's 57.5, the fused layer spends **60.9 µs per layer, 60.6% of its own time**, on work Mega does not do in that form. 12.62.148 identifies that work: a whole-device drain at every layer boundary because `gen` cannot be claimed uniquely while a programmatic edge lets the next layer start. Mega reaches 2.3 ms by paying no such drain — 39 cross-layer `moe -> attn` edges in the projection-slots arm are the same mechanism, and `sm103` uses it at a finer grain throughout. Every kernel-internal optimisation measured in this thread — the 148-CTA line (−15.5 µs), the staged split (+2305.6 µs), the 8-warp attention (inert) — is an order of magnitude smaller than that 60.9 µs per layer.
+
+So the corrected reference does not just change a number. It removes the pessimism of 12.62.143 and 12.62.145: those concluded the SM count had no headroom to give, which stands, but they were written against a reference that was already 1.50x Mega, so "the SM count is not the lever" and "the tree cannot reach Mega" got conflated. The lever is the launch structure, it is identified, and the target is inside Mega's own number by 200 µs of slack.
+
+### 12.62.150 Mega is work-sized kernels, not persistent kernels, and that is the actual divergence
+
+12.62.147 framed the two arms as two launch *structures* and left "persistent" as though both sides had it. Read from the code, they do not, and the difference is sharper than a per-launch tax.
+
+**Mega's kernels are sized to their work.** `sm103/attention/core_lean.py:283` launches the decode attention core at grid `(splits, rows, 1)` — it grows with the row count and never with the device. `q_cluster`, `q_norm_gemm`, `reindex_select`, `wo_a`, `wo_b_split`, `all_reduce_mhc`, `hc_coeff`, `two_shot_mhc`, `routed_expert_gemm`, `swiglu_ll`, `lm_head_mxfp8` are the same shape of thing: one small purpose-built kernel per stage, driver-launched, pulled together by PDL. A stage can be a handful of CTAs. Nothing is reserved, nothing is co-resident by contract, and no kernel spans a layer.
+
+**The two exceptions are narrow.** `sm103/moe/routed_expert_gemm.py` says "persistent schedule, PDL" — that is persistence *inside one kernel* (its CTAs loop over 8-row tiles until the work list is empty), which is a scheduling strategy for a single launch and not a kernel that outlives a stage. `sm103/markov.py` is genuinely cooperative, `cudaLaunchCooperativeKernel` with `max_ctas` as the co-residency bound, and it belongs to the DSpark draft's Markov chain — speculative decoding, not the target decode path.
+
+**Mirage inverts those two.** `static_schedule.py:419` launches every kernel with `grid="static_mk::NSM"`, and `:813`/`:943` reserve `cfg.gridDim = dim3(static_mk::NSM)`. So each kernel is device-wide by construction and the launch requires one fully resident wave (`cudaOccupancyMaxActiveClusters`, `:665`), because the kernel's start barrier — `hello >= gen` across ranks, then `cnt_ld(g.arrive)` across CTAs — is only a barrier if every CTA is already resident. That is what the whole persistent megakernel exists to buy: intra-layer communication through shared memory and DSM instead of global memory, with cheap barriers.
+
+**So the divergence is co-residency, not launch count.** Mega gives that up — its stages talk through global memory and PDL — and buys the freedom to size each kernel to its work and overlap stages within a layer and across layers. Mirage keeps intra-layer locality and pays a device-wide drain every time a kernel ends, because there is no such thing as a partial drain of a fully resident grid.
+
+**This corrects 12.62.147's recommendation.** The projection-slots arm is named `mega_slot_attn` and splits a layer into five launches, which reads like Mega's structure. It is not. `static_schedule.py:538` still launches each of those five at `gridDim = static_mk::NSM`, with `slot_pdl=True` supplying the PDL trigger. So that arm trades one device-wide drain per layer for **five**, and recovers overlap only across the boundaries it opens. Whether it wins is an empirical question with a genuinely uncertain sign — it could plausibly lose, since four extra device-wide drains can exceed the overlap gained. It is no longer the obvious next step it looked like in 12.62.147, and the argument for timing it changes from "this is Mega's structure" to "this measures what PDL overlap is worth under Mirage's co-residency constraint."
+
+**What the real move would be.** Either accept co-residency and drive the drain down, or drop co-residency per stage the way Mega does — which means giving up the DSM/shared-memory intra-layer handoffs and rebuilding the layer as work-sized kernels over global memory. The second is a re-architecture, not a flag. The first is what the tree has been doing, and 12.62.149 shows it is 60.9 us per layer behind Mega, so the drain is the whole of the gap.
+
+### 12.62.151 Where the 1273.6 us actually is, measured per SM per task
+
+The last per-task profile in the tree is `runs/opt_b70_tt40/task_times.json` (3713.9 us step, 40 fused layers, 148 SM rows per layer, `t0`/`start`/`end`/`busy` per task). Rejected to per-layer span, per-SM busy and per-node share, it settles three questions and retires one of this thread's own explanations.
+
+**The layer span is set by the slowest SM, not the average.** Per layer: span **81.9 us**, SM-mean busy **71.2 us**, SM-max **81.6 us**. So 71.2 us of the 81.9 is real work and **10.4 us is drain**, the gap between the first SM finishing and the last one. Utilization is **87.0%**. Summed over 40 layers the span alone is 3275.6 us, and the step is 3713.9 us, so **438.3 us of the step is not inside any layer span** — inter-kernel boundaries, matching 12.62.137's 11.2 us per layer.
+
+**The drain is imbalance, and it is fixable in principle.** `fused20/24/28/32/36` run 109-134 us spans against the ~72 us of `fused3/4/5/10/17`, and those five are exactly the layers `swiglu_moe_experts` spikes on. The critical SM of those layers sits 28-50 us above the SM-mean. That is the 417 us bucket, confirmed as imbalance inside the MoE rather than anything structural.
+
+**The work itself is 2848.9 us over 40 layers and 95% of it is three nodes.**
+
+| node | SM-busy | tasks | share | avg/task |
+|---|---|---|---|---|
+| `swiglu_moe_experts` | 164789.2 us | 5920 | 39.1% | 27.84 us |
+| `gemm_fp8_tile` | 150526.1 us | 9406 | 35.7% | 16.00 us |
+| `gemm_tile` | 71361.3 us | 4435 | 16.9% | 16.09 us |
+| `sum_store` | 8683.0 us | 3200 | 2.1% | 2.71 us |
+| `indexer_score` | 7394.3 us | 814 | 1.8% | 9.08 us |
+| `hc_post_combine` | 7363.7 us | 320 | 1.7% | 23.01 us |
+| `sparse_attn` | 6878.0 us | 192 | 1.6% | 35.82 us |
+
+**The precision hypothesis is dead.** Mirage's MoE weights are already `MXFP4: e2m1 with an e8m0 scale per 32 (the checkpoint's, unchanged)` (`swiglu_moe_experts.cuh:3`), and Mega's routed GEMM reads `the same shuffled MXFP4 weights` (`routed_expert_gemm.py:9`, TMA map `[E, m, k / 2]` at `:418`). Same weights, same format, same expert set. So the 164.8 us per layer Mirage spends in `swiglu_moe_experts` against Mega's whole 57.5 us per layer is not a precision difference; it is Mirage doing the same arithmetic far less efficiently.
+
+**The per-node targets, for 40 layers at 148 SMs.** Against the 2500 us target the step must lose 960.8 us from the best recorded 3460.8, or 2234.4 us from the current 4734.4. In task-busy terms the whole step is 421.6 ms of SM time; the target per-SM budget is 2500 us x 148 = 370.0 ms, so **51.6 ms of SM busy time has to go, which is 12.2% of the work**. `swiglu_moe_experts` alone is 39.1% of it: cutting that node by 31% (164.8 to 113.7 us per layer) covers the entire deficit with nothing else touched. The same 51.6 ms could come from `gemm_fp8_tile` −34%, or from the three GEMM-class nodes together −9%.
+
+**This corrects 12.62.147 and 12.62.150.** Those argued the per-layer drain was the whole gap, on the strength of comparing fused-layer spans against Mega's per-layer number. The measured split is 71.2 us of work and 10.4 us of drain inside each layer, plus 11.0 us of boundary outside it: dropping the drain and the boundary entirely — an ideal launch structure — lands at **2849 us**, which is *above* the 2500 us target. So the launch structure is worth up to 865 us and is necessary, but it is not sufficient; **51.6 ms of SM-busy work has to come out of the three GEMM nodes as well**, and that is a kernel problem, not a scheduling one.
+
+### 12.62.152 PDL is compiled in but has no early trigger on the fused path, and its ceiling is 254 us anyway
+
+The natural objection to 12.62.151 is that PDL already removes launch overhead, so the 11.0 us per layer of inter-kernel boundary should already be gone. It is not, for a reason that is visible in three places at once.
+
+**The trigger is selected at compile time, and neither value that reaches the fused chain fires early.** `config.cuh:168` defines `STATIC_PDL_TRIGGER`: `0` fires at the kernel's end, `1` at its start, `2` when a CTA *starts a `residual_add` task*. `dsv41_static_layer.py:678` and `:2114` compile `-DSTATIC_PDL_TRIGGER={int(pdl)}`, i.e. straight from `--pdl`. So:
+
+- every runner in this tree passes `--pdl 0` → `PDL_TRIGGER=0` → the signal is emitted implicitly at kernel end, which is exactly what a plain graph edge already means. Converting the edge to programmatic therefore buys nothing.
+- leaving the flag off → `PDL_TRIGGER=2`, the header default. But mode 2 emits from `residual_add.cuh:110`, and **the fused mega chain has no `residual_add` node**: its 40-layer plan contains `act_quant, allreduce_send, ckv_post, compressor, gather_f32, gemm_fp8_tile, gemm_tile, hc_coef, hc_post_combine, index_k_post, indexer_q, indexer_score, indexer_topk, kv_post, q_norm, sparse_attn, sum_store, swiglu_moe_experts, topk_route` and nothing else. So mode 2 never fires either, and the node falls back to the same implicit end-of-kernel signal.
+
+Only `PDL_TRIGGER=1` emits early (`core.cuh:683`), and that is the mode with the full-width race from 12.62.148: the dependent reads `g.gen_ptr` at entry, which the producer writes only at `core.cuh:785` near its end. So the modes are "no overlap" and "overlap with an unsynchronised launch number", and the tree runs the first one.
+
+**Its ceiling is small.** The measured inter-layer gap is **6.5 us, 254 us over the 39 gaps of a step** (12.62.73, `FINDINGS_correctness.md:6318`). That is what launch latency is worth in this system: `4734.4 - 254 = 4480.4 us`, still 1980 us above the target. Everything PDL could do, done perfectly, closes 5.4% of the gap.
+
+**The drain is not launch overhead and PDL cannot touch it.** The 10.4 us per layer from 12.62.151 is the critical SM running past the SM-mean — 81.6 us of SM-max against 71.2 us of SM-mean. PDL lets a dependent kernel's CTAs launch early and run their prologue before `griddepcontrol.wait`, but their *tasks* still need SM resources, and the current kernel's 120 CTAs hold every SM until they retire. There is no free SM to run the next layer's `swiglu_moe_experts` tile on. So the drain is occupancy, not latency, and it stays until either the grid is not fully resident or the slowest SM stops being slow.
+
+**The two are additive and both smaller than the work.** 254 us of boundary plus 416 us of drain is 670 us, against the 2234.4 us that has to come out of the current tree, and against the 51.6 ms of SM-busy time (12.2% of the work) that 12.62.151 shows is the other half. PDL is worth doing — it is 254 us for a scheduling change — but the fused chain's problem is that its `swiglu_moe_experts` (`39.1%` of SM busy), `gemm_fp8_tile` (`35.7%`) and `gemm_tile` (`16.9%`) tasks take longer per unit of work than Mega's, not that the launches between them are slow.
+
+### 12.62.153 The balancing floor is the SM-mean, so the MoE can give 416.9 us and not 1483.6
+
+12.62.151 reported that `swiglu_moe_experts` runs 17.8-60.8 us per task within a layer (`fused3`), a 3.2x spread against a 19.2 us median, on `one_task_per_sm=True` — one task per SM owning 164 consecutive experts. The obvious inference, that evening the MoE across SMs recovers the spread, is wrong, and the arithmetic that refutes it also pins the real budget.
+
+**Evening the MoE out is worse than leaving it alone.** Simulating "give every SM the MoE mean" and recomputing each layer's slowest SM: the 40-layer max-total sum rises from **3265.8 to 3416.4 us**, i.e. **-150.6 us**. The reason is that the MoE mean per SM is 27.8 us against a current max of 64.9, so handing every SM the mean *adds* work to SMs that are already the critical path because of the GEMM nodes, and the critical path is not necessarily a MoE-heavy SM. A naive rebalance moves work onto the wrong SMs.
+
+**The correct model is a freely placeable quantity.** MoE work is a queue of independent (token, expert) pairs, so any distribution is legal. With `other_i` the non-MoE busy time of SM `i` and `S` the layer's total MoE work, the best achievable slowest SM is `max(max(other_i), (sum(other_i) + S) / n)` — you cannot go below the heaviest SM's non-MoE work, and you cannot go below the mean. Evaluated per layer over 40 layers:
+
+| quantity | 40-layer sum |
+|---|---|
+| slowest SM as it runs now | 3265.8 us |
+| floor with the MoE freely placeable | **2848.9 us** |
+| of which: bound by the mean | 2848.9 us |
+| of which: bound by the heaviest non-MoE SM | 2302.9 us |
+
+**The floor is the mean, and the recoverable amount is 416.9 us.** That is the same 417 us bucket 12.62.137 estimated and it is now exact. Two things follow that the naive spread-per-node view got backwards:
+
+**The MoE being 39.1% of the work does not make it worth 39.1% of the drain.** Balancing can only recover the drain, which is `span - mean`, and the drain is the same 10.4 us per layer regardless of which node causes it. The MoE's 39.1% share matters for the *work* budget, not the drain budget. Cutting the MoE mean is a different lever from balancing it.
+
+**After balancing, the schedule has nothing left to give.** The floor 2848.9 us is a hard floor for *this* amount of work: the mean per SM is 71.2 us per layer and no assignment of the MoE can be below it. So the 2500 us target needs the mean itself to fall by 8.7 us per layer, **12.2% of the work**, which is 51.6 ms of SM-busy time over the step. Adding the two budgets:
+
+| term | 40 layers |
+|---|---|
+| span as it runs now | 3265.8 us |
+| recoverable by perfect MoE balance | -416.9 us |
+| span at the balance floor | 2848.9 us |
+| inter-kernel boundary, directly measured | +254.0 us (6.5 us x 39) |
+| best case with the current work | 3102.9 us |
+| target | 2500.0 us |
+| **still to come out of the work** | **602.9 us** |
+
+So even perfect balancing plus perfect PDL lands at 3102.9 us, and the remaining **602.9 us** has to be work reduction — consistent with 12.62.151's 51.6 ms of SM-busy (which is 602.9 us of span plus the extra the boundary carries), and it cannot come from the scheduler.
+
+**One caveat that makes this a hypothesis, not a result.** `task_times.json` is from `runs/opt_b70_tt40`, the 3713.9 us configuration, which predates the mega-parity defines the current tree compiles. Its absolute numbers describe that configuration; the per-node shares and the balance floor probably carry over, but the **1273.6 us regression to 4734.4 us has never been profiled per task**. `runs/fl_40l.*/task_times.json` from the profiled run started at this point is what settles whether the regression is MoE work, GEMM work, or a longer span at the same work.
+
+### 12.62.154 Six-slot acceptance check: replay passes; idle TPOT and Mega parity remain open
+
+Run only the new arm on 8×B300: 40 layers, B=1, Attention TP8, balanced routed MoE TP4 × EP2, row 0, token 5, position 31906. The graph uses native paged KV, packed MoE, the split-loader GEMM2 pipeline, the shared SwiGLU/MXFP8 fold, and a separate Hop B collector.
+
+```bash
+DSV41_MOE_MEGA_SHARED_FOLD=1 DSV41_MEGA_HOP_B_SPLIT=1 \
+DSV41_MEGA_CHECK_REPLAYS=4 DSV41_GRAPH_PDL=1 DSV41_MEGA_XLAYER_PDL=1 \
+DSV41_MEGA_PARITY_WIP=1 MOE_EXTRA_FLAGS=-DDSV41_MOE_MEGA_GEMM2_PIPE=1 \
+DSV41_E2E_DUMP_LOGITS=acceptance_logits.pt DSV41_E2E_ONE=0 \
+REPS=60 WARMUP=4 bash /tmp/run_projection_tpot.sh 40
+```
+
+- `runs/projection_correctness_40l.mpAGum/run.log`: 239/239 programmatic edges, including 39/39 cross-layer edges. Across four fixed-input replays, all 161 outputs per rank (40 Attention and 40 MoE `x_out`/`streams_out` pairs, plus logits) were finite and bitwise stable on all eight ranks.
+- Shared-node diagnostic: 10.7014 ms median (p10 10.3026, p90 15.5326). A foreign GPU process had an allocation at launch; another GPU job was visible after the run and started during the run window. The <2.5 ms idle-node criterion remains unmeasured. The saved idle Mirage FUSE+GRAPH baseline is 3.4608 ms (`runs/fp32_ep2_40l.jyLKjm/run.log`); it was not rerun. No clean performance delta is available.
+- Saved Mirage FP32 EP2 regression reference at the same token and position (`runs/fp32_ep2_dump_40l.w9N6uh/logits.bin`): candidate/reference greedy IDs 100442/114391, relative RMS 1.406, cosine 0.0084, top-10 overlap 0/10. This is a cross-path logits comparison against Mirage. Layerwise numerical parity against the actual `sgl-nvidia-mega` path remains open; the fixed-input replay check establishes determinism only.
+
+Follow-up: `runs/sixslot_chain.XIDKcT` contains the 160 rank-0 post-graph BF16 output tensors (`DSV41_E2E_CHAINDUMP=<dir>`, `REPS=1 WARMUP=1`, otherwise the same six-slot flags). Against the saved FP32 EP2 layer dumps, the first externally visible divergence is **L0 Attention**, before the first MoE: relative RMS 1.3772 and cosine 0.0549 for `x_out`; relative RMS 1.0705 and cosine 0.0602 for `streams_out`. The dump reuses the same token and position; the harness fills synthetic KV and the candidate converts it to native packing. These boundary outputs do not identify which of the Attention core, `wo_a`, `wo_b`, and TP reduce/mHC first diverges. Compare those intermediates with a common logical L0 input/KV. The one timed replay in `runs/projection_correctness_40l.ewNbyS/run.log` was 4.5178 ms on the shared node and is not an idle-node measurement.
+
+PV follow-up: the saved L0 `wq_b_part` dump matches candidate TP rank 6 byte for byte. On that rank, the non-RoPE `o_q` relative RMS falls from 1.1234 to 0.01653 when using warp PV with native KV and tiled QK (`runs/projection_correctness_1l.w8JiEr`). L0 Attention `x_out` falls from 1.3772 to 0.02165. Tensor-core PV still reproduces the large L0 error with split softmax (`runs/projection_correctness_1l.I35vJS`); the tile accumulator address correction alone also leaves that error unchanged. Warp PV is the default in the projection-slot path (`DSV41_MEGA_PV_MODE=warp`).
+
+The 40-layer warp-PV run (`runs/projection_correctness_40l.VMFzNt/run.log`, chain `runs/sixslot_pvwarp_chain.WXwjS2`) retained 239/239 programmatic dependencies with four finite, bitwise-identical replays across eight ranks. Against the saved Mirage FP32 EP2 path, L1 Attention `x_out` relative RMS is 0.1330 and logits relative RMS is 1.3467 (greedy 129276 vs 114391). With L1 pinned to the saved L0 MoE `x_out` and `streams_out` (`DSV41_E2E_PIN_LAYER=1 DSV41_E2E_PIN_CHAIN=<saved-dump>`, two-layer graph), L1 Attention relative RMS falls to 0.02756 and L1 MoE to 0.02779 (`runs/sixslot_pin_l1.eefq2n`). These results concern the fixed synthetic-KV fixture; end-to-end numerical parity and idle-node latency remain open.
+
+**Attention output rounding.** The saved EP2 path applies inverse RoPE and 32-element E4M3 block rounding before `wo_a`. The six-slot path supplied BF16 and applied inverse RoPE inside `wo_a`. Offline re-quantization of rank 6's non-RoPE channels with the saved scales reduced the `o_q` relative RMS from `1.6530e-2` to `2.6702e-6`. The `DSV41_WOA_LEGACY_O_ROUND` candidate moves inverse RoPE to the attention epilogue and reproduces that rounding before storing the BF16 slot buffer. `wo_a` consumes the already-rotated values; the graph slots and dependency flags stay the same.
+
+The B=1 TP8 L0 candidate (`runs/projection_correctness_1l.E8xOS1`) has full `o_q` relative RMS `2.2755e-6` on rank 6, whose quantized `wo_a` output matches the saved `oa_q` payload and scale buffer byte for byte. On all eight ranks, `x_out` improved from `2.1648e-2` to `2.2135e-5` and `streams_out` from `2.1506e-2` to `2.0994e-5`, compared with `runs/fp32_ep2_dump_40l.w9N6uh`. The experiment is opt-in via `MOE_EXTRA_FLAGS="-DDSV41_MOE_MEGA_GEMM2_PIPE=1 -DDSV41_WOA_LEGACY_O_ROUND=1"` with `DSV41_MEGA_PARITY_WIP=1 DSV41_MOE_MEGA_SHARED_FOLD=1 DSV41_MEGA_HOP_B_SPLIT=1 DSV41_GRAPH_PDL=1 DSV41_MEGA_XLAYER_PDL=1 DSV41_E2E_DUMP_ATTN0=1 DSV41_E2E_ONE=0 REPS=1 WARMUP=1 bash /tmp/run_projection_l0_debug.sh 1` on the B300 node. The 40-layer candidate (`runs/projection_correctness_40l.XRZ1Sx`, chain `runs/sixslot_legacy_round_chain.NrmeeF`) preserves 239/239 programmatic edges and passes four finite, bitwise-identical replays of 161 outputs on all eight ranks. Against saved EP2, `x_out` relative RMS is `2.2135e-5` after L0 Attention, `2.6163e-3` after L0 MoE, `5.3251e-2` after L1 Attention, and `1.3741` after L39 MoE. Logits relative RMS is `1.3729` (previous warp-PV candidate `1.3467`); greedy token is `24305` vs reference `114391`. For the 40-layer command, use layer count `40` and add `DSV41_E2E_CHAINDUMP=<chain-dir> DSV41_E2E_DUMP_LOGITS=logits.bin DSV41_MEGA_CHECK_REPLAYS=4`. Candidate logits are a Torch archive; reference logits are raw FP32. The node was shared, so this run is correctness-only.
+
+With reference L0 MoE outputs pinned, L1 Attention `x_out` is `4.2077e-3` and L1 MoE `x_out` is `4.3476e-3` (`runs/sixslot_legacy_round_pin1.FSlmod`). Disabling shared-expert folding (`runs/sixslot_legacy_round_unfold.teJwvG`) or the routed GEMM2 pipeline (`runs/sixslot_legacy_round_nopipe.WICrtw`) preserved the two-layer errors. Pinning L0 MoE to the saved `attn00_x_out.bin` and `attn00_streams_out.bin` via `DSV41_E2E_PIN_MOE0=<reference-dir>` retained `2.6162e-3` relative RMS at its `x_out` (`runs/projection_correctness_2l.aHwWNS`, chain `runs/sixslot_pin_moe0.xwV5i5`, all 11 PDL edges). Enable `DSV41_E2E_DUMP_MOE0=1` with the same two-layer command to collect rank-local routing pairs and expert rows. The six expert IDs match; aligned route weights differ by at most one FP32 ULP. Rank 6's shared-expert `sd_part` is byte-identical to the saved reference, while its routed rows aligned by expert ID differ by `1.7095e-2` relative RMS before collection. With the same pinned inputs, `DSV41_MOE_MEGA_SWIGLU=0` selects the reference routed SwiGLU arithmetic and lowers aligned rank 6 routed-row relative RMS from `1.7095e-2` to `1.6700e-3`, L0 MoE `x_out` from `2.6162e-3` to `1.2270e-3`, and L1 Attention `x_out` from `5.1207e-2` to `4.1546e-2`. All 11 PDL edges remain programmatic (`runs/projection_correctness_2l.JrQRWS`, chain `runs/sixslot_pin_moe0_legacy_swiglu.fn5lhj`). The 40-layer unpinned run with the same SwiGLU switch (`runs/projection_correctness_40l.QppkN8`, chain `runs/sixslot_legacy_swiglu_chain.lIiPZG`) retained all 239 programmatic edges and passed four finite, bitwise-identical replays of 161 outputs on each of eight ranks. Relative `x_out` RMS was `1.2239e-3` after L0 MoE, `4.1783e-2` after L1 Attention, and `1.3275` after L39 MoE. Logits RMS fell to `1.3155`; greedy token was `91005` vs reference `114391`.
+
+With the reference SwiGLU and pinned MoE inputs, `DSV41_MOE_MEGA_FINALIZE=0` retains FP32 through GEMM2 row weighting and local summation while keeping the BF16 Lamport transfer. The aligned rank 6 routed rows reached `7.5187e-8` relative RMS; L0 MoE `x_out` was `9.4688e-4` and L1 Attention `x_out` was `4.7578e-2` (`runs/projection_correctness_2l.LObb15`, chain `runs/sixslot_pin_moe0_fp32_finalize.viB0Az`). All 11 PDL edges remained programmatic. Adding `DSV41_MEGA_MOE_FP32_MAILBOX=1` to that pinned command selects the existing FP32 send/collect path instead of BF16 Lamport transport, retaining the six graph slots and 11/11 programmatic edges (`runs/projection_correctness_2l.gFeE6v`, chain `runs/sixslot_pin_moe0_fp32_mailbox.X7LoCh`). L0 MoE `x_out` and `streams_out` match EP2 bit for bit. L1 Attention `x_out` remains at `4.2077e-3`, equal to the standalone pinned-L1 measurement. The unpinned 40-layer candidate (`runs/projection_correctness_40l.sUixMQ`, chain `runs/sixslot_fp32_mailbox_chain.JRohmV`) kept 239/239 programmatic edges and passed four finite, bitwise-identical replays of 161 outputs on all eight ranks. Relative `x_out` RMS was `1.9399e-4` at L0 MoE, `4.2083e-3` at L1 Attention, and `5.8016e-2` at L2 Attention. Logits RMS was `1.3478` (greedy `49241` vs saved `114391`). A pinned L1 diagnostic (`runs/projection_correctness_2l.QoJFQI`, `DSV41_E2E_DUMP_ATTN_LAYER=1`) found exact matches for `x_q`, `wq_a_part`, `qr_q`, `wkv_part`, `hc_mix`, and `hc_coef` on all eight ranks. The matching reference shard, rank 6, also matched `wq_b_part` and the quantized `wo_a` output. On rank 6, decoded `o_q` relative RMS was `2.0487e-6`; across all eight ranks `h_pre` matched the reference and `x_out` and `streams_out` were mutually bit-identical. The saved reference does not contain an L1 `wo_b_part` dump, and the diagnostic `w.y` tensor is unused in this path (all zeros). With the same pinned L1 input, `DSV41_ATTN_HCP_CLUSTER=0` launched scalar mHC in its own graph slot (`runs/projection_correctness_2l.GjBXge`); its outputs were bitwise identical to clustered mHC. Switching `DSV41_WOB_CLUSTER=1` to the alternate split-K GEMM (`runs/projection_correctness_2l.fMsEIf`) also left L1 `x_out` and `streams_out` RMS unchanged (`4.2077e-3` and `4.0115e-3`). Both candidates retained 11/11 programmatic edges. A separate pinned L1 run with `DSV41_ATTN_FP32_MAILBOX=1 DSV41_WOB_CLUSTER=2` replaced only the attention `wo_b` publication dtype (`runs/projection_correctness_2l.cZs47N`, chain `runs/sixslot_pin_l1_attn_fp32.QrfGKs`). It retained 11/11 PDL edges, but `x_out` RMS moved from `4.2077e-3` to `4.5138e-3` and `streams_out` RMS from `4.0115e-3` to `4.2954e-3`. Keep BF16 attention publication as the default for reference parity. The next comparison is the live mailbox payload against the projection reconstructed independently from all eight dumped `wo_a` inputs.
+
+### 12.62.155 The current tree's profile: 120 CTAs, and the regression is the launch shape, not the MoE
+
+12.62.153 left one thing unmeasured: `task_times.json` in the tree is from the 3713.9 us configuration, and the 1273.6 us regression to 4734.4 us had never been profiled per task. It now is. `runs/fl_40l.mXvPPf` is the current tree with `DSV41_STATIC_TIMING=1 --task-times`, 40 layers, B=1 TP8, same flags as the accept run (`-DSTATIC_RING_STAGES_T16=6 -DDSV41_MOE_MEGA_W2_PACK=1`, clw=8, cache `static_cache_hop_a`). Reproduce with `LAYERS=40 REPS=4 PORT=31649 TT=1 ./one_shot.sh ttc5 run_flags.sh`.
+
+**The grid has 120 rows, not 148.** `task_times.json` for this run has 120 SM entries with work; 28 SMs (ids 120-147) record **zero busy time across all 40 layers**. The `opt_b70_tt40` file has 148 rows, all with work. The two profiles are not the same machine shape, and that by itself is the regression.
+
+| | tt40 | current |
+|---|---|---|
+| SMs carrying work | 148 | **120** |
+| total SM-busy work | 421.6 ms | 451.4 ms |
+| work per active SM | 71.2 us/layer | 94.0 us/layer |
+| span (slowest SM) | 81.6 us/layer | 110.5 us/layer |
+| span, 40-layer sum | 3265.8 us | 4421.4 us |
+| intra-layer drain (span - mean) | 10.4 us/layer | 16.5 us/layer |
+
+The timing build's span is 4421.4 us; the same flags without the timing build measured **median step 5051.6 us** in `runs/fl_40l.GxFxX7`, against the 4734.4 us on record. The timing build adds stamps, so its span is not the production number; the *composition* is what it is for.
+
+**The 1155.6 us increase decomposes exactly three ways.**
+
+| cause | per layer | 40 layers |
+|---|---|---|
+| 148 -> 120 active SMs at the old per-SM work | +16.6 us | **+664.4 us** |
+| more work in total (421.6 -> 451.4 ms) | +6.2 us | +248.0 us |
+| worse balance (drain 10.4 -> 16.5) | +6.1 us | +244.2 us |
+
+The first term is 57% of the regression and it is pure arithmetic: `71.2 x 148/120 = 87.8`, plus the 6.2 us of extra work gives the observed 94.0. Nothing about the kernels got slower to explain it. **The tree now launches 120 CTAs because the 8-CTA clusters demand it** (12.62.142), and that costs 28 SMs, 18.9% of the machine, before any kernel runs.
+
+**The MoE fix worked, and its gain was spent on `gemm_tile`.** Node-by-node over 40 layers:
+
+| node | tt40 | current | delta |
+|---|---|---|---|
+| `swiglu_moe_experts` | 164.8 ms | 89.1 ms | **-75.7 ms** |
+| `gemm_tile` | 71.4 ms | 145.5 ms | **+74.1 ms** |
+| `gemm_fp8_tile` | 150.5 ms | 178.8 ms | +28.3 ms |
+| `sum_store` | 8.7 ms | 11.2 ms | +2.5 ms |
+| `sparse_attn` | 6.9 ms | 8.8 ms | +1.9 ms |
+| `hc_post_combine` | 7.4 ms | 7.4 ms | 0.0 ms |
+| `indexer_score` | 7.4 ms | 6.9 ms | -0.5 ms |
+| `allreduce_send` | 1.2 ms | 0.5 ms | -0.7 ms |
+
+The balanced-EP change cut the MoE from 39.1% of the work to 19.7%, a real 75.7 ms win, and `gemm_tile` (wo_a, now carrying the inverse-RoPE fusion) grew by 74.1 ms and cancelled it. Net work is +29.8 ms. This is why the layer did not improve.
+
+**The balance floor has moved from the MoE to the GEMMs.** Re-running 12.62.153's freely-placeable analysis against this profile: the floor is **94.0 us/layer (3761.6 us)**, and it is bound by the heaviest non-MoE SM at 96.6 us/layer (3865.3 us), not by the mean. Perfectly balancing the MoE now buys 502.4 us but the binding floor is elsewhere; balancing `gemm_fp8_tile` alone buys 659.7 us. The MoE is no longer the skew source it was.
+
+**Work is spread, but the critical SM is a stack.** No single node owns the critical path; the same four SMs (102-105) carry the heavy `gemm_fp8_tile` rank at 56.6 us/layer and also pick up `hc_post_combine` 17.6 us/layer, `gemm_tile` 15.0 and the MoE 16.8, summing to 106 us/layer. The top-15% shards of `gemm_fp8_tile` and `hc_post_combine` overlap on 0.00 of SMs on average, so the shards are not shared — the *totals* stack. `sparse_attn` is an outlier in the other direction: 8.8 ms of work on **5 SMs only** (SM0-4, 44 us/layer each), so attention is not spread at all.
+
+**What this means for 2500 us.** Two independent gaps, and neither is launch latency:
+
+- at 120 CTAs the floor with perfect balance is **3761 us**; the run is 660 us above it.
+- even at 148 CTAs with perfect balance the floor is **451.4 ms / 148 / 40 = 76.2 us/layer = 3049 us**, which is still 549 us above 2500. **Recovering the 28 SMs does not reach the target by itself**, and the target needs roughly 18% of the SM-busy work removed at the same time.
+
+So the ordering is: restore 148 CTAs (-664), fix placement (-660), then cut 18% of the work. The first is a launch-shape decision about the 8-CTA clusters; the second is the planner; the third is `gemm_tile` and `gemm_fp8_tile`.
+
+**The 664 us is a price, not yet a saving.** 12.62.144 measured the only 148-CTA shape tried so far, all 8-CTA clusters off (`DSV41_WOA_CLUSTER=0 DSV41_WOB_CLUSTER=0 DSV41_ATTN_HCP_CLUSTER=0`), at 4748.9 us against 4734.4 us for 120 clustered CTAs: the 28 recovered SMs and the loss of DSM reduction exactly cancelled. So the 664 us comes back only if a 148-CTA shape keeps the reductions, which the current kernel cannot do at width 8. That is the real design question, and it is not the same as turning the clusters off.
+
+**Caveat that limits how far this can be pushed: the working tree was mid-edit.** At the time of this profile `git status` showed 1136 uncommitted insertions across 11 files, including `tasks/swiglu_moe_experts.cuh` (+117/-), `tasks/gemm_fp8_tile.cuh` (+68/-) and `python/mirage/mpk/static_schedule.py` (+203/-), i.e. exactly the two kernels this measurement attributes time to, being changed by another session. So:
+
+- the **shape** facts are structural and stand: 120 CTAs, 28 SMs with zero work, `task_times.json` has 120 rows, the floor equals the per-active-SM mean;
+- the **node totals** (the `gemm_tile` +74.1 ms, the 5051.6 us median) describe a half-finished tree and will move when that edit lands. They are not a regression of `b484f3f0`, and this finding should not be read as one.
+
+A trustworthy before/after needs a pinned commit in its own worktree and its own build cache, measured while nothing else writes the tree.
+
+## 13.x The L0 attention, measured slot by slot (one step, T=1, pos 31906)
+
+The measurement path is now trustworthy: `DSV41_E2E_DUMP_ALL` keeps each buffer's **own dtype** (a byte buffer read
+through `.float()` is its bytes, and `buf.o_q` is a bf16 payload of 4096 values in 8192 bytes), and
+`StaticFusedLayer.captured` holds the two sublayers' *graph tensors* by name, so `DSV41_E2E_DUMP_NODES` writes
+`a.o_q`, `a.wo_a_part` (which in the Mega projection plan is the mxfp8 `oa_q` buffer, `zq_bytes(1, 1024)` = 5120
+bytes), and so on with the right dtypes.
+
+What the L0 chain does, against `/tmp/dec_ref2` (SGLang, TP8, row 0):
+
+| stage | the chain vs the golden |
+| --- | --- |
+| `o` (the attention's output, rope space, rank r) | 1.2e-3 .. 9.9e-3, cos 0.99999+ |
+| `oa` (dq of the kernel's mxfp8 buffer) | the golden's own `oa` row is **pre-quant** bf16 (`bf16(o @ wo_a^T)` reproduces it to 0), so the comparison only goes through `wo_b` |
+| `y_part` from the chain's `oa` | 5.0e-3 .. 2.4e-2, rank by rank |
+
+The verified reference chain (bf16 `o` → bf16 `wo_a`, fp32 accum, **bf16 round of its output**, mxfp8 → fp8 `wo_b`,
+fp32 partials) reproduces the golden's `y_part` to **1.7e-3**. Two things follow:
+
+1. The kernel's `wo_a`/`wo_b` arithmetic is *not* the problem: feeding the kernel's own `o` through that same scheme
+   in torch lands within 1.5e-2 of what the kernel wrote, and the kernel's `y` is as far from the golden as the
+   scheme-on-its-own-`o` is (1.1e-2 vs 1.2e-2 on rank 0, 2.4e-2 vs 2.6e-2 on rank 2). The chain's numbers come from
+   its `o`, not from a projection bug.
+2. Rounding `wo_a`'s fp32 output to bf16 *before* the mxfp8 quant is worth 4x (`9.3e-3` → `2.3e-3`). Both
+   `act_quant_parts_task` (`y[k] = bf16r(y[k]);  // the GEMM's output`) and `woa_store_quant` (`sum = bf16r(sum)`)
+   already do it.
+
+`attn64.py` (now pointed at `/tmp/dec_ref2` and at the golden's own `ct_post`/`ct_comb`) puts that 3.5e-3 in context:
+the float64 reference of the same sublayer sits **4.5e-3 .. 1.3e-2** from SGLang's own `o`, i.e. SGLang's bf16/fp8
+rounding is itself worth ~0.5%. The chain's `o` is 1.2e-3 .. 9.9e-3 from SGLang's -- closer than the exact
+computation is on most ranks. A 3.5e-3 `o` gap then becomes ~1e-2 in `y` because the mxfp8 quant of `oa` re-rounds
+it (a 3.5e-3 input perturbation moves the quantized row by ~4e-3, and `wo_b` carries that to the partial).
+
+The remaining big unknown is the **MoE sublayer**, which is still unmeasured: the golden's `L{ll}_mpost` row is not
+the MoE post's streams (`rel(L02_mpost, L03_in)` is 0.42 *inside* the golden, while `L02_apost == L03_in` exactly),
+and the chain's `moe{ll}.w["streams_out"]` shares its slot with the attention's (`SHARE_ALIAS`). Measuring it needs a
+recorded row from SGLang's MoE post or a graph tensor from the MoE's own plan.

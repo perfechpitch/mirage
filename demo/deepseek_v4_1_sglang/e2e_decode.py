@@ -238,6 +238,14 @@ NO_MOE_POST = os.environ.get("DSV41_NO_MOE_POST", "0") != "0"
 # Both launch modes use the same ported arithmetic and mailbox protocol.
 MEGA_FUSE_CHAIN = os.environ.get("DSV41_MEGA_FUSE_CHAIN", "0") == "1"
 MEGA_GRAPH_SLOTS = os.environ.get("DSV41_MEGA_GRAPH_SLOTS", "0") == "1"
+MEGA_PROJECTION_SLOTS = os.environ.get("DSV41_MEGA_PROJECTION_SLOTS", "0") == "1"
+MEGA_HOP_B_SPLIT = os.environ.get("DSV41_MEGA_HOP_B_SPLIT", "0") == "1"
+if MEGA_HOP_B_SPLIT and not (MEGA_PROJECTION_SLOTS
+                              and os.environ.get("DSV41_MEGA_PARITY_WIP", "0") == "1"
+                              and int(os.environ.get("DSV41_GRAPH_PDL", "0") or 0) > 0):
+    raise SystemExit("Hop B slots require Mega projection slots, DSV41_MEGA_PARITY_WIP=1 and DSV41_GRAPH_PDL=1")
+if MEGA_PROJECTION_SLOTS and (not MEGA_GRAPH_SLOTS or a.pdl):
+    raise SystemExit("Mega projection slots require Mega Graph slots and --pdl 0; use DSV41_GRAPH_PDL for captured edges")
 if MEGA_GRAPH_SLOTS and (FUSE or MEGA_FUSE_CHAIN or SA_MEGA_DSM):
     raise SystemExit("Mega Graph slots require DSV41_E2E_FUSE=0, DSV41_MEGA_FUSE_CHAIN=0 and DSV41_SA_MEGA_DSM=0")
 if MEGA_FUSE_CHAIN or MEGA_GRAPH_SLOTS:
@@ -248,7 +256,7 @@ if MEGA_FUSE_CHAIN or MEGA_GRAPH_SLOTS:
         raise SystemExit("Mega decode chain requires native KV, B=1 TP8, CUDA Graph and in-kernel mHC")
     sm_count = torch.cuda.get_device_properties(LOCAL).multi_processor_count
     parity = os.environ.get("DSV41_MEGA_PARITY_WIP", "0") == "1"
-    wob_cluster = os.environ.get("DSV41_WOB_CLUSTER", "2" if parity else "1")
+    wob_cluster = os.environ.get("DSV41_WOB_CLUSTER", "2" if parity or MEGA_PROJECTION_SLOTS else "1")
     hcp_cluster = os.environ.get("DSV41_ATTN_HCP_CLUSTER", "1")
     # The attention slot reserves room for the measured 120-CTA resident grid on B300.
     # Only the fused launch shares this reservation with MoE.
@@ -281,7 +289,7 @@ if MEGA_FUSE_CHAIN or MEGA_GRAPH_SLOTS:
         "DSV41_WOA_CLUSTER": woa_cluster,
         "DSV41_WOA_SHARE_READY": "1",
         "DSV41_WOB_STAGE_READY": "1",
-        "DSV41_WO_B_WARP_MXFP8": "1",
+        "DSV41_WO_B_WARP_MXFP8": os.environ.get("DSV41_WO_B_WARP_MXFP8", "1"),
         "DSV41_WOB_CLUSTER": wob_cluster,
         "DSV41_ATTN_HCP_CLUSTER": hcp_cluster,
         "WO_B_PARTS": os.environ.get("WO_B_PARTS", "4" if wob_cluster == "2" else "2"),
@@ -292,15 +300,43 @@ if MEGA_FUSE_CHAIN or MEGA_GRAPH_SLOTS:
         "DSV41_SA_V4_SWAPAB_TILE", "DSV41_SA_V4_SWAPAB_PV", "DSV41_SA_V4_TILE_SOFTMAX",
         "DSV41_WOA_INVERSE_ROPE", "DSV41_MOE_BALANCED_EP",
     }
+    # The warp PV path has validated accuracy with native KV and tiled QK.
+    # Preserve opt-in access to the TC PV implementation for numerical diagnosis.
+    pv_mode = os.environ.get("DSV41_MEGA_PV_MODE", "warp" if MEGA_PROJECTION_SLOTS else "tile")
+    if pv_mode not in ("warp", "split", "tile"):
+        raise ValueError("DSV41_MEGA_PV_MODE must be warp, split, or tile")
+    if pv_mode != "tile":
+        _mega_defines.discard("DSV41_SA_V4_TILE_SOFTMAX")
+        _flags_to_remove = {"DSV41_SA_V4_TILE_SOFTMAX"}
+        if pv_mode == "warp":
+            _mega_defines.discard("DSV41_SA_V4_SWAPAB_PV")
+            _flags_to_remove.add("DSV41_SA_V4_SWAPAB_PV")
+    else:
+        _flags_to_remove = set()
     if parity:
         os.environ.setdefault("DSV41_HCP_DATA_RANKS", "5")
-        os.environ.update({"DSV41_MOE_FP32_MAILBOX": "0", "DSV41_MOE_LAMPORT": "1"})
-        _mega_defines.update({"DSV41_MEGA_PARITY_WIP", "DSV41_MOE_MEGA_SWIGLU",
-                              "DSV41_MOE_MEGA_FINALIZE", "DSV41_MOE_LAMPORT",
+        os.environ["DSV41_MOE_FP32_MAILBOX"] = os.environ.get("DSV41_MEGA_MOE_FP32_MAILBOX", "0")
+        os.environ["DSV41_MOE_LAMPORT"] = "1"
+        _mega_defines.update({"DSV41_MEGA_PARITY_WIP", "DSV41_MOE_LAMPORT",
                               "DSV41_MOE_MEGA_W13_PACK"})
+        if os.environ.get("DSV41_MOE_MEGA_FINALIZE", "1") == "1":
+            _mega_defines.add("DSV41_MOE_MEGA_FINALIZE")
+        else:
+            _flags_to_remove.add("DSV41_MOE_MEGA_FINALIZE")
+        if os.environ.get("DSV41_MOE_MEGA_SWIGLU", "1") == "1":
+            _mega_defines.add("DSV41_MOE_MEGA_SWIGLU")
+        else:
+            _flags_to_remove.add("DSV41_MOE_MEGA_SWIGLU")
     _flags = os.environ.get("DSV41_STATIC_FLAGS", "").split()
+    # Pair the W2 weight loader with the matching kernel for the validated
+    # B=1 graph-slot parity path. Preserve explicit W2 overrides for diagnosis.
+    if parity and MEGA_PROJECTION_SLOTS and not any(
+        flag.split("=", 1)[0] in ("-DDSV41_MOE_MEGA_W2_PACK", "-UDSV41_MOE_MEGA_W2_PACK") for flag in _flags
+    ):
+        _flags.append("-DDSV41_MOE_MEGA_W2_PACK=1")
     os.environ["DSV41_STATIC_FLAGS"] = " ".join(
-        [flag for flag in _flags if not (flag.startswith("-D") and flag[2:].split("=", 1)[0] in _mega_defines)]
+        [flag for flag in _flags if not (flag.startswith("-D") and
+                                         flag[2:].split("=", 1)[0] in (_mega_defines | _flags_to_remove))]
         + [f"-D{name}=1" for name in sorted(_mega_defines)]
     )
 
@@ -976,12 +1012,23 @@ p = positions
 # The two tensors remain live at fixed addresses for CUDA graph replay.
 PIN_LAYER = int(os.environ.get("DSV41_E2E_PIN_LAYER", "0"))
 PIN_INPUT = None
+PIN_MOE0 = None
+if (pin_moe0_dir := os.environ.get("DSV41_E2E_PIN_MOE0")):
+    if T != 1 or not (MEGA_PROJECTION_SLOTS and GRAPH) or EG_ON:
+        raise ValueError("pinned MoE input requires a B=1 Mega projection graph without Engram")
+    def _load_moe0_input(name, shape):
+        with open(os.path.join(pin_moe0_dir, f"attn00_{name}.bin"), "rb") as f:
+            return torch.frombuffer(bytearray(f.read()), dtype=torch.bfloat16).reshape(shape).to(dev)
+    PIN_MOE0 = (_load_moe0_input("x_out", (T, HID)),
+                _load_moe0_input("streams_out", (T, HC, HID)))
 if PIN_LAYER:
-    if T != 1 or not FUSE or not GRAPH or not 0 < PIN_LAYER < a.layers or EG_ON:
-        raise ValueError("pinned layer input requires B=1 fused graph without Engram")
+    if T != 1 or not (FUSE or MEGA_PROJECTION_SLOTS) or not GRAPH or not 0 < PIN_LAYER < a.layers or EG_ON:
+        raise ValueError("pinned layer input requires a B=1 fused or Mega projection graph without Engram")
     source = os.environ["DSV41_E2E_PIN_CHAIN"]
     def _load_pinned_output(name, shape):
         file = os.path.join(source, f"moe{PIN_LAYER - 1}_{name}.bin")
+        if not os.path.exists(file):
+            file = os.path.join(source, f"moe{PIN_LAYER - 1:02d}_{name}.bin")
         with open(file, "rb") as f:
             return torch.frombuffer(bytearray(f.read()), dtype=torch.bfloat16).reshape(shape).to(dev)
     PIN_INPUT = (_load_pinned_output("x_out", (T, HID)),
@@ -1427,6 +1474,8 @@ def _sublayer(i: int) -> None:
     else:
         R = aR
         xx = aX                           # the post's next input = this MoE's x
+    if i == 0 and PIN_MOE0 is not None:
+        xx, R = PIN_MOE0
     _t0 = time.perf_counter() if (HOSTT and not _CAP) else 0.0
     mi.run(xx, R, emb=(None if (GATE_ON and EG_ON and i in EG_HOST) else EG_EMB.get(i)))
     if not _CAP:
@@ -1595,6 +1644,9 @@ def _reset_gen(stream=None) -> None:
 # letting one start early would have it read the previous node's output while it is still being written. The
 # filter is the node's kernel symbol name.
 GRAPH_PDL = int(os.environ.get("DSV41_GRAPH_PDL", "0") or 0)   # 0 off, 1 convert, 2 convert + print the nodes
+MEGA_XLAYER_PDL = os.environ.get("DSV41_MEGA_XLAYER_PDL", "0") == "1"
+if MEGA_XLAYER_PDL and not (MEGA_PROJECTION_SLOTS and GRAPH_PDL):
+    raise SystemExit("Mega cross-layer PDL requires projection slots and DSV41_GRAPH_PDL=1")
 _EDGE_T_PROG, _PORT_PROG, _PORT_DEF = 1, 1, 0
 
 
@@ -1617,21 +1669,19 @@ def _graph_kernel_name(lib, node) -> str:
     return name.value.decode("utf-8", "replace")
 
 
-def _pdl_edges(g) -> None:
-    """G: convert every megakernel->megakernel edge to a programmatic (PDL) edge. Runs from
-    register_capture_end_hook, i.e. after the capture and before the graph is instantiated."""
+def _pdl_edges(g, *, cross_layer_edges=0) -> None:
+    """Convert eligible edges after capture and before graph instantiation."""
     try:
         lib = ctypes.CDLL("libcuda.so.1")
         if not hasattr(lib, "cuGraphAddDependencies_v2"):
-            log("[pdl] driver has no cuGraphAddDependencies_v2; edges left default")
-            return
+            raise RuntimeError("driver has no cuGraphAddDependencies_v2")
         h = ctypes.c_void_p(g.raw_cuda_graph())
         n = ctypes.c_size_t(0)
         if lib.cuGraphGetNodes(h, None, ctypes.byref(n)) != 0:
-            log("[pdl] cuGraphGetNodes failed")
-            return
+            raise RuntimeError("cuGraphGetNodes count failed")
         nodes = (ctypes.c_void_p * n.value)()
-        lib.cuGraphGetNodes(h, nodes, ctypes.byref(n))
+        if lib.cuGraphGetNodes(h, nodes, ctypes.byref(n)) != 0:
+            raise RuntimeError("cuGraphGetNodes failed")
         t = ctypes.c_int(0)
         kind, name = {}, {}
         for i in range(n.value):
@@ -1642,26 +1692,46 @@ def _pdl_edges(g) -> None:
             log("[pdl] graph nodes: " + " | ".join(
                 "%d:%s%s" % (i, "kernel" if kind[i] == 0 else "type%d" % kind[i],
                              (":" + name[i]) if name[i] else "") for i in range(n.value)))
-        # the megakernel's symbol: the name the most kernel nodes share (the 40 layers are one symbol)
+        projection_pairs = set(zip(
+            ("mega_slot_attn", "mega_slot_wo_a", "mega_slot_wo_b", "mega_slot_mhc"),
+            ("mega_slot_wo_a", "mega_slot_wo_b", "mega_slot_mhc", "mega_slot_moe"),
+        ))
+        moe_tail = "mega_slot_moe"
+        if MEGA_HOP_B_SPLIT:
+            moe_tail = "mega_slot_moe_collect"
+            projection_pairs.add(("mega_slot_moe", moe_tail))
+        cross_pair = (moe_tail, "mega_slot_attn")
+        slot_symbols = {symbol for pair in projection_pairs for symbol in pair}
+        def _slot_symbol(symbol):
+            # NVCC reports Itanium-mangled names for these global functions.
+            return next((s for s in slot_symbols if symbol == s or symbol.startswith(f"_Z{len(s)}{s}")), "")
+
+        # The legacy fused path uses a single repeated kernel symbol.
         tally = {}
         for i in range(n.value):
             if name[i]:
                 tally[name[i]] = tally.get(name[i], 0) + 1
         if not tally:
-            log("[pdl] no kernel names; edges left default")
-            return
+            raise RuntimeError("PDL capture has no named kernels")
         mega = max(tally, key=lambda k: tally[k])
         mine = {i for i in range(n.value) if name[i] == mega}
+        slots = {i: _slot_symbol(symbol) for i, symbol in name.items()} if MEGA_PROJECTION_SLOTS else {}
+        expected = {i for i, symbol in slots.items() if symbol in {dst for _, dst in projection_pairs}}
+        if MEGA_HOP_B_SPLIT:
+            counts = [sum(symbol == s for symbol in slots.values()) for s in ("mega_slot_moe", moe_tail)]
+            if counts != [cross_layer_edges + 1] * 2:
+                raise RuntimeError(f"Hop B capture expected {cross_layer_edges + 1} producer/collector pairs; got {counts}")
+        if MEGA_PROJECTION_SLOTS and not expected:
+            raise RuntimeError("PDL capture has no projection slots")
+        covered, cross_covered = set(), set()
         ne = ctypes.c_size_t(0)
-        lib.cuGraphGetEdges_v2(h, None, None, None, ctypes.byref(ne))
-        if not ne.value:
-            return
+        if lib.cuGraphGetEdges_v2(h, None, None, None, ctypes.byref(ne)) != 0 or not ne.value:
+            raise RuntimeError("PDL capture has no readable graph edges")
         fr = (ctypes.c_void_p * ne.value)()
         to = (ctypes.c_void_p * ne.value)()
         ed = (_GraphEdgeData * ne.value)()
         if lib.cuGraphGetEdges_v2(h, fr, to, ed, ctypes.byref(ne)) != 0:
-            log("[pdl] cuGraphGetEdges_v2 failed")
-            return
+            raise RuntimeError("cuGraphGetEdges_v2 failed")
         def _ptr(x):
             if x is None:
                 return 0
@@ -1685,10 +1755,15 @@ def _pdl_edges(g) -> None:
             if a is None or b is None:
                 skip_none += 1
                 continue
-            if a not in mine or b not in mine:
+            pair = (slots.get(a), slots.get(b))
+            is_cross = MEGA_XLAYER_PDL and pair == cross_pair
+            eligible = (pair in projection_pairs or is_cross) if MEGA_PROJECTION_SLOTS else a in mine and b in mine
+            covered_kind = cross_covered if is_cross else covered
+            if not eligible:
                 skip_mine += 1
                 continue
             if ed[e].type == _EDGE_T_PROG:
+                covered_kind.add(b)
                 skip_prog += 1
                 continue
             f1 = (ctypes.c_void_p * 1)(_ptr(fr[e]))
@@ -1707,14 +1782,27 @@ def _pdl_edges(g) -> None:
                 log("[pdl] edge %d rc: remove=%d add=%d" % (e, r1, r2))
                 seen += 1
             if r2 == 0:
+                covered_kind.add(b)
                 conv += 1
             else:
                 fail_add += 1
+                restore = lib.cuGraphAddDependencies_v2(h, f1, t1, d1, one)
+                if restore:
+                    raise RuntimeError(f"could not restore graph edge {a}->{b}: CUDA {restore}")
+        if MEGA_PROJECTION_SLOTS and (covered != expected or fail_rm or fail_add):
+            raise RuntimeError(f"projection PDL covered {len(covered)}/{len(expected)} slots; "
+                               f"remove failures={fail_rm}, add failures={fail_add}")
+        if MEGA_XLAYER_PDL:
+            if len(cross_covered) != cross_layer_edges:
+                raise RuntimeError(f"cross-layer PDL covered {len(cross_covered)}/{cross_layer_edges} edges")
+            log(f"[pdl] cross-layer MoE -> Attention: {len(cross_covered)}/{cross_layer_edges} edges programmatic")
         log("[pdl] %d of %d edges converted to programmatic (symbol %s, %d nodes); "
             "skip_none=%d skip_mine=%d skip_prog=%d fail_rm=%d fail_add=%d"
             % (conv, ne.value, mega, len(mine), skip_none, skip_mine, skip_prog, fail_rm, fail_add))
-    except Exception as e:                     # a diagnostic must never cost the attempt
-        log("[pdl] failed (%r); edges left default" % (e,))
+    except Exception as e:
+        if MEGA_PROJECTION_SLOTS:
+            raise
+        log("[pdl] failed (%r)" % (e,))
 
 
 def capture_graph() -> None:
@@ -1745,7 +1833,8 @@ def capture_graph() -> None:
         for k, (lo, hi) in enumerate(_SEGS):
             g = torch.cuda.CUDAGraph()
             if GRAPH_PDL:
-                g.register_capture_end_hook(_pdl_edges)   # (DSV41_GRAPH_PDL: before instantiation)
+                g.register_capture_end_hook(
+                    lambda graph, count=hi - lo: _pdl_edges(graph, cross_layer_edges=count))
             if lo:
                 _refresh_entry(lo)   # (12.62.68) outside the graph: the entry's contents, not a copy op
             with torch.cuda.graph(g):
@@ -2329,8 +2418,14 @@ if os.environ.get("DSV41_E2E_HOP_POOL"):
 # too, not only under DEBUG: a run whose numbers are NaN must not read as a clean step.
 def _fin(t):
     if t is None:
-        return not SA_MEGA_DSM
+        return not (SA_MEGA_DSM or MEGA_PROJECTION_SLOTS)
     return t.numel() > 0 and bool(torch.isfinite(t).all())
+
+if MEGA_PROJECTION_SLOTS and os.environ.get("DSV41_E2E_ONE", "0") != "0":
+    capture_graph()
+    step()
+    torch.cuda.synchronize(dev)
+    log("Mega projection slots: one CUDA Graph replay done")
 
 bad = []
 for i in range(a.layers):
@@ -2349,12 +2444,13 @@ if lg is None:
         bad.append("head")
 elif not _fin(lg):
     bad.append("head")
-if SA_MEGA_DSM:
-    # The fused path must materialize every expected output on every TP rank.
+if SA_MEGA_DSM or MEGA_PROJECTION_SLOTS:
     failures = [None] * WORLD
     dist.all_gather_object(failures, bad, group=GROUP)
     if any(failures):
-        raise RuntimeError(f"Mega DSM output validation failed by TP rank: {failures}")
+        raise RuntimeError(f"Mega decode output validation failed by TP rank: {failures}")
+    if MEGA_PROJECTION_SLOTS:
+        log(f"Mega projection slots: finite validation passed on all {WORLD} TP ranks")
 if RANK == 0:
     if bad:
         log(f"NOT FINITE in {len(bad)} sublayers, the first is {bad[0]}: {', '.join(bad[:8])}"
@@ -2579,11 +2675,69 @@ def _graceful_teardown(timeout_s=None):
     os._exit(0)
 
 
+def _one_step_dumps() -> None:
+    """The dumps the timing tail writes, taken while the one step's buffers are still live.
+
+    DSV41_E2E_ONE tears the process group down before the tail, so every dump in the tail (logits, the per-rank
+    layer snapshots, the routing pairs) never ran in one-step mode -- which is the only mode the accuracy chase
+    uses. Same tensors, same file names; the tail stays for the timing runs.
+    """
+    if DUMP_LOGITS and RANK == 0:
+        last = moe[-1].w
+        torch.save({k: last[k].detach().float().cpu() for k in ("x_out", "streams_out", "logits")
+                    if last.get(k) is not None}, os.path.join(a.out, DUMP_LOGITS))
+        log(f"wrote {os.path.join(a.out, DUMP_LOGITS)}")
+    _all = os.environ.get("DSV41_E2E_DUMP_ALL")
+    if _all:
+        os.makedirs(_all, exist_ok=True)
+        _keep = {"positions", "x_out", "streams_out", "h_pre", "hc_coef", "hc_mix",
+                 "x_q", "wq_a_part", "qr_q", "wkv_part", "o_q",
+                 "wo_a_part", "oa_q", "wo_b_part", "y"}
+        torch.cuda.synchronize(dev)
+        for _i in range(a.layers):
+            for _tag, _lay in (("attn", (fused if FUSE else attn)[_i]), ("moe", (fused if FUSE else moe)[_i])):
+                _snap = {}
+                for _ns, _ts in (("w", _lay.w), ("buf", (_lay.bufs or [{}])[0] or {})):
+                    for _nm in sorted(_keep.intersection(_ts)):
+                        _t = _ts[_nm]
+                        if torch.is_tensor(_t) and _t.numel():
+                            # keep the buffer's own dtype: a byte buffer read through .float() is its bytes
+                            _snap[f"{_ns}.{_nm}"] = _t.detach().cpu()
+                torch.save(_snap, os.path.join(_all, f"{_tag}{_i:02d}_rank{RANK}.pt"))
+        log(f"wrote the per-rank chain dump under {_all}")
+    _nodes_dir = os.environ.get("DSV41_E2E_DUMP_NODES")
+    if _nodes_dir:
+        # The graph tensors by name: the only handles that carry the buffers' real dtypes (a module `bufs` slot is
+        # reused, so it holds whatever the last writer left there).
+        os.makedirs(_nodes_dir, exist_ok=True)
+        _want = {"o_q", "x_q", "wo_a_part", "oa_q", "wo_b_part", "qr_q", "wq_a_part", "wkv_part"}
+        torch.cuda.synchronize(dev)
+        for _i in range(a.layers):
+            for _tag, _lay in (("attn", (fused if FUSE else attn)[_i]), ("moe", (fused if FUSE else moe)[_i])):
+                _cap = getattr(_lay, "captured", None) or {}
+                _snap = {k: v.detach().cpu() for k, v in _cap.items()
+                         if torch.is_tensor(v) and v.numel() and k.split(".", 1)[-1] in _want}
+                if _snap:
+                    torch.save(_snap, os.path.join(_nodes_dir, f"{_tag}{_i:02d}_rank{RANK}.pt"))
+        log(f"wrote the per-node chain dump under {_nodes_dir}")
+    _pairs_dir = os.environ.get("DSV41_E2E_DUMP_PAIRS")
+    if _pairs_dir and RANK == 0:
+        os.makedirs(_pairs_dir, exist_ok=True)
+        for _i, _lay in enumerate(fused if FUSE else moe):
+            _bufs = {**(_lay.w or {}), **((_lay.bufs or [{}])[0] or {})}
+            _p = _bufs.get("m.pairs" if FUSE else "pairs")
+            if torch.is_tensor(_p):
+                _p.detach().contiguous().cpu().view(torch.uint8).numpy().tofile(
+                    os.path.join(_pairs_dir, f"moe{_i:02d}_buf_pairs.bin"))
+        log(f"wrote the routing dumps under {_pairs_dir}")
+
+
 if os.environ.get("DSV41_E2E_ONE", "0") != "0":
     # One step and the verdict. The finite check above is the whole point of this mode: a chain without a barrier
     # can spin in the *next* launch (the drift shows up as a hang once the first step has run), so it must not walk
     # into the warmup's dist.barrier() and the timing loop.
     log("DSV41_E2E_ONE: the one step and its verdict, no timing loop")
+    _one_step_dumps()
     _graceful_teardown()
 
 if GRAPH and SA_FLASHMLA:
@@ -2594,6 +2748,39 @@ if GRAPH and SA_FLASHMLA:
         log(f"[sa_flashmla] before step GRAPH: {_nchild}/{len(SA_CORES)} child graphs (inline under capture)")
 if GRAPH:
     capture_graph()
+
+_replay_checks = int(os.environ.get("DSV41_MEGA_CHECK_REPLAYS", "0"))
+if _replay_checks:
+    if _replay_checks < 2 or not (GRAPH and MEGA_PROJECTION_SLOTS):
+        raise ValueError("Mega replay validation requires projection slots, a graph and at least two replays")
+    # Separate from timing: compare the complete output bytes on every rank, rather
+    # than relying on rank-0 fingerprints. Compare each rank with its own first replay.
+    outputs = {}
+    for i, (al, ml) in enumerate(zip(attn, moe)):
+        for kind, layer in (("attn", al), ("moe", ml)):
+            for key in ("x_out", "streams_out"):
+                outputs[f"{kind}[{i}].{key}"] = layer.w.get(key)
+    if a.layers == 40 or lg is not None:
+        outputs["logits"] = lg
+    reference = {}
+    for replay in range(_replay_checks):
+        step()
+        bad_replay = []
+        for key, output in outputs.items():
+            if output is None or not _fin(output):
+                bad_replay.append(f"{key}: missing or nonfinite")
+                continue
+            bits = output.detach().contiguous().reshape(-1).view(torch.uint8)
+            if replay == 0:
+                reference[key] = bits.clone()
+            elif not torch.equal(bits, reference[key]):
+                bad_replay.append(f"{key}: differs from replay 1")
+        failures = [None] * WORLD
+        dist.all_gather_object(failures, bad_replay, group=GROUP)
+        if any(failures):
+            raise RuntimeError(f"Mega Graph replay {replay + 1} failed by TP rank: {failures}")
+    log(f"Mega Graph replay validation: {_replay_checks} finite, bitwise identical replays; "
+        f"{len(outputs)} outputs per rank across {WORLD} TP ranks")
 
 for _ in range(a.warmup):
     step()
@@ -2812,6 +2999,75 @@ if RANK == 0:
                         t.detach().contiguous().cpu().view(torch.uint16).numpy().tofile(
                             os.path.join(CHAINDUMP, f"{pre}{li}_{key}.bin"))
         log(f"wrote the chain dump to {CHAINDUMP}")
+
+# Capture attention boundary tensors outside the timing region, with dtype and rank retained.
+_dump_attn = os.environ.get("DSV41_E2E_DUMP_ATTN_LAYER")
+if _dump_attn is None and os.environ.get("DSV41_E2E_DUMP_ATTN0", "0") == "1":
+    _dump_attn = "0"
+if _dump_attn is not None:
+    _dump_attn_i = int(_dump_attn)
+    if not 0 <= _dump_attn_i < a.layers:
+        raise ValueError("attention dump layer must be within the configured layer count")
+    layer = attn[_dump_attn_i]
+    names = {"positions", "x_out", "streams_out", "h_pre", "hc_coef", "hc_mix",
+             "x_q", "wq_a_part", "qr_q", "wq_b_part", "wkv_part", "o_q",
+             "wo_a_part", "oa_q", "wo_b_part", "y"}
+    torch.cuda.synchronize(dev)
+    if _dump_attn_i == PIN_LAYER and PIN_INPUT is not None:
+        _dump_x, _dump_r = PIN_INPUT
+    elif _dump_attn_i == 0:
+        _dump_x, _dump_r = x, zeros_R
+    else:
+        _prev = moe[_dump_attn_i - 1].w
+        _dump_x, _dump_r = _prev.get("x_out"), _prev.get("streams_out")
+    snapshot = {name: tensor.detach().cpu() for name, tensor in
+                (("input_x", _dump_x), ("input_streams", _dump_r)) if tensor is not None}
+    for namespace, tensors in (("w", layer.w), ("buf", (layer.bufs or [{}])[0] or {})):
+        for name in sorted(names.intersection(tensors)):
+            tensor = tensors[name]
+            if torch.is_tensor(tensor) and tensor.numel():
+                snapshot[f"{namespace}.{name}"] = tensor.detach().cpu()
+    torch.save(snapshot, os.path.join(a.out, f"attn{_dump_attn_i}_rank{RANK}.pt"))
+
+# Every layer's boundary buffers on every rank, so each stage can be diffed
+# against the reference path rank by rank instead of on one rank alone.
+_dump_all = os.environ.get("DSV41_E2E_DUMP_ALL")
+if _dump_all:
+    os.makedirs(_dump_all, exist_ok=True)
+    _names = {"positions", "x_out", "streams_out", "h_pre", "hc_coef", "hc_mix",
+              "x_q", "wq_a_part", "qr_q", "wq_b_part", "wkv_part", "o_q",
+              "wo_a_part", "oa_q", "wo_b_part", "y"}
+    torch.cuda.synchronize(dev)
+    for _i, _layer in enumerate(fused if FUSE else attn):
+        _snap = {}
+        for _ns, _tensors in (("w", _layer.w), ("buf", (_layer.bufs or [{}])[0] or {})):
+            for _name in sorted(_names.intersection(_tensors)):
+                _t = _tensors[_name]
+                if torch.is_tensor(_t) and _t.numel():
+                    _snap[f"{_ns}.{_name}"] = _t.detach().cpu()
+        torch.save(_snap, os.path.join(_dump_all, f"attn{_i:02d}_rank{RANK}.pt"))
+        _moe = (fused if FUSE else moe)[_i]
+        _snap = {}
+        for _ns, _tensors in (("w", _moe.w), ("buf", (_moe.bufs or [{}])[0] or {})):
+            for _name in sorted(_names.intersection(_tensors)):
+                _t = _tensors[_name]
+                if torch.is_tensor(_t) and _t.numel():
+                    _snap[f"{_ns}.{_name}"] = _t.detach().cpu()
+        torch.save(_snap, os.path.join(_dump_all, f"moe{_i:02d}_rank{RANK}.pt"))
+    log(f"wrote the per-rank chain dump under {_dump_all}")
+
+# The routing decision of every layer, named like the reference dump, so the
+# first layer whose expert set or route weights move is named directly.
+_pairs_dump = os.environ.get("DSV41_E2E_DUMP_PAIRS")
+if _pairs_dump and RANK == 0:
+    os.makedirs(_pairs_dump, exist_ok=True)
+    for _i, _layer in enumerate(fused if FUSE else moe):
+        _bufs = {**(_layer.w or {}), **((_layer.bufs or [{}])[0] or {})}
+        _pairs = _bufs.get("m.pairs" if FUSE else "pairs")
+        if torch.is_tensor(_pairs):
+            _pairs.detach().contiguous().cpu().view(torch.uint8).numpy().tofile(
+                os.path.join(_pairs_dump, f"moe{_i:02d}_buf_pairs.bin"))
+    log(f"wrote {len(fused if FUSE else moe)} routing dumps under {_pairs_dump}")
 
 # Keep rank-local MoE rows separate: only their cross-rank sum represents
 # the same logical experts in both TP layouts.

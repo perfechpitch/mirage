@@ -558,7 +558,8 @@ def _install() -> None:
         _step_rec = {"rows": {}}    # this decode step's layers, cleared when the step's counter moves
 
         _shapes = {"n": 0}
-        _gate = {"lid": -1, "pref": False, "step": 0}   # the forward being recorded: set per layer, read by the posts
+        _gate = {"lid": -1, "pref": False, "step": 0}
+        _say_ff = [0]   # the forward being recorded: set per layer, read by the posts
 
         def _layer_forward(self, *args, **kw):
             fb = kw.get("forward_batch")
@@ -572,6 +573,11 @@ def _install() -> None:
             if _capturing():
                 return _orig_layer(self, *args, **kw)
             dec0, last0 = _is_decode(fb), _last_pos(kw, args, fb)
+            if lid0 == 0 and _say_ff[0] < 6:   # why a step did or did not count: one line per forward, L0 only
+                _say_ff[0] += 1
+                _md = getattr(fb, "forward_mode", None) if fb is not None else None
+                print("[dump] L0 fwd#%d dec=%s last=%s cap=%s mode=%s"
+                      % (_say_ff[0], dec0, last0, _capturing(), _md), flush=True)
             # A decode step is counted here, at its FIRST layer, not in ModelRunner.forward: this tree runs the
             # decode through the replay runner, so the ModelRunner wrapper never saw a decode forward at all and
             # no step row (and no attn IO) was ever written.
@@ -581,13 +587,18 @@ def _install() -> None:
             # chain's. Measured: the first attempt's L00_in matched embed[103084] (cos 1.0), i.e. the warmup, against
             # the chain's embed[4588]; that reads as cos 0.04 with everything downstream, which looks like a broken
             # attention kernel rather than a wrong step. The real one is the position right after the prefill's last.
-            dec_hit = dec0 and (_DEC_POS <= 0 or last0 == _DEC_POS)
+            # Decode steps are numbered by POSITION: step n is the forward at _DEC_POS + n - 1, so the rows and
+            # the logits of a run with --tokens 2 do not land in the same step directory. `== _DEC_POS` only ever
+            # matched step 1, which is why a second decode overwrote step 1 instead of writing step 2.
+            dec_hit = dec0 and (_DEC_POS <= 0 or last0 >= _DEC_POS)
             if dec0 and not dec_hit:
                 _gate.update(lid=lid0, pref=False, step=0)
                 return _orig_layer(self, *args, **kw)
-            if dec_hit and lid0 == 0 and _step[0] < 1:
-                _step[0] = 1
-                print(f"[dump] decode step 1 (position {last0})", flush=True)
+            if dec_hit and lid0 == 0:
+                _n = 1 if _DEC_POS <= 0 else (last0 - _DEC_POS + 1)
+                if _n != _step[0]:
+                    _step[0] = _n
+                    print(f"[dump] decode step {_n} (position {last0})", flush=True)
             _gate.update(lid=lid0,
                          pref=(not dec0) and last0 is not None and (_AT <= 0 or last0 == _AT)
                               and not _rec.get("done", False),
@@ -748,11 +759,54 @@ def _install_cap_flag() -> None:
     print("[dump] capture flag installed (a capture anywhere now suppresses every record)", flush=True)
 
 
+_LOGITS = os.environ.get("DSV41_DUMP_LOGITS", "0") != "0"
+
+
+def _install_logits() -> None:
+    """Record the head's logits for each decode step: the one quantity the chain's final GEMM
+    is judged on. Layers alone cannot say whether the 40-layer chain is right end to end --
+    the greedy id is a rounding of this vector, so the vector is what a relative RMS means."""
+    import numpy as np
+    import torch
+    from sglang.srt.layers import logits_processor as _lp
+
+    cls = _lp.LogitsProcessor
+    _orig = cls.forward
+    _said = [0]
+
+    def _forward(self, *a, **kw):
+        out = _orig(self, *a, **kw)
+        try:
+            if not _capturing() and 0 < _step[0] <= _STEPS:
+                t = out[0] if isinstance(out, tuple) else out
+                if torch.is_tensor(t) and t.numel():
+                    row = t.detach().float().reshape(-1, t.shape[-1])[-1]
+                    if _said[0] < 2:
+                        _said[0] += 1
+                        print(f"[dump] logits step{_step[0]} dim {row.numel()} argmax {int(row.argmax())}",
+                              flush=True)
+                    np.asarray(row.cpu().numpy(), dtype=np.float32).tofile(
+                        os.path.join(_DIR, f"logits_step{_step[0]}.f32"))
+        except Exception as e:
+            if _said[0] < 2:
+                _said[0] += 1
+                print(f"[dump] logits record failed: {type(e).__name__}: {e}", flush=True)
+        return out
+
+    cls.forward = _forward
+    print("[dump] logits hook installed", flush=True)
+
+
 if _DIR:
     try:
         _install()
     except Exception as e:      # never break the engine
         print(f"[dump] hook not installed: {type(e).__name__}: {e}", flush=True)
+    if _LOGITS:
+        try:
+            _install_logits()
+        except Exception as e:
+            print(f"[dump] logits hook not installed: {type(e).__name__}: {e}", flush=True)
     if _ATTN_IO:
         try:
             _install_cap_flag()

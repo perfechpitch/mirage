@@ -1673,6 +1673,10 @@ class StaticFusedLayer:
             mpk.__dict__.pop("_floor_" + k, None)
         mpk.max_bufs, mpk.max_maps = len(mpk._bufs), len(mpk._maps)
         mpk.max_counter_lines = mpk._counter_lines   # (a fused graph's 34th counter would write past config.cuh's 16)
+        # (DSV41_E2E_DUMP_NODES) the two sublayers' graph tensors by name ("a.o_q", "a.wo_a_part", ...): the only
+        # handles that carry the buffers' real dtypes. The module's `bufs` dict reuses slots, so a slot read after
+        # the launch holds whatever the last writer left there.
+        self.captured = dict(captured)
         nodes = compiler.graph_nodes(mpk)
         # ---- the plan: the two sublayers' OWN verified schedules, concatenated per SM -----------------------------
         merged, per_sm = {}, [[] for _ in range(sms)]
@@ -1980,6 +1984,7 @@ class StaticFusedPostMoE:
         with _Scoped(mpk, "p.", captured):
             attn_demo.build_attn_post_graph(mpk, post.w)
         x_out, p_streams = captured["p.x_out"], captured["p.streams_out"]
+        self.captured = dict(captured)
         compiler.PRODUCER_ALIAS[x_out.guid] = p_streams.guid
         os.environ["HC_DRY"] = os.environ.get("HC_DRY_MOE", "1")
         mpk.max_bufs = 96
