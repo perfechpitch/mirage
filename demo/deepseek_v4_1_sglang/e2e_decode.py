@@ -321,6 +321,16 @@ if MEGA_FUSE_CHAIN or MEGA_GRAPH_SLOTS:
         _mega_defines.add("DSV41_SA_PV_COMPENSATE")
     else:
         _flags_to_remove.add("DSV41_SA_PV_COMPENSATE")
+    # The current token's K row, encoded the way the reference's cache encodes it. The reference's rows are 528
+    # bytes: 512 e4m3 codes and 16 e8m0 scales (one per 32 columns), so its RoPE columns are e4m3 too. The native
+    # layout carries those 64 columns as bf16, and the 127 historical rows of every layer reach it by widening the
+    # reference's e4m3 -- so without this the one row this step writes is the only one of the 128 keys that was
+    # never e4m3. Costs a shuffle and two cvt in 8 of kv_post's 64 threads. Default on: it is a fidelity fix, not a
+    # speed/accuracy trade.
+    if os.environ.get("DSV41_SA_KNEW_LEGACY", "1") == "1":
+        _mega_defines.add("DSV41_SA_KNEW_LEGACY")
+    else:
+        _flags_to_remove.add("DSV41_SA_KNEW_LEGACY")
     if parity:
         os.environ.setdefault("DSV41_HCP_DATA_RANKS", "5")
         os.environ["DSV41_MOE_FP32_MAILBOX"] = os.environ.get("DSV41_MEGA_MOE_FP32_MAILBOX", "0")

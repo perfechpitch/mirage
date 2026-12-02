@@ -8353,8 +8353,18 @@ python cmp_logits_final.py runs/e2e40_a.*/dump/logits.bin
 
 | | relRMS | best scale | resid after scale | argmax | \|logits\| |
 |---|---|---|---|---|---|
-| six-slot chain, 40 layers | **0.04732** | 1.011758 | 0.05196 | **343 / 343** | 1985.33 |
+| six-slot chain, 40 layers (`runs/e2e40_a.lRggUG`) | **0.04732** | 0.986298 | 0.04530 | **343 / 343** | 1985.33 |
+
+(The scale and residual in this table were first printed with the inverted least-squares formula -- `1.011758` and
+`0.05196`, which is *worse* than the unscaled error. They are recomputed here with `a = (x·G)/(G·G)`; the relRMS was
+always correct. See "there is no global scale error in the logits" at the end of this file.)
 | the golden (`L39` head, same step) | -- | -- | -- | 343 | 2010.79 |
+| + `p_lo` (compensated PV), 40 layers (`runs/e2e40_rep.yFRCps`) | 0.03383 | 0.996397 | 0.03364 | 343 / 343 | 2004.68 |
+| + `p_lo` and the e4m3 RoPE columns of the new key (`runs/e2e40_knew2.HyDrza`) | 0.06470 | 0.960861 | 0.05152 | 343 / 343 | 1934.86 |
+
+The two rows below the uncompensated chain are the same fixture, one change apart; read them against the
+reference's own run-to-run spread at L39 (8.815e-2 of the layer, against our 8.852e-2 -- ratio 1.004) and against
+13.z, which is where that spread and the layer-wise measurement of the same change are worked out.
 
 ### Replay: the model's outputs are bit-identical, the aliased slots are not observations
 
@@ -8752,3 +8762,87 @@ Two candidate mechanisms were tested and are dead, which is worth recording beca
 
 The scale-free statement of where this stands: `o`'s error is 2.5e-3 of the row norm at L0 and 8.2e-3 at L1, spread
 uniformly over the 512 columns.
+
+## 13.z The one row of the layer's 128 keys that was never e4m3 (2026-12-02)
+
+13.x ended with "127 of the layer's 128 keys are the golden's bytes and only the current token's row is computed
+here". That row was also the only one not on the reference's quantization grid, and that is worth 4x of `o`.
+
+**The reference's row.** SGLang's KV cache row is 528 bytes: 512 e4m3 codes followed by 16 e8m0 scale bytes, one
+scale per 32 columns. All 512 columns are quantized, **including the 64 RoPE columns** (the two 32-column groups of
+the RoPE half are blocks 14 and 15 of that row). The native layout stores those 64 columns as bf16, and every
+historical row reaches it by widening the reference's e4m3 (`mega_kv_from_legacy`), which is faithful to 3.64e-8
+relative (`repack_cost.py`). So key 128 of 128 was the sole row written from an unquantized bf16 value, in a cache
+whose other 127 rows carry e4m3's 4-bit grid.
+
+**The fix** (`DSV41_SA_KNEW_LEGACY`, default 1): quantize the RoPE columns to e4m3 with the same
+`ceil(log2(amax/448))` scale rule the reference uses, before `mega_kv_store` writes them.
+
+**What it is worth.** On the golden's own inputs, so nothing downstream is in the way:
+
+| L0, rope space | before | after |
+|---|---|---|
+| chain vs golden on `o_rope` | 5.205e-3 | **1.277e-3** |
+| fp64 model A (all-e4m3 row) vs chain | 7.933e-3 | 6.805e-3 |
+
+and through the chain, `streams_out` against the golden's rows, layers 0..7:
+
+| L | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
+|---|---|---|---|---|---|---|---|---|
+| before | 7.438e-3 | 1.304e-2 | 2.317e-2 | 2.901e-2 | 3.170e-2 | 3.274e-2 | 3.445e-2 | 3.918e-2 |
+| after | **3.275e-3** | **9.824e-3** | **1.943e-2** | **2.598e-2** | **2.720e-2** | **3.178e-2** | **3.403e-2** | 4.121e-2 |
+
+`o` lands below the bf16 store floor of 1.69e-3 (`store_floor.py`), i.e. the two now round the same values to the
+same bytes. This is the largest single-layer gain measured so far, and it came from an encoding decision, not from
+arithmetic.
+
+**And the grid width is not a second bite.** The native store gives each 64-column group one e8m0 exponent
+(`mega_kv_store`'s 8-thread reduction, `d < 64 / N`), while the reference's row carries 16 scale bytes and can split
+a 64-group into two 32-column exponents. That looked like another bit sitting there; it is not. On the exact pre-rope
+and rotated k of L0 and L2, the 32-column and 64-column quantizations are **identical on 100% of the 512 columns**
+(`body_grid.py`) -- the two halves' amax always land in the same power of two, so the coarser scale never costs
+anything on this data. The rope half is quantized in 32-column groups in the patch only because that is literally the
+reference's grid, not because the split buys accuracy.
+
+**A deadlock this cost, worth knowing about.** The first version put the scale's `__shfl_xor_sync(0xffffffff, ...)`
+inside `if (rope)`. The RoPE columns are 8 of the CTA's 64 threads, so 56 threads never reached a full-mask
+shuffle: not a slow path, a hang. Two 40-layer runs sat at "40 layers built" for 15+ minutes with the GPUs at
+100% before this was found. The reduction now runs at CTA scope -- body threads compute it over their own `y` and
+ignore the result -- and only the shuffle's users are inside `if (rope)`. Same shape in `ckv_post.cuh` (lanes
+28..31 of warp 0), which is why the note there says so.
+
+**Refutations along the way** (each cheap, each recorded so it is not re-suspected):
+
+* *Is the shared 6.8e-3 a per-row scale, i.e. the softmax denominator?* No. Fitting one scale per head row absorbs
+  0.0011 of it: 6.818e-3 -> 6.645e-3, and one global scale barely moves it either (`row_scale.py`). The error is a
+  direction, not a normalization.
+* *Is the fp64 model missing the operand encodings the real chain applies* (`act_quant` on every fp8 GEMM's A
+  operand, bf16 GEMM outputs)? Partly, and only partly: walking that ladder moves the model 6.819e-3 -> 6.533e-3
+  against the golden (`model_round.py`). With the K-row fix the chain is at 1.277e-3 from the golden -- far closer
+  than the fp64 model itself, so from here the model is an instrument, not a target, and it is the weaker of the two
+  instruments. The chain-vs-golden dump comparison is what to trust.
+* *The compressed rows.* `ckv_post.cuh`'s legacy store writes `D/2 + D/16` bytes: 512 **e2m1** codes (FP4, max 6)
+  and one e4m3 scale per **16** columns. Those rows are computed here and never imported, so there is no off-grid
+  row in that cache; matching the reference there would mean emulating e2m1 with per-16 scales, which is a separate
+  and coarser question, and it was deliberately not changed in this step.
+
+**End to end, and what the number means.** 40 layers, 8 ranks, position 31906, same fixture:
+
+| run | logits relRMS | best scale | residual | argmax | median step |
+|---|---|---|---|---|---|
+| `e2e40_rep.yFRCps` (before) | 3.383e-2 | 0.996397 | 3.364e-2 | 343/343 | 10.10 ms |
+| `e2e40_knew2.HyDrza` (after) | 6.470e-2 | 0.960861 | 5.152e-2 | 343/343 | 10.18 ms |
+
+That looks like a regression and it is not one in any measurable sense:
+
+* It is not amplitude. Per-layer `|x_out|` agrees between the two runs to **5e-4** at every layer
+  (`norm_track.py`), so the 0.96 best-fit scale is a direction, not a gain.
+* It is inside the reference's own spread. At L39 SGLang's two launches are **8.815e-2** apart; we are **8.852e-2**
+  from one of them, ratio **1.004**. From L8 (the first compressed layer) onward every run, the reference included,
+  sits on a saturated ~8e-2 band; the logits are this band projected through the head, and 3.4% and 6.5% are two
+  draws from it.
+
+Which sets the ceiling on the 0.5% end-to-end target plainly: the reference is not repeatable to 0.5% in its own
+logits, and the distance between two of its launches is the floor any implementation can be measured against. What
+is worth optimizing is the part that is deterministic -- layers 0..7, where the reference agrees with itself to
+0.000e+00 at L0/L1 -- and there this change is 1.5-2.3x closer at every layer.

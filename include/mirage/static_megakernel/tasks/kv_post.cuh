@@ -114,6 +114,43 @@ __device__ KVP_TASK_INLINE void kv_post_task(float const *part,
             __float2bfloat16_rn(__fmaf_rn(b, cr, __fmul_rn(a, ci))));
       }
     }
+#ifdef DSV41_SA_KNEW_LEGACY
+    // THE REFERENCE'S CACHE IS 512 E4M3 COLUMNS with one e8m0 scale per 32 (the 528-byte row: 512 codes then 16
+    // scale bytes), so its RoPE columns are e4m3 as well. The native layout stores those 64 columns as bf16, and
+    // every historical row reaches it by widening the reference's e4m3 (mega_kv_from_legacy) -- so without this the
+    // row this task writes is the only one of the layer's 128 keys that was never e4m3. Quantizing it here, before
+    // the bf16 store, puts it on the same grid as the other 127: the two 32-column groups of the RoPE columns are
+    // blocks 14 and 15 of the reference's layout, i.e. threads 56..59 and 60..63 of this CTA.
+    //
+    // The reduction is at CTA scope on purpose. `__shfl_xor_sync` needs every lane of its mask to reach the call,
+    // and the RoPE columns are 8 of the 64 threads: a shuffle inside `if (rope)` is a full-mask shuffle that 56
+    // threads never arrive at. (That is not a slow path, it is a hang -- it held two runs at "40 layers built".)
+    // Body threads run the same four-value reduction over their own y and ignore the result; the two halves of a
+    // warp that hold a 32-column group are lanes 24..27 and 28..31, both inside one warp, so the xor distances
+    // 1 and 2 stay inside each group.
+    if constexpr (MEGA) {
+      float amax = 0.f;
+#pragma unroll
+      for (int k = 0; k < 8; k++) amax = fmaxf(amax, fabsf(y[k]));
+#pragma unroll
+      for (int d = 1; d < 4; d <<= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, d));
+      if (rope) {
+        int const ex = xq_exponent(amax);
+        uint32_t const q[2] = {xq_pack4(y, ex), xq_pack4(y + 4, ex)};
+        float const isc = __uint_as_float((uint32_t)(127 + ex) << 23); // 2^ex
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+          uint32_t h;
+          asm("cvt.rn.f16x2.e4m3x2 %0, %1;"
+              : "=r"(h)
+              : "h"((uint16_t)(q[k >> 1] >> (16 * (k & 1)))));
+          float2 const f = __half22float2(*reinterpret_cast<__half2 const *>(&h));
+          y[2 * k] = f.x * isc;
+          y[2 * k + 1] = f.y * isc;
+        }
+      }
+    }
+#endif
     if constexpr (MEGA) {
       mega_kv_store(cache, loc[t], c, y);
     } else {
