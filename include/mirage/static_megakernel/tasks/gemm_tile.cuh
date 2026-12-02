@@ -173,6 +173,7 @@ __device__ __forceinline__ void gemm_tile_task(TileJob const &j,
              0, 0, (j.k0 + s) * 2, EVICT_LAST);
       }
     }
+#ifndef DSV41_WOA_LEGACY_O_ROUND
     if constexpr (!MX_STAGED) {
       // Legacy split K owns one head and rotates its last 64 channels in place.
       constexpr int LAST = 3;
@@ -186,6 +187,7 @@ __device__ __forceinline__ void gemm_tile_task(TileJob const &j,
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
       }
     }
+#endif
     __syncthreads();
   } else if constexpr (POLLED) {
     if (warp == 0 && lane == 0) {
@@ -223,6 +225,7 @@ __device__ __forceinline__ void gemm_tile_task(TileJob const &j,
           x = ld16_poll(reinterpret_cast<unsigned char const *>(src));
         } while (!valid16(x));
       }
+#ifndef DSV41_WOA_LEGACY_O_ROUND
       if constexpr (MX) {
         if ((c & 511) >= 448) {
           auto *pairs = reinterpret_cast<__nv_bfloat162 *>(&x);
@@ -235,6 +238,7 @@ __device__ __forceinline__ void gemm_tile_task(TileJob const &j,
           }
         }
       }
+#endif
       int const s_ = cg >> 4, a_ = (cg >> 3) & 1, k_ = cg & 7;
       *reinterpret_cast<uint4 *>(sm + s_ * FSTAGE + W_STAGE + a_ * (TW * 128) +
                                  t * 128 + ((k_ ^ (t & 7)) << 4)) = x;

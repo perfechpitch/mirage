@@ -456,7 +456,7 @@ __device__ __noinline__ int
 // every task type). Every thread polls its own loads (STATIC_POLL_NS apart).
 // Ends with the async-proxy fence (the MMAs read the area). No dry pass: the
 // tasks that start after wo_a find its parts there already
-template <int P, int KA>
+template <int P, int KA, int SWIGLU_I = 0, int LIMIT_BITS = 0>
 __device__ __noinline__ void
     fp8_fused_act(float const *part, int c0, int nst, uint32_t base, int g0) {
   static_assert(TW % 8 == 0 && KA % 256 == 0,
@@ -478,6 +478,23 @@ __device__ __noinline__ void
       cg = u - t * g8;
     }
     int const kk = cg >> 4, jl = cg & 15, st = (g0 + (kk >> 1)) % SMAX;
+    float y[8];
+    if constexpr (SWIGLU_I != 0) {
+      static_assert(T == 1 && SWIGLU_I % 32 == 0 && SWIGLU_I <= KA);
+      int const c = c0 + 8 * cg;
+      if (c < SWIGLU_I) {
+        float up[8];
+        add_parts8<2 * SWIGLU_I, P>(part, t, c, y);
+        add_parts8<2 * SWIGLU_I, P>(part, t, SWIGLU_I + c, up);
+#pragma unroll
+        for (int k = 0; k < 8; k++) {
+          y[k] = shared_swiglu(y[k], up[k], __int_as_float(LIMIT_BITS));
+        }
+      } else {
+#pragma unroll
+        for (int k = 0; k < 8; k++) y[k] = 0.f;
+      }
+    } else {
     float const *const src =
         part + (size_t)(T == 1 ? 0 : t) * KA + c0 + 8 * cg;
     // Pull the P K-part lines into L2 before the 0xFF poll (wo_b fused act on the
@@ -535,7 +552,6 @@ __device__ __noinline__ void
         }
       } while (!all);
     }
-    float y[8];
 #pragma unroll
     for (int h = 0; h < 2; h++) {
       y[4 * h] = v[0][h].x;
@@ -550,10 +566,11 @@ __device__ __noinline__ void
         y[4 * h + 3] += v[p][h].w;
       }
     }
+    }
     float amax = 0.f;
 #pragma unroll
     for (int k = 0; k < 8; k++) {
-      y[k] = __bfloat162float(__float2bfloat16_rn(y[k])); // the GEMM's bf16
+      if constexpr (SWIGLU_I == 0) y[k] = bf16r(y[k]); // the GEMM's bf16
       amax = fmaxf(amax, fabsf(y[k]));
     }
     for (int d = 1; d < 4; d <<= 1) { // over the 4 threads of the group
@@ -585,6 +602,11 @@ __device__ __noinline__ void
                      "r"(0u),
                      "r"(0u)
                      : "memory");
+        if constexpr (SWIGLU_I != 0) {
+          // Match the standalone B=1 scale chunk, including all unused lines.
+          asm volatile("st.shared.v4.b32 [%0], {%1, %1, %1, %1};" ::
+                           "r"(chunk + (jl + 16) * 16), "r"(0u) : "memory");
+        }
       }
     } else if constexpr (TW <= 32) {
       if (jl < XQ_LINES) { // line t + T jl of the scale chunk (xq_scale_line)
@@ -824,7 +846,7 @@ __device__ __forceinline__ uint4 wob_mega_load16(unsigned char const *p) {
 // cluster runs two independent Mega reductions, with rank = 4*(tk.x%2)+tk.y.
 // Only query 0 is live; Mega's query-major partition gives its two output
 // warps to split 0. The other ranks provide their partials and keep DSM live.
-template <int N, bool MX_READY>
+template <int N, bool MX_READY, bool FP32_MAILBOX>
 __device__ __noinline__ void wob_mega_task(
     G const &g, StaticTask const &tk, unsigned char const *act,
     unsigned char const *w, unsigned char const *sf, int act_counter,
@@ -939,17 +961,26 @@ __device__ __noinline__ void wob_mega_task(
     float sum = 0.f;
 #pragma unroll
     for (int p = 0; p < 4; ++p) sum += parts[p];
-    uint32_t const bits = __bfloat16_as_ushort(__float2bfloat16_rn(sum));
-    uint32_t const word = bits | (__shfl_down_sync(0xffffffffu, bits, 1) << 16);
-    uint4 pack;
-    pack.x = word;
-    pack.y = __shfl_down_sync(0xffffffffu, word, 2);
-    pack.z = __shfl_down_sync(0xffffffffu, word, 4);
-    pack.w = __shfl_down_sync(0xffffffffu, word, 6);
-    if ((lane & 7) == 0) {
-      // Mirage's exchange generation and mailbox sentinel belong to the
-      // persistent kernel. No standalone y or ACTIVE_STAGE store here.
-      push16(g, puboff + ((size_t)g.rank * N + tk.x * 64 + tid) * 2, pack);
+    if constexpr (FP32_MAILBOX) {
+      uint32_t const bits = __float_as_uint(sum);
+      uint32_t const b = __shfl_down_sync(0xffffffffu, bits, 1);
+      uint32_t const c = __shfl_down_sync(0xffffffffu, bits, 2);
+      uint32_t const d = __shfl_down_sync(0xffffffffu, bits, 3);
+      if ((lane & 3) == 0) {
+        push16(g, puboff + ((size_t)g.rank * N + tk.x * 64 + tid) * 4,
+               make_uint4(bits, b, c, d));
+      }
+    } else {
+      uint32_t const bits = __bfloat16_as_ushort(__float2bfloat16_rn(sum));
+      uint32_t const word = bits | (__shfl_down_sync(0xffffffffu, bits, 1) << 16);
+      uint4 pack;
+      pack.x = word;
+      pack.y = __shfl_down_sync(0xffffffffu, word, 2);
+      pack.z = __shfl_down_sync(0xffffffffu, word, 4);
+      pack.w = __shfl_down_sync(0xffffffffu, word, 6);
+      if ((lane & 7) == 0) {
+        push16(g, puboff + ((size_t)g.rank * N + tk.x * 64 + tid) * 2, pack);
+      }
     }
   }
   asm volatile("barrier.cluster.arrive.relaxed.aligned;\n\t"
@@ -989,6 +1020,19 @@ __device__ __forceinline__ void run_gemm_fp8_tile(Maps const &maps,
                 GR = PARAMS::v[3],
                 WAFTER = param_or0<PARAMS, 4>(), // weights_after's counter + 1
       FUSED = param_or0<PARAMS, 5>();            // act_quant in the task
+  constexpr int SWIGLU_LIMIT_BITS = param_or0<PARAMS, 8>();
+  constexpr bool SHARED_FOLD = SWIGLU_LIMIT_BITS != 0;
+  static_assert(!SHARED_FOLD || (FUSED && T == 1 && GPUS == 8 &&
+                                N == 5120 && SELF::y == 1 &&
+                                ((K == 512 && ACT::v[2] == 640) ||
+                                 (K == 768 && ACT::v[2] == 1152))),
+                "shared fold: B=1 TP8 or TP4 shared GEMMs on eight GPUs");
+#ifndef STATIC_RESET_IN_KERNEL
+  static_assert(!SHARED_FOLD, "shared fold expects the serving build (no hs_q debug buffer)");
+#endif
+#if !defined(DSV41_MOE_BALANCED_EP) || !DSV41_MOE_BALANCED_EP
+  static_assert(!SHARED_FOLD, "shared fold expects TP4xEP2 MoE");
+#endif
   // params[6] selects warp MXFP8. params[7] = 1 keeps the two-split
   // width-8 path; = 2 requires (N/64, 4, 1) and rank axes ((0, 2), (1, 4)).
   constexpr bool WARP_MXFP8 = param_or0<PARAMS, 6>() != 0;
@@ -997,19 +1041,20 @@ __device__ __forceinline__ void run_gemm_fp8_tile(Maps const &maps,
                     (WARP_MXFP8 && (WARP_CLUSTER == 1 || WARP_CLUSTER == 2)),
                 "clustered wo_b requires warp MXFP8 and params[7] = 1 or 2");
   if constexpr (WARP_CLUSTER == 2) {
+    constexpr bool FP32_MAILBOX = exchange_bytes[SELF::buf] == (size_t)GPUS * N * 4;
     static_assert(T == 1 && GPUS == 8 && K == 1024 && N == SELF::x * 64 &&
                   SELF::x % 2 == 0 && SELF::y == 4 && SELF::z == 1 &&
                   !FUSED && GR == 1 && mode == COMBINE_SLOTS &&
                   ACT::buf >= 0 && ACT::counter >= 0 && SELF::buf >= 0 &&
-                  exchange_bytes[SELF::buf] == (size_t)GPUS * N * 2,
-                  "Mega wo_b needs two four-split tiles per cluster and a bf16 mailbox");
+                  exchange_bytes[SELF::buf] == (size_t)GPUS * N * (FP32_MAILBOX ? 4 : 2),
+                  "Mega wo_b needs two four-split tiles per cluster and a matching mailbox");
     constexpr int PACKED = slot_at<BUF_SLOTS, 2>(), SCALES = slot_at<BUF_SLOTS, 3>();
     static_assert(PACKED >= 0 && SCALES >= 0);
     constexpr bool MX_READY = ACT::v[0] == COMBINE_SLOTS &&
                               param_or0<ACT, 5>() == 1 && param_or0<ACT, 6>() == 1 &&
                               param_or0<ACT, 2>() == K;
     constexpr size_t PUBOFF = exchange_offset[SELF::buf];
-    wob_mega_task<N, MX_READY>(g, tk, buf_at<unsigned char const>(g, ACT::buf),
+    wob_mega_task<N, MX_READY, FP32_MAILBOX>(g, tk, buf_at<unsigned char const>(g, ACT::buf),
         buf_at<unsigned char const>(g, PACKED), buf_at<unsigned char const>(g, SCALES),
         ACT::counter, ACT::x * ACT::y * ACT::z, PUBOFF, L.sm);
     L.ring_relaid = true;
@@ -1056,7 +1101,8 @@ __device__ __forceinline__ void run_gemm_fp8_tile(Maps const &maps,
                 "map slots");
   if constexpr (FUSED) {
     static_assert(GR == 1 && ACT::buf >= 0 && ACT::v[0] == COMBINE_SLOTS &&
-                      ACT::v[2] == K && ACT::y >= 1 && ACT::y <= 4,
+                      (SHARED_FOLD || ACT::v[2] == K) && ACT::y >= 1 &&
+                      ACT::y <= (SHARED_FOLD ? 10 : 4),
                   "fused act_quant: x from a gemm_fp8_tile node's K parts in "
                   "slots (at most 4: in registers), one group");
   } else {
@@ -1156,7 +1202,7 @@ __device__ __forceinline__ void run_gemm_fp8_tile(Maps const &maps,
                  : "memory");
     if (warp == 0) {
       task(); // loader only: weight TMAs (act_cnt nullptr)
-    } else {
+    } else if constexpr (!SHARED_FOLD) {
       // Touch the first units of each K part so fused_act's poll hits L2.
       float const *const part = buf_at<float const>(g, ACT::buf);
       int const g8 = 32 * j.nst;
@@ -1174,17 +1220,23 @@ __device__ __forceinline__ void run_gemm_fp8_tile(Maps const &maps,
     // the SM's previous GEMM job was this node's with the same columns (the
     // hand plan's second wo_b task on an SM: 148 SMs, a multiple of the 4 K
     // parts): copy its x_q instead of polling and quantizing again
-    static_assert(2 * (K / SELF::y / 256) <= SMAX,
-                  "fused act_quant: two jobs' stages in the ring at once");
-    if (warm && fq_last[0] == L.wt - 1 && fq_last[1] == ACT::buf &&
-        fq_last[2] == j.kt0) {
-      fp8_fused_copy(L.base, fq_last[3], g0, j.nst);
-    } else {
-      fp8_fused_act<ACT::y, K>(
+    if constexpr (SHARED_FOLD) {
+      static_assert(K / 256 <= SMAX, "shared fold: all down tiles fit in the ring");
+      fp8_fused_act<ACT::y, K, ACT::v[2] / 2, SWIGLU_LIMIT_BITS>(
           buf_at<float const>(g, ACT::buf), j.kt0 * 128, j.nst, L.base, g0);
+    } else {
+      static_assert(2 * (K / SELF::y / 256) <= SMAX,
+                    "fused act_quant: two jobs' stages in the ring at once");
+      if (warm && fq_last[0] == L.wt - 1 && fq_last[1] == ACT::buf &&
+          fq_last[2] == j.kt0) {
+        fp8_fused_copy(L.base, fq_last[3], g0, j.nst);
+      } else {
+        fp8_fused_act<ACT::y, K>(
+            buf_at<float const>(g, ACT::buf), j.kt0 * 128, j.nst, L.base, g0);
+      }
     }
     asm volatile("bar.sync 5, 256;" ::: "memory");
-    if (threadIdx.x == 0) {
+    if (!SHARED_FOLD && threadIdx.x == 0) {
       fq_last[0] = L.wt;
       fq_last[1] = ACT::buf;
       fq_last[2] = j.kt0;

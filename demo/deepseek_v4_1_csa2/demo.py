@@ -331,7 +331,10 @@ def build_graph(mpk: StaticMegakernel, w: dict, variant: str, ratio: int, csrc: 
         in_kernel_post = "streams" in w and "h_comb" not in w and os.environ.get("DSV41_NO_ATTN_POST", "0") == "0"
         publish = (os.environ.get("DSV41_ATTN_HOP_EPILOGUE", "0") == "1" and
                    in_kernel_post and not _wob_nop and T == 1 and mpk.num_gpus == 8)
-        sent = nt((mpk.num_gpus * T, HID), bfloat16, "y_sent") if publish else None
+        fp32_publish = publish and os.environ.get("DSV41_ATTN_FP32_MAILBOX", "0") == "1"
+        if fp32_publish and (not warp_mxfp8 or os.environ.get("DSV41_WOB_CLUSTER") != "2"):
+            raise ValueError("FP32 attention mailbox requires native four-split wo_b")
+        sent = nt((mpk.num_gpus * T, HID), float32 if fp32_publish else bfloat16, "y_sent") if publish else None
         if _wob_nop:
             w["wo_b_part"] = torch.zeros(T, HID, dtype=torch.float32, device=w["x"].device)
             wo_b_part = a("wo_b_part")
@@ -780,6 +783,24 @@ def build(ws: list, variant: str, ratio: int, csrc: bool, heads: int, out: str, 
     if T > 8:   # (11-21) the per-token counters of T = 64: more than config.cuh's default 16 lines
         mpk.max_counter_lines = 32
     build_graph(mpk, w, variant, ratio, csrc, heads)
+    if os.environ.get("DSV41_MEGA_PROJECTION_SLOTS", "0") == "1":
+        if T != 1 or gpus != 8 or x_flag or mega_dsm_enabled():
+            raise ValueError("Mega projection slots require B=1 TP8, native in-kernel attention and XFLAG off")
+        clustered = [n for n in compiler.graph_nodes(mpk)
+                     if compiler.wo_a_cluster_requested(n) or n.info.get("cluster_rank_axes")]
+        names = {"gemm_tile": "mega_slot_wo_a", "gemm_fp8_tile": "mega_slot_wo_b",
+                 "hc_post_combine": "mega_slot_mhc"}
+        nodes = compiler.graph_nodes(mpk)
+        wo_a = [n for n in clustered if compiler.wo_a_cluster_requested(n)]
+        wo_b = [n for n in nodes if n.name == "gemm_fp8_tile" and n.info.get("publish_split_k")]
+        mhc = [n for n in nodes if n.name == "hc_post_combine"]
+        if len(wo_a) != 1 or len(wo_b) != 1 or len(mhc) != 1:
+            raise ValueError("Mega projection slots require clustered wo_a, publishing wo_b and one mHC")
+        stages = (wo_a[0], wo_b[0], mhc[0])
+        if any(n.graph_idx not in {stage.graph_idx for stage in stages} for n in clustered):
+            raise ValueError("Unexpected clustered node outside Mega projection slots")
+        mpk.mega_projection_nodes = tuple((names[n.name], n.graph_idx) for n in stages)
+        mpk.mega_projection_scalar_nodes = {n.graph_idx for n in stages[1:] if not n.info.get("cluster_rank_axes")}
     if x_flag:   # H1 stage B: x's flag and the deferred wait (x_flag_modes)
         mpk.x_flag_modes = x_flag_modes(mpk, x_flag_prefill)
     for wg in ws[1:]:   # the fused act_quant's tap (build_graph made it on GPU 0)

@@ -305,6 +305,12 @@ __device__ __forceinline__ void
   }
 }
 
+__device__ __forceinline__ float shared_swiglu(float gate, float up, float limit) {
+  float const g = fminf(bf16r(gate), limit);
+  float const u = fminf(fmaxf(bf16r(up), -limit), limit);
+  return bf16r(g / (1.0f + expf(-g)) * u);
+}
+
 // act_quant of h = SwiGLU(gate, up) of token t (model.py Expert.forward with
 // weights None: the shared expert), from a gemm_fp8_tile node's P K parts
 // [P][T][2 I] (gate in columns [0, I), up in [I, 2 I)): gate and up added in
@@ -344,9 +350,7 @@ __device__ __forceinline__ void act_quant_swiglu_task(float const *part,
         }
 #pragma unroll
         for (int k = 0; k < 8; k++) {
-          float const g = fminf(bf16r(gt[k]), lim);
-          float const u = fminf(fmaxf(bf16r(up[k]), -lim), lim);
-          y[k] = bf16r(g / (1.0f + expf(-g)) * u);
+          y[k] = shared_swiglu(gt[k], up[k], lim);
         }
       } else {
 #pragma unroll

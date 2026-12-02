@@ -319,14 +319,13 @@ def task_call(node: dict) -> str:
     return f"static_mk::run_{node['name']}<{task_args(node)}>(maps, g, L, tk)"
 
 
-def smem_code(nodes: Dict[str, dict]) -> List[str]:
+def smem_code(nodes: Dict[str, dict], name="STATIC_SMEM_BYTES", *, helper=True) -> List[str]:
     """STATIC_SMEM_BYTES: the launch's dynamic shared memory, for the most any node's task type needs from the 1024-aligned base
     (static_mk::smem_<name> with the node's template arguments; config.cuh smem_launch_bytes adds the alignment)."""
     needs = [f"static_mk::smem_{node['name']}<{task_args(node)}>()" for _, node in sorted(nodes.items(), key=lambda kv: int(kv[0]))]
-    return ["// the launch's dynamic shared memory: the most any node's task type needs (smem_<name>)",
-            "constexpr int static_smem_need(std::initializer_list<int> v) { int m = 0; for (int x : v) m = x > m ? x : m; return m; }",
-            "constexpr int STATIC_SMEM_BYTES = static_mk::smem_launch_bytes(static_smem_need({%s}));" % ", ".join(needs),
-            'static_assert(STATIC_SMEM_BYTES <= 227 * 1024, "the dynamic shared memory of one SM");', ""]
+    lines = ["constexpr int static_smem_need(std::initializer_list<int> v) { int m = 0; for (int x : v) m = x > m ? x : m; return m; }"] if helper else []
+    return lines + [f"constexpr int {name} = static_mk::smem_launch_bytes(static_smem_need({{{', '.join(needs)}}}));",
+                    f'static_assert({name} <= 227 * 1024, "the dynamic shared memory of one SM");', ""]
 
 
 def case_code(idx: str, node: dict) -> str:
@@ -351,7 +350,7 @@ def mega_attention_node(nodes: Dict[str, dict]):
 
 
 def kernel_code(nodes: Dict[str, dict], profile: bool = False, *, name="layer_kernel",
-                resume=False, stage_filter=None) -> List[str]:
+                resume=False, stage_filter=None, slot_lists=None, slot_pdl=False) -> List[str]:
     """layer_kernel:
         __global__ void __launch_bounds__(256, 1) layer_kernel(const __grid_constant__ static_mk::Maps maps, static_mk::G g, StaticTask const *static_tasks) {
           static_mk::KernelLocals L; static_mk::kernel_begin(g, L);
@@ -375,15 +374,23 @@ def kernel_code(nodes: Dict[str, dict], profile: bool = False, *, name="layer_ke
                   f"#define STATIC_TIME(ti) (static_times + ((size_t)blockIdx.x * (static_mk::MAX_TASKS_PER_SM) + (ti)) * {TIME_SLOTS})"]
     extra = ", unsigned long long *static_times" if profile else ""
     maps_param = "static_mk::Maps const *static_maps" if MAPS_PTR else "const __grid_constant__ static_mk::Maps maps"
-    entry = "kernel_resume" if resume else "kernel_begin"
+    entry = ("kernel_resume<true>" if slot_pdl else "kernel_resume") if resume else "kernel_begin"
     lines += [f"__global__ void __launch_bounds__({THREADS}, 1) {name}({maps_param}, static_mk::G g, "
-              f"StaticTask const *static_tasks{extra}) {{",
-              f"  static_mk::KernelLocals L; static_mk::{entry}(g, L);"]
+              f"StaticTask const *static_tasks{extra}) {{"]
+    list_id = "blockIdx.x"
+    if slot_lists is not None:
+        lines += [f"  int const list_id = {name}_lists[blockIdx.x];"]
+        list_id = "list_id"
+    lines.append(f"  static_mk::KernelLocals L; static_mk::{entry}(g, L"
+                 + (", list_id);" if slot_lists is not None else ");"))
     if MAPS_PTR:
         # (STATIC_MAPS_PTR) the task code below is unchanged: every task takes `Maps const &`, and the maps are in device
         # memory (static_maps_upload, refreshed on a rebind) instead of in the launch's parameter block.
         lines.append("  static_mk::Maps const &maps = *static_maps;")
-    lines.append("  StaticTask const *my = static_tasks + blockIdx.x * (static_mk::MAX_TASKS_PER_SM);")
+    lines.append(f"  StaticTask const *my = static_tasks + {list_id} * (static_mk::MAX_TASKS_PER_SM);")
+    if slot_lists is not None:
+        lines.insert(lines.index("// ---- the kernel ----") + 1,
+                     f"__device__ __constant__ int {name}_lists[] = {{{', '.join(map(str, slot_lists))}}};")
     lines += [f"  bool warm_{idx} = false;   // a task of node {idx} ran on this SM: its code is in the instruction cache"
               for idx, node in sorted(nodes.items(), key=lambda kv: int(kv[0])) if node["dry"]]
     lines += [
@@ -402,20 +409,24 @@ def kernel_code(nodes: Dict[str, dict], profile: bool = False, *, name="layer_ke
     lines.append("    }")
     if profile:
         lines.append("    if ((threadIdx.x & 31) == 0) STATIC_TIME(ti)[1 + threadIdx.x / 32] = static_now();   // this warp left the task")
-    lines += ["  }", "  static_mk::kernel_end(g, L);", "}", ""]
+    lines.append("  }")
+    if slot_pdl:
+        lines.append('  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");')
+    lines += ["  static_mk::kernel_end(g, L);", "}", ""]
     return lines
 
 
-def launch_code(cs: int) -> str:
+def launch_code(cs: int, *, name="layer_kernel", grid="static_mk::NSM", smem="@SMEM@") -> str:
     """Launch the static grid with the schedule's hardware cluster size (1: plain; 2 or 8: DSMEM groups)."""
     if cs == 1:
-        return "layer_kernel<<<static_mk::NSM, @THREADS@, (int)(@SMEM@), s.stream>>>(@LAUNCH_ARGS@, s.tasks STATIC_TIMES_ARG);"
+        return (f"{name}<<<{grid}, @THREADS@, (int)({smem}), s.stream>>>"
+                "(@LAUNCH_ARGS@, s.tasks STATIC_TIMES_ARG);")
     return "\n    ".join([
         "{",
         "  cudaLaunchConfig_t cfg = {};",
-        "  cfg.gridDim = dim3(static_mk::NSM);",
+        f"  cfg.gridDim = dim3({grid});",
         "  cfg.blockDim = dim3(@THREADS@);",
-        "  cfg.dynamicSmemBytes = (size_t)(@SMEM@);",
+        f"  cfg.dynamicSmemBytes = (size_t)({smem});",
         "  cfg.stream = s.stream;",
         "  cudaLaunchAttribute at[1];",
         "  at[0].id = cudaLaunchAttributeClusterDimension;",
@@ -424,7 +435,7 @@ def launch_code(cs: int) -> str:
         "  at[0].val.clusterDim.z = 1;",
         "  cfg.attrs = at;",
         "  cfg.numAttrs = 1;",
-        "  ST_CK(cudaLaunchKernelEx(&cfg, layer_kernel, @LAUNCH_ARGS@, (StaticTask const *)s.tasks STATIC_TIMES_ARG));",
+        f"  ST_CK(cudaLaunchKernelEx(&cfg, {name}, @LAUNCH_ARGS@, (StaticTask const *)s.tasks STATIC_TIMES_ARG));",
         "}"])
 
 
@@ -443,23 +454,65 @@ def cluster_size(schedules: List[dict]) -> int:
     return cs
 
 
-def host_code(pk, schedules: List[dict], profile: bool = False) -> List[str]:
+def host_code(pk, schedules: List[dict], profile: bool = False, projection_slots=(), collect_slots=()) -> List[str]:
     """HOST_CODE with every @NAME@ replaced: the slot args (StaticMegakernel.host_slot_args, e.g. {"buf.0": "out router_logits
     401408 255 1"}), the number of GPUs and of SMs (lists)."""
     args = pk.host_slot_args()
     args_code = ", ".join('{"%s", "%s"}' % (k, v) for k, v in args.items())
     num_gpus = len(schedules)
-    cs = cluster_size(schedules)
+    cs = 1 if projection_slots else cluster_size(schedules)
     mega = mega_attention_node(schedules[0]["nodes"])
+    collect = bool(collect_slots)
+    resume_slots = projection_slots or collect_slots[1:]
     stage_launch = ""
     if mega:
         stage_launch = ("launch_mega_attention(s.stream, static_host::g_gpus[gpu].g);\n    " +
                         launch_code(cs).replace("layer_kernel", "layer_kernel_resume"))
+    if resume_slots:
+        stage_launch = "\n    ".join(launch_code(width, name=name, grid=len(lists), smem=smem)
+                                      for name, _, lists, width, smem in resume_slots)
+    slot_setup = []
+    for i, (name, _, lists, width, smem) in enumerate(collect_slots or resume_slots):
+        if not collect or i != 0:  # the producer's shared-memory attribute is set by static_setup_gpu
+            slot_setup.append(f"ST_CK(cudaFuncSetAttribute({name}, cudaFuncAttributeMaxDynamicSharedMemorySize, {smem}));")
+        if width > 1:
+            slot_setup.append(f"""{{
+    cudaLaunchAttribute attr = {{}};
+    attr.id = cudaLaunchAttributeClusterDimension;
+    attr.val.clusterDim.x = {width};
+    attr.val.clusterDim.y = attr.val.clusterDim.z = 1;
+    cudaLaunchConfig_t cfg = {{}};
+    cfg.gridDim = dim3({len(lists)});
+    cfg.blockDim = dim3(@THREADS@);
+    cfg.dynamicSmemBytes = {smem};
+    cfg.attrs = &attr;
+    cfg.numAttrs = 1;
+    int active = 0;
+    ST_CK(cudaOccupancyMaxActiveClusters(&active, reinterpret_cast<const void *>({name}), &cfg));
+    if (active < {len(lists) // width}) {{
+      fprintf(stderr, "{name}: needs {len(lists) // width} resident clusters, got %d\\n", active);
+      exit(1);
+    }}
+  }}""")
+    if collect and cs == 1:
+        # Both halves preserve the original full CTA grid, including the
+        # producer's reset barrier and the collector's intra-grid task waits.
+        for name, _, lists, _, smem in collect_slots:
+            slot_setup.append(f"""{{
+    int per_sm = 0, sms = 0;
+    ST_CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, {name}, @THREADS@, {smem}));
+    ST_CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, g_dev0 + g));
+    if (per_sm < 1 || sms < {len(lists)}) {{
+      fprintf(stderr, "{name}: needs {len(lists)} resident CTAs, device has %d SMs (%d active blocks/SM)\\n", sms, per_sm);
+      exit(1);
+    }}
+  }}""")
     fill = {
-        "@LAUNCH@": launch_code(cs) + ("\n    " + stage_launch if mega else ""),
+        "@LAUNCH@": launch_code(cs) + ("\n    " + stage_launch if stage_launch else ""),
         "@MEGA_CODE@": "\n".join(mega_stage_code(mega[1])) if mega else "",
-        "@MEGA_SETUP@": "setup_mega_attention();" if mega else "",
-        "@MEGA_CHECK@": 'if (pdl) return "staged Mega attention requires stream ordering (PDL off)";' if mega else "",
+        "@MEGA_SETUP@": "setup_mega_attention();" if mega else "\n  ".join(slot_setup),
+        "@MEGA_CHECK@": ('if (pdl) return "staged Mega kernels require stream ordering (PDL off)";'
+                         if mega or projection_slots or collect else ""),
         "@MEGA_STREAM@": stage_launch.replace("s.stream", "stream"),
         "@MEGA_RESUME_OCCUPANCY@": (
             "int resume_clusters = 0;\n    "
@@ -482,6 +535,9 @@ def host_code(pk, schedules: List[dict], profile: bool = False) -> List[str]:
     code = HOST_CODE
     for placeholder, value in fill.items():
         code = code.replace(placeholder, value)
+    kernel_name = "mega_slot_attn" if projection_slots else getattr(pk, "static_kernel_name", "layer_kernel")
+    if kernel_name != "layer_kernel":
+        code = code.replace("layer_kernel", kernel_name)
     return [code]
 
 
@@ -531,6 +587,82 @@ static void launch_mega_attention(cudaStream_t stream, static_mk::G const &g) {{
 """]
 
 
+def mega_projection_slots(pk, schedules):
+    """Partition an attention plan while preserving its task IDs, DSM ranks and buffer ABI."""
+    spec = getattr(pk, "mega_projection_nodes", None)
+    if spec is None:
+        return ()
+    if cluster_size(schedules) != 8:
+        raise ValueError("Mega projection slots require the clustered wo_a, wo_b and mHC variants")
+    nodes = schedules[0]["nodes"]
+    slot_index = {idx: stage for stage, (_, idx) in enumerate(spec, 1)}
+    if len(slot_index) != 3 or not all(str(idx) in nodes for idx in slot_index):
+        raise ValueError("Mega projection slots require three distinct nodes in the compiled schedule")
+    for schedule in schedules:
+        tasks = schedule["all_tasks"]
+        for task in tasks:
+            if any(slot_index.get(tasks[d]["node"], 0) > slot_index.get(task["node"], 0) for d in task["deps"]):
+                raise ValueError("Mega projection cut crosses a reverse dependency")
+    slots = []
+    for stage, (name, idx) in enumerate(spec, 1):
+        width = 1 if idx in getattr(pk, "mega_projection_scalar_nodes", ()) else 8
+        placement = None
+        for schedule in schedules:
+            tasks = schedule["all_tasks"]
+            queues = schedule["worker_task_queues"]
+            counts = [sum(tasks[t]["node"] == idx for t in q) for q in queues]
+            lists = []
+            for start in range(0, len(counts), width):
+                group = counts[start:start + width]
+                if any(group):
+                    if len(group) != width or len(set(group)) != 1:
+                        raise ValueError(f"{name}: task counts differ inside a launch group")
+                    lists.extend(range(start, start + width))
+            if not lists or (placement is not None and lists != placement):
+                raise ValueError(f"{name}: empty or rank-dependent CTA placement")
+            placement = lists
+        slots.append((name, {str(idx): nodes[str(idx)]}, placement, width, f"STATIC_SLOT_{stage}_SMEM"))
+    return slots
+
+
+def downstream_collect_slots(pk, schedules):
+    """Cut a producer plan at a collector and move its task dependency closure.
+
+    Both stages retain the original CTA IDs, queues, maps, counters and buffer
+    layout. Independent inputs (e.g. Engram KV projection) stay in the producer.
+    """
+    spec = getattr(pk, "static_collect_slot", None)
+    if spec is None:
+        return ()
+    collect_name, root = spec
+    pre_name = getattr(pk, "static_kernel_name", "layer_kernel")
+    if not collect_name.isidentifier() or collect_name == pre_name or "layer_kernel" in collect_name:
+        raise ValueError(f"invalid collector kernel name: {collect_name}")
+    nodes = schedules[0]["nodes"]
+    if str(root) not in nodes:
+        raise ValueError(f"collector node {root} is missing from the schedule")
+    downstream = {root}
+    edges = set()
+    for schedule in schedules:
+        tasks = schedule["all_tasks"]
+        edges.update((tasks[d]["node"], task["node"]) for task in tasks for d in task["deps"])
+        if not any(task["node"] == root for task in tasks):
+            raise ValueError(f"collector node {root} has no scheduled tasks")
+    while True:
+        added = {consumer for producer, consumer in edges if producer in downstream} - downstream
+        if not added:
+            break
+        downstream.update(added)
+    pre = {idx: node for idx, node in nodes.items() if int(idx) not in downstream}
+    post = {idx: node for idx, node in nodes.items() if int(idx) in downstream}
+    if not pre or not any(str(p) in pre and c in downstream for p, c in edges):
+        raise ValueError("collector needs a dependency from the producer stage")
+    width = cluster_size(schedules)
+    lists = range(len(schedules[0]["worker_task_queues"]))
+    return ((pre_name, pre, lists, width, "STATIC_SMEM_BYTES"),
+            (collect_name, post, lists, width, "STATIC_COLLECT_SMEM_BYTES"))
+
+
 def generate_code(pk, schedules: List[dict], profile: bool = False) -> str:
     """layer.cu for pk's graph and one schedule per GPU. All GPUs run the same kernel, so their nodes (grids, params) and number
     of SM lists must be the same; only their task tables differ. profile: the timing build (kernel_code)."""
@@ -544,7 +676,30 @@ def generate_code(pk, schedules: List[dict], profile: bool = False) -> str:
             raise ValueError("every GPU needs the same number of task lists")
     lines = header_code(pk, nodes, len(schedules), len(schedules[0]["worker_task_queues"]), profile, schedules)
     mega = mega_attention_node(nodes)
-    if mega:
+    slots = mega_projection_slots(pk, schedules)
+    collect_slots = downstream_collect_slots(pk, schedules)
+    if collect_slots:
+        if mega or slots or profile:
+            raise ValueError("collector slots require an unstaged, non-profiled producer plan")
+        (pre_name, pre, _, _, _), (post_name, post, _, _, post_smem) = collect_slots
+        lines += smem_code(pre)
+        lines += smem_code(post, post_smem, helper=False)
+        lines += task_tables(schedules)
+        lines += kernel_code(pre, name=pre_name, slot_pdl=True)
+        lines += kernel_code(post, name=post_name, resume=True, slot_pdl=True)
+    elif slots:
+        if mega or profile:
+            raise ValueError("Mega projection slots require in-kernel sparse attention and profiling off")
+        downstream = {idx for _, slot_nodes, *_ in slots for idx in slot_nodes}
+        pre = {idx: node for idx, node in nodes.items() if idx not in downstream}
+        lines += smem_code(pre)
+        for _, slot_nodes, _, _, smem in slots:
+            lines += smem_code(slot_nodes, smem, helper=False)
+        lines += task_tables(schedules)
+        lines += kernel_code(pre, name="mega_slot_attn", slot_pdl=True)
+        for name, slot_nodes, lists, _, _ in slots:
+            lines += kernel_code(slot_nodes, name=name, resume=True, slot_lists=lists, slot_pdl=True)
+    elif mega:
         idx, _ = mega
         if profile:
             raise ValueError("dedicated Mega attention has no per-task profile layout")
@@ -564,8 +719,9 @@ def generate_code(pk, schedules: List[dict], profile: bool = False) -> str:
     else:
         lines += smem_code(nodes)
         lines += task_tables(schedules)
-        lines += kernel_code(nodes, profile)
-    lines += host_code(pk, schedules, profile)
+        lines += kernel_code(nodes, profile, name=getattr(pk, "static_kernel_name", "layer_kernel"),
+                             slot_pdl=getattr(pk, "static_kernel_signal_dependents", False))
+    lines += host_code(pk, schedules, profile, projection_slots=slots, collect_slots=collect_slots)
     return "\n".join(lines)
 
 

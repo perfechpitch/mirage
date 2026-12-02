@@ -104,10 +104,18 @@ def build_graph(mpk: StaticMegakernel, w: dict, valid_rows: int = None, bind=Non
     mpk.act_quant_layer(input=a("x"), output=x_q)                                                   # x -> e4m3, per 32
     sgu_part = nt((T, 2 * I), float32, "sgu_part")
     mpk.gemm_fp8_tile_layer(input=x_q, weight=a("sgu_weight"), weight_scales=a("sgu_scales"), output=sgu_part)
-    hs_q = nt((T, KO), uint8, "hs_q")
-    mpk.act_quant_layer(input=sgu_part, output=hs_q, swiglu_limit=SWIGLU_LIMIT)                     # SwiGLU -> e4m3
+    shared_fold = os.environ.get("DSV41_MOE_MEGA_SHARED_FOLD", "0") == "1"
+    if shared_fold:
+        if (T, mpk.num_gpus) != (1, 8) or (I, KO) not in ((320, 512), (576, 768)) or not mega_w2_pack:
+            raise ValueError("Mega shared fold requires B=1, eight GPUs, TP8 or TP4 shared weights, and packed W2")
+        # The down CTA reduces gate/up and writes its MXFP8 operand into its ring.
+        hs = sgu_part
+    else:
+        hs = nt((T, KO), uint8, "hs_q")
+        mpk.act_quant_layer(input=sgu_part, output=hs, swiglu_limit=SWIGLU_LIMIT)
     sd_part = nt((T, HID), float32, "sd_part")
-    mpk.gemm_fp8_tile_layer(input=hs_q, weight=a("sd_weight"), weight_scales=a("sd_scales"), output=sd_part)
+    mpk.gemm_fp8_tile_layer(input=hs, weight=a("sd_weight"), weight_scales=a("sd_scales"), output=sd_part,
+                           swiglu_limit=SWIGLU_LIMIT if shared_fold else None)
     routed = nt((T * K, HID), float32, "routed_rows")
     mpk.swiglu_moe_experts_layer(x_q=x_q, pairs=pairs, w13=a("w13"), w13_scales=a("w13_scales"), w2=a("w2"),
                                  w2_scales=a("w2_scales"), output=routed, swiglu_limit=SWIGLU_LIMIT,
@@ -377,10 +385,30 @@ def build(ws: list, out: str, profile: bool = False, extra_flags: list = None, p
     # STATIC_FREE_SMS_MOE: SMs left out of the launch (no CTA there): a framework's side stream runs on them meanwhile
     sms = torch.cuda.get_device_properties(0).multi_processor_count - int(os.environ.get("STATIC_FREE_SMS_MOE", 0))
     mpk = StaticMegakernel(num_gpus=gpus, num_sms=sms)
+    split = os.environ.get("DSV41_MEGA_HOP_B_SPLIT", "0") == "1"
+    projection_slots = os.environ.get("DSV41_MEGA_PROJECTION_SLOTS", "0") == "1"
+    if split and (not projection_slots or gpus != 8 or T != 1 or profile
+                  or os.environ.get("DSV41_MOE_LAMPORT", "0") != "1"):
+        raise ValueError("Hop B slots require Mega projection slots, B=1 TP8 Lamport MoE and profiling off")
+    if projection_slots:
+        if x_flag or "-DSTATIC_RESET_IN_KERNEL" not in (extra_flags or []):
+            raise ValueError("Mega MoE Graph slots require in-kernel resets and XFLAG off")
+        mpk.static_kernel_name = "mega_slot_moe"
+        mpk.static_kernel_signal_dependents = os.environ.get("DSV41_MEGA_XLAYER_PDL", "0") == "1"
     if T > 8:   # (11-21) the expert node's counter per expert slot (T K of them) and the per-token counters: T = 64 needs
         mpk.max_counter_lines = 32   # more than config.cuh's default 16 (the generated layer defines STATIC_NODE_COUNTER_LINES)
     mpk.moe_rows_poll = "-DMOE_ROWS_POLL" in (extra_flags or [])   # (C12, 11-18: sum_store polls the routed rows; default off)
     build_graph(mpk, w, valid_rows=valid_rows, mega_w2_pack=mega_w2_pack_enabled(extra_flags or []))
+    if split:
+        # The Lamport mailbox is read by mHC (or by an explicit graph
+        # collector, when registered). Codegen follows its downstream edges.
+        root = getattr(mpk, "hop_b_collect_node", None)
+        if root is None:
+            posts = [n.graph_idx for n in compiler.graph_nodes(mpk) if n.name == "hc_post_combine"]
+            if len(posts) != 1:
+                raise ValueError("Hop B slots require a single in-kernel MoE mHC post")
+            root = posts[0]
+        mpk.static_collect_slot = ("mega_slot_moe_collect", root)
     if x_flag:   # H1 stage A: x's flag and the deferred wait (x_flag_modes)
         mpk.x_flag_modes = x_flag_modes(mpk, x_flag_prefill)
     p = hand_plan(mpk, sms) if plan == "hand" \
@@ -589,7 +617,9 @@ def main():
                     "and a per-node table")
     ap.add_argument("--save-plan", default=None, metavar="FILE", help="write the plan the layer was built with to FILE")
     ap.add_argument("--nvcc-flag", action="append", default=[], help="an nvcc flag for the layer (repeatable), e.g. "
-                    "--nvcc-flag=-DSTATIC_RESET_IN_KERNEL (the serving build; note the '=')")
+                    "--nvcc-flag=-DSTATIC_RESET_IN_KERNEL (the serving build; note the '='), or "
+                    "--nvcc-flag=-DDSV41_MOE_MEGA_GEMM2_PIPE=1 (split W2 operand loaders; "
+                    "requires packed W2 on SM103 with T <= 8)")
     args = ap.parse_args()
     if not (args.gpus == 1 or (args.gpus == args.tp and args.tp in (4, 8))) or args.gpus > torch.cuda.device_count():
         raise ValueError(f"--gpus {args.gpus} --tp {args.tp}: --gpus 1, or --gpus == a --tp of 4 or 8 (the GPUs visible: "

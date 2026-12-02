@@ -847,12 +847,18 @@ __device__ __forceinline__ void kernel_begin(G const &g, KernelLocals &L) {
 
 // Resume a staged layer after a stream-ordered external collective. The
 // producer segment already reset buffers and advanced the launch generation.
-__device__ __forceinline__ void kernel_resume(G const &g, KernelLocals &L) {
+template <bool Programmatic = false>
+__device__ __forceinline__ void kernel_resume(G const &g, KernelLocals &L, int list_id = -1) {
   extern __shared__ __align__(1024) char smem_raw[];
   L.base = (su32(smem_raw) + 1023u) & ~1023u;
   L.sm = smem_raw + (L.base - su32(smem_raw));
-  L.sm_id = blockIdx.x;
+  L.sm_id = list_id < 0 ? blockIdx.x : list_id;
   cta_prologue(L.sm);
+  if constexpr (Programmatic) {
+    // The producer owns the generation, counters and mailbox for this layer.
+    // The CTA-local prologue can run early; reads of layer state wait here.
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+  }
   if (threadIdx.x == 0) {
 #if defined(STATIC_NO_START_BARRIER)
     unsigned const gen = g.gen_sm[L.sm_id];

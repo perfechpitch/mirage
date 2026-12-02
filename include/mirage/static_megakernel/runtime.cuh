@@ -675,10 +675,10 @@ __device__ __forceinline__ void tmem_dealloc_512(uint32_t tb) {
 // fresh ring (and accumulator) barriers between parts whose stage counts differ
 // (the phase switch, shared down, a polled gemm_tile); the caller resets its
 // stage counters
-__device__ __forceinline__ void ring_reinit(bool acc_too) {
+__device__ __forceinline__ void ring_reinit(bool acc_too, int full_arrivals = 1) {
   for (int st = 0; st < SMAX; st++) {
     mbar_inval(rt.full0 + 8 * st);
-    mbar_init(rt.full0 + 8 * st, 1);
+    mbar_init(rt.full0 + 8 * st, full_arrivals);
     mbar_inval(rt.empty0 + 8 * st);
     mbar_init(rt.empty0 + 8 * st, 2);
   }
@@ -795,7 +795,8 @@ struct TileJob {
 // e4m3 16 KB; both use 16 KB in shared memory). WSF: kind 1 loads the scale
 // chunk of each piece (false: the epilogue applies the weight scales,
 // scale_promotion.cuh)
-template <int ROWS = 128, int PIECE_BYTES = 8192, bool WSF = true>
+template <int ROWS = 128, int PIECE_BYTES = 8192, bool WSF = true,
+          bool DOUBLE_ARRIVE = false>
 __device__ __forceinline__ void load_job(TileJob const &j,
                                          uint32_t base,
                                          int &g,
@@ -820,6 +821,10 @@ __device__ __forceinline__ void load_job(TileJob const &j,
     }
     STAGE_STAMP(s == s0)
     uint32_t const full = rt.full0 + 8 * st, dst = base + st * FSTAGE;
+    if constexpr (DOUBLE_ARRIVE) {
+      // MoE GEMM1 uses one producer per stage even in the two-arrival ring.
+      mbar_arrive(full);
+    }
     if (j.kind == 0) {
       if (j.amap) {
         mbar_expect(full, ROWS * 256 + A_STAGE); // ROWS x K 128 bf16 = ROWS x

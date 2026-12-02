@@ -738,6 +738,7 @@ class StaticMegakernel(PersistentKernel):
         tap: DTensor = None,      # fused act_quant: a graph tensor that gets x_q in act_quant's layout (for the checks)
         publish: bool = False,    # output is the peer mailbox [num_gpus * T, N] bf16
         warp_mxfp8: bool = False, # B=1 wo_b: fragment-packed weight, register MMA, same mailbox
+        swiglu_limit: float = None,  # B=1 shared down: fuse clamped SwiGLU and MXFP8 from split gate/up
     ):
         """Task (x, y) = weight rows [128 x, 128 x + 128) times K part y: DeepSeek-V4.1's fp8_gemm (e4m3 x e4m3, a weight scale per
         32 x 32 block and an activation scale per token and 32 columns, applied by the MMA; fp32 accumulation). Default grid: K in
@@ -752,7 +753,9 @@ class StaticMegakernel(PersistentKernel):
         in slots, wo_a's before wo_b): no act_quant node between the GEMMs; each task adds the parts of its own K slice
         (polled) and quantizes them as act_quant does, into its shared memory. params = [mode, K, N, G] (+ [W] with W = that
         node's counter + 1; + [W, 1] fused)."""
-        assert input.num_dims == 2 and weight.num_dims == 2 and weight.dim(1) * groups == input.dim(1)
+        fold = swiglu_limit is not None
+        assert input.num_dims == 2 and weight.num_dims == 2
+        assert fold or weight.dim(1) * groups == input.dim(1)
         assert output.num_dims == 2 and output.dim(1) == weight.dim(0)
         mode, N, K, T = COMBINE[combine], weight.dim(0), weight.dim(1), self._tokens(input.dim(0))
         KA = groups * K   # x_q's width
@@ -766,7 +769,7 @@ class StaticMegakernel(PersistentKernel):
                  and p.params[0] == COMBINE["slots"] and not mx_epilogue)
         self._dtypes("gemm_fp8_tile_layer", input=(input, float32 if fused else uint8), weight=(weight, uint8),
                      weight_scales=(weight_scales, uint8),
-                     output=(output, bfloat16 if publish else int64 if combine == "add" else float32))
+                     output=(output, bfloat16 if publish and output.dtype != float32 else int64 if combine == "add" else float32))
         assert N % 128 == 0 and K % 256 == 0 and K >= 512, "128-row tasks; K in stages of 2 tiles of 128, at least 2 per task"
         assert groups >= 1 and N % (128 * groups) == 0, "groups of whole 128-row blocks"
         assert weight_scales.num_dims == 3 and (weight_scales.dim(0), weight_scales.dim(1), weight_scales.dim(2)) == \
@@ -776,14 +779,19 @@ class StaticMegakernel(PersistentKernel):
         width = {"act_quant": lambda: p.params[0], "q_norm": lambda: p.params[0],
                  "sparse_attn": lambda: p.params[0] * p.params[1], "gemm_fp8_tile": lambda: p.params[2],
                  "gemm_tile": lambda: p.params[2]}   # bf16 wo_a's K parts: the same params[0]/[2] meanings
-        if p is None or p.name not in width or (p.name in ("gemm_fp8_tile", "gemm_tile") and not (fused or mx_epilogue)) or width[p.name]() != KA:
+        if fold:
+            if (T, self.num_gpus, N) != (1, 8, 5120) or (input.dim(1), K) not in ((640, 512), (1152, 768)) or \
+                    not fused or p.name != "gemm_fp8_tile" or combine != "slots" or groups != 1 or \
+                    publish or warp_mxfp8 or tap is not None or not math.isfinite(swiglu_limit) or swiglu_limit <= 0:
+                raise ValueError("shared SwiGLU fold requires B=1 TP8 or TP4 shared GEMMs on eight GPUs")
+        elif p is None or p.name not in width or (p.name in ("gemm_fp8_tile", "gemm_tile") and not (fused or mx_epilogue)) or width[p.name]() != KA:
             raise ValueError(f"gemm_fp8_tile_layer: x_q must be an act_quant, q_norm or sparse_attn node's output of width {KA}, "
                              f"or a gemm_fp8_tile node's K parts in slots; it comes from {p.name if p else 'the graph inputs'}")
         assert tap is None or (fused and tap.num_dims == 1 and tap.dim(0) == zq_bytes(T, KA)), \
             "tap: fused act_quant only, act_quant's layout (x_q, then its scale chunks)"
         if fused:
             assert groups == 1, "fused act_quant: one group"
-            at_most_parts(p, 4)   # x's K parts held in registers (tasks/gemm_fp8_tile.cuh fp8_fused_act)
+            at_most_parts(p, 10 if fold else 4)  # shared fold uses the baseline SwiGLU part reducer
             # no one reader re-arms x's parts now (every task of a K slice polls them): the launch's resets fill them
             nbytes = lambda n, N=p.params[2]: (n.grid[1] * T * N * 4, 0xFF, False)
             p.info["out_buffer"] = nbytes
@@ -799,7 +807,8 @@ class StaticMegakernel(PersistentKernel):
             GPUS = self.num_gpus
             assert GPUS == 8 and T == 1 and combine == "slots"
             assert output.dim(0) == GPUS * T, "mailbox output: [num_gpus * T, N] bf16"
-            out_buffer = lambda n: (GPUS * T * N * 2, 0xFF, True)   # re-armed by hc_post_combine
+            element_bytes = 4 if output.dtype == float32 else 2
+            out_buffer = lambda n: (GPUS * T * N * element_bytes, 0xFF, True)  # re-armed by hc_post_combine
         if warp_mxfp8:
             assert publish and not fused and groups == 1 and (p.name == "act_quant" or mx_epilogue) and tap is None
             # Graph dimensions stay logical; the device reads fragment-packed weight bytes.
@@ -811,7 +820,7 @@ class StaticMegakernel(PersistentKernel):
         # the scales: grid x cuts their row blocks; grid y not (its unit of 256 columns does not cut K / 128 chunks), and as a
         # graph input they have no producer to wait for. x_q: a task waits for all of its producer's tasks (its counter), so
         # that it depends on all of them (x_q whole); fused: on the K parts of its own K slice (polled)
-        whole = not fused
+        whole = not fused or fold   # shared down reads both halves of all gate/up parts
         wafter = 0
         if weights_after is not None:
             nodes = graph_nodes(self)
@@ -828,6 +837,8 @@ class StaticMegakernel(PersistentKernel):
             assert pa.graph_idx in seen, "weights_after: a node this GEMM depends on"
             wafter = pa.info["counter"] + 1
         params = [mode, K, N, groups] + ([0, 0, 1] if warp_mxfp8 else [wafter, 1] if fused else [wafter] if wafter else [])
+        if fold:
+            params += [0, 0, float_bits(swiglu_limit)]  # slots 6/7 remain reserved for warp MXFP8
         weight_ptrs = [self._tensor_slot(weight), self._tensor_slot(weight_scales)] if warp_mxfp8 else []
         wob_cluster = int(os.environ.get("DSV41_WOB_CLUSTER", "0")) if warp_mxfp8 else 0
         if wob_cluster not in (0, 1, 2) or (wob_cluster == 2 and (N, K) != (5120, 1024)):
@@ -839,7 +850,7 @@ class StaticMegakernel(PersistentKernel):
                         (-1 if native_wob else 0, -1, -1), (1, -1, -1)], params,
                        # Native wo_b has a fixed four-way split and packs scales in 128-row chunks.
                        changeable_grid_dims={1: (256, 2, RING_STAGES // 2 if fused else None)}
-                       if combine != "store" and not native_wob else {},
+                       if combine != "store" and not native_wob and not fold else {},
                        cluster_pair_params=params + [wob_cluster] if wob_cluster else None,
                        cluster_rank_axes=((0, 2), (1, 4)) if native_wob else ((0, 4), (1, 2)) if wob_cluster else (),
                        out_buffer=out_buffer, exchange=publish,

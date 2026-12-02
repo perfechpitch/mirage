@@ -147,6 +147,12 @@ struct Slots : ExpertSlots<HQ_,
   static constexpr bool MEGA_W13_PACK = false;
 #endif
   static constexpr bool MEGA_W2_PACK = MEGA_W2_PACK_;
+#if defined(DSV41_MOE_MEGA_GEMM2_PIPE) && DSV41_MOE_MEGA_GEMM2_PIPE
+  static constexpr bool MEGA_GEMM2_PIPE = true;
+  static_assert(MEGA_W2_PACK, "Mega GEMM2 pipe requires the packed W2 layout");
+#else
+  static constexpr bool MEGA_GEMM2_PIPE = false;
+#endif
   static_assert(!MEGA_W2_PACK || (TW == 8 && T <= 8),
                 "FlashInfer W2 requires an M128 x N8 MMA tile");
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 1030
@@ -297,80 +303,67 @@ __device__ __forceinline__ void build_route_record(int group) {
   __syncthreads();
 }
 
-// loader: arm the stages of W2 tile (slot, ot) with s % 2 == par (two loaders
-// split the stages, as load_job): wait for the ring slot, load the weight
-// pieces and their scale chunks, and once all W13 items of the slot are done
-// (CHQ counter, acquire, then the async-proxy fence) its h_q K tiles and their
-// scale chunks. g: the ring stage counter (advanced by every stage); chk: the
-// slot this loader has checked last
-template <class RES>
+// Legacy W2 loaders split by stage parity. The Mega pipe instead assigns
+// every stage's weights/scales to warp 0 and activations/scales to warp 7.
+// Both pipe producers turn over the same ring slots and each contributes
+// its own transaction bytes and arrival to the stage's full barrier.
+// chk caches the activation producer's last completed W13 slot.
+template <class RES, int LOADER>
 __device__ __forceinline__ void load_w2_job(Maps const &maps,
                                             G const &g,
                                             uint32_t base,
                                             int &gq,
-                                            int par,
                                             int slot,
                                             int ex,
                                             int ot,
                                             int &chk) {
   constexpr int KT2 = RES::KT2, NST = RES::NST2;
+  constexpr bool PIPE = RES::MEGA_GEMM2_PIPE;
+  constexpr bool WEIGHTS = !PIPE || LOADER == 0;
+  constexpr bool ACTS = !PIPE || LOADER == 1;
   int st = gq % SMAX;
   uint32_t ph = ((gq / SMAX) - 1) & 1;
   int const p0 = ex * (RES::OT2 * KT2) + ot * KT2;
   for (int s = 0; s < NST; s++, gq++) {
-    if ((s & 1) == par) {
+    if (PIPE || (s & 1) == LOADER) {
       if (gq >= SMAX) {
         mbar_wait(rt.empty0 + 8 * st, ph);
       }
       int const na = (KT2 - 2 * s < 2) ? KT2 - 2 * s : 2;
-      uint32_t const full = rt.full0 + 8 * st, dst = base + st * FSTAGE,
-                     sf_dst = base + OFF_WSF + st * 2 * SF_CHUNK,
-                     hsf_dst = base + Smem<RES>::OFF_HSF + st * 2 * SF_CHUNK;
-      mbar_expect(full, na * (8192 + SF_CHUNK + TW * 128 + SF_CHUNK));
-      auto const *wmap = &maps.m[na == 2 ? RES::W2X2 : RES::W2];
-      if constexpr (RES::MEGA_W2_PACK) {
-        tma4(wmap, full, dst, 0, ot * 128, 2 * s, ex, EVICT_FIRST);
-      } else {
-        tma3(wmap, full, dst, 0, 0, p0 + 2 * s, EVICT_FIRST);
+      uint32_t const full = rt.full0 + 8 * st, dst = base + st * FSTAGE;
+      constexpr int W_BYTES = 8192 + SF_CHUNK;
+      constexpr int H_BYTES = TW * 128 + SF_CHUNK;
+      // The paired arrivals also prevent completion if either producer is
+      // delayed, even when the other's TMA transactions have all landed.
+      mbar_expect(full, na * ((WEIGHTS ? W_BYTES : 0) + (ACTS ? H_BYTES : 0)));
+      if constexpr (WEIGHTS) {
+        uint32_t const sf_dst = base + OFF_WSF + st * 2 * SF_CHUNK;
+        auto const *wmap = &maps.m[na == 2 ? RES::W2X2 : RES::W2];
+        if constexpr (RES::MEGA_W2_PACK) {
+          tma4(wmap, full, dst, 0, ot * 128, 2 * s, ex, EVICT_FIRST);
+        } else {
+          tma3(wmap, full, dst, 0, 0, p0 + 2 * s, EVICT_FIRST);
+        }
+        // W2 scales keep the flat piece coordinate with either weight layout.
+        tma3(&maps.m[na == 2 ? RES::W2SFX2 : RES::W2SF],
+             full, sf_dst, 0, 0, p0 + 2 * s, EVICT_FIRST);
       }
-      // FlashInfer block_scale_interleave already has the ring's 512-byte
-      // chunk order. W2 scales keep the flat piece coordinate in both paths.
-      tma3(&maps.m[na == 2 ? RES::W2SFX2 : RES::W2SF],
-           full, sf_dst, 0, 0, p0 + 2 * s, EVICT_FIRST);
-      if (slot != chk) {
-        cnt_wait(g.cnt + RES::CHQ + slot, RES::MT13);
-        asm volatile("fence.proxy.async.global;" ::: "memory");
-        chk = slot;
-      }
-      if (na == 2) {
-        tma3(&maps.m[RES::HQ_KT],
-             full,
-             dst + W_STAGE,
-             0,
-             slot * T,
-             2 * s,
-             EVICT_LAST);
-        tma3(&maps.m[RES::HQ_SF2],
-             full,
-             hsf_dst,
-             0,
-             0,
-             slot * KT2 + 2 * s,
-             EVICT_LAST);
-      } else {
-        tma2(&maps.m[RES::HQ_A8],
-             full,
-             dst + W_STAGE,
-             2 * s * 128,
-             slot * T,
-             EVICT_LAST);
-        tma3(&maps.m[RES::HQ_SF],
-             full,
-             hsf_dst,
-             0,
-             0,
-             slot * KT2 + 2 * s,
-             EVICT_LAST);
+      if constexpr (ACTS) {
+        if (slot != chk) {
+          cnt_wait(g.cnt + RES::CHQ + slot, RES::MT13);
+          asm volatile("fence.proxy.async.global;" ::: "memory");
+          chk = slot;
+        }
+        uint32_t const hsf_dst = base + Smem<RES>::OFF_HSF + st * 2 * SF_CHUNK;
+        if (na == 2) {
+          tma3(&maps.m[RES::HQ_KT], full, dst + W_STAGE,
+               0, slot * T, 2 * s, EVICT_LAST);
+        } else {
+          tma2(&maps.m[RES::HQ_A8], full, dst + W_STAGE,
+               2 * s * 128, slot * T, EVICT_LAST);
+        }
+        tma3(&maps.m[na == 2 ? RES::HQ_SF2 : RES::HQ_SF],
+             full, hsf_dst, 0, 0, slot * KT2 + 2 * s, EVICT_LAST);
       }
     }
     if (++st == SMAX) {
@@ -651,16 +644,16 @@ __device__ __forceinline__ void run_dynamic(G const &g,
           int const idx1 = (int)atom_inc_lane0(g.cnt + RES::W2NEXT);
           int const slot = e.a / OT2, ex = eid_s[slot], ot0 = e.a - slot * OT2;
           for (int i = 0; i < e.b; i++) {
-            load_w2_job<RES>(maps, g, base, gl, 0, slot, ex, ot0 + i, chk);
+            load_w2_job<RES, 0>(maps, g, base, gl, slot, ex, ot0 + i, chk);
           }
           entry_of(idx1, en);
           publish(en, qn + 1);
         } else {
           TileJob j;
           w13_job(e, j);
-          load_job(j, base, gl, 0, 0, W13_TAKE_AT);
+          load_job<128, 8192, true, RES::MEGA_GEMM2_PIPE>(j, base, gl, 0, 0, W13_TAKE_AT);
           int const idx1 = (int)atom_inc_lane0(g.cnt + RES::W2NEXT);
-          load_job(j, base, gl, 0, W13_TAKE_AT);
+          load_job<128, 8192, true, RES::MEGA_GEMM2_PIPE>(j, base, gl, 0, W13_TAKE_AT);
           entry_of(idx1, en);
           publish(en, qn + 1);
         }
@@ -730,7 +723,7 @@ __device__ __forceinline__ void run_dynamic(G const &g,
         int const slot = e.a / OT2, ex = eid_s[slot], ot0 = e.a - slot * OT2;
         for (int i = 0; i < e.b; i++) {
           if (lane == 0) {
-            load_w2_job<RES>(maps, g, base, gl, 1, slot, ex, ot0 + i, chk7);
+            load_w2_job<RES, 1>(maps, g, base, gl, slot, ex, ot0 + i, chk7);
           } else {
             gl += RES::NST2;
           }
@@ -740,7 +733,7 @@ __device__ __forceinline__ void run_dynamic(G const &g,
         TileJob j;
         w13_job(e, j);
         if (lane == 0) {
-          load_job(j, base, gl, 1);
+          load_job<128, 8192, true, RES::MEGA_GEMM2_PIPE>(j, base, gl, 1);
         } else {
           gl += j.nst;
         }
@@ -901,7 +894,7 @@ __device__ __forceinline__ void phase_switch(unsigned long long const *pairs,
   // invalidates these barriers: every thread reaches this point first.
   __syncthreads();
   if (threadIdx.x == 0) {
-    ring_reinit(false);
+    ring_reinit(false, RES::MEGA_GEMM2_PIPE ? 2 : 1);
   }
   gl = gi0 = gi1 = 0;
   __syncthreads();

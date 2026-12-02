@@ -8712,3 +8712,38 @@ accumulated over forty layers looks like. Second, the earlier sentence "our logi
 the sign and the interpretation wrong -- `|x|/|G|` is 0.9874 (smaller) but the least-squares scale is 0.986 (x larger
 along G), and the two disagree exactly because most of the error is perpendicular to G. The reported relRMS values
 themselves were always correct; only the scale/residual pair was not.
+
+### Correction: the ulp metric is magnitude-biased, and the RoPE columns are not a second defect
+
+Read column by column, `o`'s difference looked like it had a second, localized source: on every one of the eight
+ranks the 64 trailing columns -- the ones the inverse RoPE rotates -- came out worse than the 448 body columns,
+2.02x at L0 and 1.55x at L1. It does not. That measurement normalises by a bf16 ulp, and a ulp is proportional to
+the element's own magnitude, while the error in `o` is an accumulation error that scales with the row's norm. So a
+ulp count says as much about how small a region's entries are as about how wrong they are.
+
+`tail_mag.py` measures both regions three ways, over all elements (the earlier columns-per-head maps kept only the
+entries above a quarter of the row rms, which is what made the bias visible in the first place):
+
+| layer, region | \|o\| rms | error, bf16 ulps | error, fraction of the row rms |
+|---|---|---|---|
+| L0, body 448 | 0.0941 | 5.518 | 2.462e-3 |
+| L0, tail 64 | 0.3741 | 3.064 | 1.088e-2 |
+| L1, body 448 | 0.0901 | 26.529 | 8.192e-3 |
+| L1, tail 64 | 0.3094 | 19.325 | 2.272e-2 |
+
+Expressed relative to the region's own magnitude the two agree: 1.11x at L0 and 0.81x at L1, with the sign changing
+between layers. The tail columns are four times *larger* than the body, which is why they show *fewer* ulps; the
+row-rms column is the yardstick that grows with the region for free. There is no RoPE-specific error.
+
+Two candidate mechanisms were tested and are dead, which is worth recording because both are cheap to re-suspect:
+
+* **fma vs separate rounding in the K rotation.** `kv_post.cuh` writes `bf16(fma(a, cr, -mul(b, ci)))`; torch's
+  rotary writes `bf16((a*cr) - (b*ci))`. On the same pre-rope k (`rope_forms.py`) the two agree on **100%** of the
+  64 columns, 0 ulp -- the fused form is not even distinguishable from the unfused one at bf16.
+* **rope then cast vs cast then rope.** These do fork: 32.8% of the 64 columns, mean 0.41 ulp, max 4 (`rope_order.py`).
+  But they cannot explain the golden's cache: the run loads the golden's own pools (`--inputs-dir`, every pool row
+  copied byte for byte), so 127 of the layer's 128 keys are the golden's bytes and only the current token's row is
+  computed here.
+
+The scale-free statement of where this stands: `o`'s error is 2.5e-3 of the row norm at L0 and 8.2e-3 at L1, spread
+uniformly over the 512 columns.
