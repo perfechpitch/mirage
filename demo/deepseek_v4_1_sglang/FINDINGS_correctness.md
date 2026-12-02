@@ -9051,3 +9051,69 @@ That is why improving `o` does not move `y` proportionally, and it is why the fp
 
 **Where L0 now stands**, as the number to compare against later: residual 86.1% bit-identical, 0.64 ulp mean; attention
 sublayer 5.079e-3; `o` in rope space 1.277e-3 (13.z); the layer-0 logits path ends at argmax 343.
+
+## 13.ad Closing the accuracy line: what the numbers mean, and the two items that were never going to move
+
+With 13.ab and 13.ac the accuracy work reaches a state that can be stated as one sentence: the chain sits inside the
+reference's own cloud on every layer where the reference reproduces itself, and at or below its quantization floor on
+the two layers where a gap would be real error. The rest of this section is the ledger of that claim plus the two
+things that earlier notes left open, now measured or withdrawn.
+
+**The ledger.** The step is the reference's arithmetic, with the K-row patch as the one deliberate alignment:
+
+| quantity | shipped default | reference vs itself | reading |
+|---|---|---|---|
+| logits, mean distance to 3 launches | 0.04327 | 0.05023 (pairwise mean) | inside; 0.861 of the band |
+| logits, argmax | 343 | 343 on all three | equal |
+| L0 residual | 2.647e-3 | bit-identical | real error, and it is the tail's floor (13.ac) |
+| L1 residual | 9.253e-3 | bit-identical | real error; the chain is closer to the float64 attention than the reference is (9.99e-3 against 1.07e-2) |
+| L0 attention sublayer `y` | 5.079e-3 | -- | equal to the fp64 tail's own 5.082e-3 from the reference's `o` (13.ac) |
+| L2-L39 per layer | 0.0782 mean | 0.0697 between two launches | inside |
+| graph / PDL | `DSV41_E2E_GRAPH=1`, `DSV41_GRAPH_PDL=1`, `--pdl 0` | -- | retained |
+| replay | 1281 rows + 7448 scratch buffers bit-identical, logits md5 `21715f8b` | -- | retained |
+
+So the target that started this thread -- "get the relative RMS down" -- is met in the only form that can be verified:
+nothing is left that resolves above the reference's own spread, and the two deterministic layers are at the floor the
+model's own quantization sets. 13.ab.1 records the configuration decision that came out of it, 13.ab.2 the replay.
+
+**The sublayer across the first eight layers**, from `y_layer.py`, which divides the mix out on whichever stream the
+layer's `post` makes best conditioned (L0's largest post is stream 3's 0.1362, L1's is stream 0's 0.1916, L3's is
+stream 1's 0.2020 -- dividing by a small `post` inverts the mix and turns the reading into noise, which is why L1 first
+appeared to be 3.4e0 rather than 2.2e-2):
+
+| L | post (dominant) | residual | attention sublayer `y` | dilution |
+|---|---|---|---|---|
+| 0 | 0.1362 | 4.408e-3 | 5.079e-3 | 1.15 |
+| 1 | 0.1916 | 1.581e-2 | 2.215e-2 | 1.40 |
+| 2 | 0.2194 | 3.017e-2 | 4.000e-2 | 1.33 |
+| 3 | 0.2020 | 3.796e-2 | 4.553e-2 | 1.20 |
+| 4 | 0.2337 | 3.170e-2 | 5.093e-2 | 1.61 |
+| 5 | 0.2672 | 3.332e-2 | 5.163e-2 | 1.55 |
+| 6 | 0.2723 | 3.561e-2 | 6.080e-2 | 1.71 |
+| 7 | 0.3607 | 3.845e-2 | 6.179e-2 | 1.61 |
+
+L1's reading is 4.4x L0's and that gap is not a regression at L1: it is the difference between the fixture's very first
+token, whose input is the embedding, and every later one, whose input already carries the accumulated error. L1's 1.58e-2
+residual arrives through its input, and the sublayer multiplies it by the usual 1.4x. Measured the other way -- against
+a float64 attention built from the *golden's* own input and K pool (`attn64.py`) -- L0 gives 9.56e-3 for both the
+reference and the chain (cos +0.9999546 for both), so at L0 there is no separation at all between the two
+implementations; L1 is where the chain is the closer of the two to exact arithmetic (9.99e-3 against 1.07e-2). The
+ascending column above is the reference's cloud widening, not the chain drifting away from it.
+
+**Two items withdrawn.** Neither is a bug, and neither will be chased further:
+
+*The float16 PV product* (`fp16p`, never started). P's bf16 hi/lo pair would carry 11 mantissa bits instead of 8 through
+the product. It was on the list as "may recover most of the compensation for a cast", but 13.ab measured the
+compensation itself: `p_lo` moves nothing that resolves (L0 7.438e-3 against 7.390e-3, L1 1.304e-2 against 1.337e-2,
+logits 0.04444 against 0.04396, inside one standard error) and costs 1.7%. A cheaper way to buy an effect of zero is
+still zero, so the item is closed with `p_lo` rather than carried as an optimization.
+
+*The q/score probe* (`scorepath`, "give the golden a q/score probe to localize the rest of the gap"). 13.ac answered the
+question the probe was meant to answer, from the other end: the tail built from the reference's own `o` lands on
+5.082e-3, the chain's 5.079e-3, so nothing between `o` and `y` is left to find, and `o` itself is 1.277e-3, under the
+bf16 store floor of 1.69e-3. A probe that splits a quantity already known to be at its grid cannot move the total.
+
+**What remains open** is one number and no arithmetic: the 40-layer step time for this configuration, currently recorded
+as 18.65 ms from a run made while a co-tenant held all eight GPUs at 100% (39 processes, ~100 GB per card). The idle
+figure for the previous configuration was 9.68 ms (103 tok/s) and the patch adds no work. It is a timing measurement,
+not an accuracy one, and the machine has not been idle since. Everything else in this section is measured.
