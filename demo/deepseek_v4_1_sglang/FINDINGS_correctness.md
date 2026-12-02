@@ -8618,3 +8618,21 @@ is wrong there; a different set of bf16 roundings is taken.
 
 That is the end of the per-layer story: with `p_lo` in place, every remaining difference is a rounding *choice* of a
 kernel we do not run, at a magnitude already equal to the reference's own distance from exact math.
+
+
+### The price of the compensated PV, and why it is opt-in
+
+Two ways to write the second PV pass, measured on one layer and on forty:
+
+| form | 1 layer | 40 layers | logits |
+|---|---|---|---|
+| no compensation | 136.4 us | 4.67 ms | 4.732% |
+| both A operands live (8 extra registers) | 463.6 us | 18.84 ms | 3.383% |
+| same 4 A registers reused, second pass over the V tiles | 137.0 us | 10.16 ms | 3.383% (bit-identical) |
+
+The first form's 3.4x was register pressure in the innermost loop of a kernel that is already at the edge, not the
+extra `mma.sync`s: re-issuing each operand's pass with the same four registers removed all of it at one layer. What
+does not go away at forty is the work itself -- the pass is a second traversal of every key tile, and at T = 1 the
+decode step is attention-bound (a pure window layer with a single pair shows no cost at all, 136 -> 137 us, while the
+sparse layers pay the full double). So `DSV41_SA_PV_COMPENSATE` is opt-in: 1.35 points of end-to-end logits for 2.2x
+of the step, the caller's call.
