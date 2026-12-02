@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""flashmla_attn_core.py — TP8-shaped FlashMLA + mega dsv41_wo_a_fused, CUDA-graph capturable.
+
+Geometry (B=1, MoE TP8, attention local 8 heads — mega's TP8 shape):
+  q:     [1, 1, 64, 512] bf16   (8 real heads in [:8], rest zero — FlashMLA pad)
+  sink:  [64] fp32
+  kv:    [blocks, page, 1, 528] uint8  (v41_new)
+  indices, topk_length as FlashMLA expects
+  wo_a:  weight [1, 1024, 4096] bf16, freqs [S,64] fp32, positions [1] int32
+
+Output: MXFP8 codes [1, 1024] + scales (fused wo_a's return).
+
+Weight replication (user): loading full checkpoint weights is fine; compute stays 8 local
+heads + G=1 fused wo_a. Full H=64 x 8 groups is slower (FINDINGS 12.62.94).
+"""
+from __future__ import annotations
+
+import torch
+import flash_mla
+from flash_mla.flash_mla_interface import FlashMLASchedMeta
+from sgl_nvidia_mega.deepseek_v41.sm103.attention import wo_a as WA
+
+D = 512
+H_PAD = 64
+H_LOCAL = 8
+GROUP_K = H_LOCAL * D  # 4096
+
+
+class FlashMlaWoA:
+    """One layer's attention core: FlashMLA (pad 8→64) + fused_rope_wo_a (G=1)."""
+
+    def __init__(self, device: torch.device, max_pos: int = 65536):
+        self.device = device
+        self.meta = FlashMLASchedMeta()
+        self.scale = D ** -0.5
+        self.q = torch.zeros(1, 1, H_PAD, D, dtype=torch.bfloat16, device=device)
+        self.sink = torch.zeros(H_PAD, dtype=torch.float32, device=device)
+        self.x = torch.empty(1, 1, GROUP_K, dtype=torch.bfloat16, device=device)
+        self.freqs = torch.zeros(max_pos, 64, dtype=torch.float32, device=device)
+        self.positions = torch.zeros(1, dtype=torch.int32, device=device)
+        self.weight = torch.empty(1, 1024, GROUP_K, dtype=torch.bfloat16, device=device)
+        self._graph = None
+        self._o = None
+        self._codes = None
+        self._scales = None
+
+    def set_weights(self, wo_a_weight: torch.Tensor, freqs: torch.Tensor):
+        """wo_a_weight [1,1024,4096] or [1024,4096]; freqs [S,64] fp32."""
+        w = wo_a_weight
+        if w.dim() == 2:
+            w = w.unsqueeze(0)
+        assert tuple(w.shape) == (1, 1024, GROUP_K), w.shape
+        self.weight.copy_(w)
+        n = min(freqs.shape[0], self.freqs.shape[0])
+        self.freqs[:n].copy_(freqs[:n])
+
+    def set_q_sink(self, q8: torch.Tensor, sink8: torch.Tensor):
+        """q8 [8,512] or [1,8,512] bf16; sink8 [8] fp32."""
+        q = q8.reshape(H_LOCAL, D)
+        self.q.zero_()
+        self.q[0, 0, :H_LOCAL].copy_(q)
+        self.sink.zero_()
+        self.sink[:H_LOCAL].copy_(sink8.reshape(H_LOCAL).float())
+
+    def run_eager(self, k_cache, indices, topk_length, position: int):
+        self.positions[0] = position
+        o, lse = flash_mla.flash_mla_with_kvcache(
+            q=self.q, k_cache=k_cache, block_table=None, cache_seqlens=None, head_dim_v=D,
+            tile_scheduler_metadata=self.meta, softmax_scale=self.scale, causal=False,
+            is_fp8_kvcache=True, indices=indices, attn_sink=self.sink, topk_length=topk_length,
+            use_legacy=False)
+        self.x.copy_(o[0, 0, :H_LOCAL].reshape(1, 1, GROUP_K))
+        codes, scales = WA.fused_rope_wo_a(
+            self.x, self.weight, self.freqs, self.positions, early_trigger=False)
+        return codes, scales
+
+    def capture(self, k_cache, indices, topk_length, position: int = 0):
+        """Capture a CUDA graph. Buffers (q, sink, weight, freqs, positions, k_cache, indices) are live."""
+        self.positions[0] = position
+        # warmup
+        for _ in range(3):
+            self.run_eager(k_cache, indices, topk_length, position)
+        torch.cuda.synchronize()
+        s = torch.cuda.Stream()
+        s.wait_stream(torch.cuda.current_stream())
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.stream(s):
+            for _ in range(3):
+                o, lse = flash_mla.flash_mla_with_kvcache(
+                    q=self.q, k_cache=k_cache, block_table=None, cache_seqlens=None, head_dim_v=D,
+                    tile_scheduler_metadata=self.meta, softmax_scale=self.scale, causal=False,
+                    is_fp8_kvcache=True, indices=indices, attn_sink=self.sink,
+                    topk_length=topk_length, use_legacy=False)
+                self.x.copy_(o[0, 0, :H_LOCAL].reshape(1, 1, GROUP_K))
+                codes, scales = WA.fused_rope_wo_a(
+                    self.x, self.weight, self.freqs, self.positions, early_trigger=False)
+            torch.cuda.current_stream().synchronize()
+            with torch.cuda.graph(g):
+                o, lse = flash_mla.flash_mla_with_kvcache(
+                    q=self.q, k_cache=k_cache, block_table=None, cache_seqlens=None, head_dim_v=D,
+                    tile_scheduler_metadata=self.meta, softmax_scale=self.scale, causal=False,
+                    is_fp8_kvcache=True, indices=indices, attn_sink=self.sink,
+                    topk_length=topk_length, use_legacy=False)
+                self.x.copy_(o[0, 0, :H_LOCAL].reshape(1, 1, GROUP_K))
+                codes, scales = WA.fused_rope_wo_a(
+                    self.x, self.weight, self.freqs, self.positions, early_trigger=False)
+        torch.cuda.current_stream().wait_stream(s)
+        self._graph, self._o, self._codes, self._scales = g, o, codes, scales
+        return g
+
+    def replay(self):
+        assert self._graph is not None
+        self._graph.replay()
+        return self._codes, self._scales
+
+
+if __name__ == "__main__":
+    import time
+    device = torch.device("cuda:0")
+    torch.cuda.set_device(device)
+    core = FlashMlaWoA(device)
+    core.set_weights(torch.randn(1, 1024, 4096, dtype=torch.bfloat16, device=device),
+                     torch.randn(65536, 64, dtype=torch.float32, device=device))
+    core.set_q_sink(torch.randn(8, 512, dtype=torch.bfloat16, device=device),
+                    torch.zeros(8, dtype=torch.float32, device=device))
+    page, blocks, BYTES, Wlen = 256, 128, 528, 128
+    pool = torch.zeros((blocks, page, 1, BYTES), dtype=torch.uint8, device=device)
+    pool[..., :512] = torch.randint(1, 200, (blocks, page, 1, 512), device=device, dtype=torch.uint8)
+    pool[..., 512:] = 127
+    own = 100
+    idx = torch.tensor([[own - i for i in range(Wlen)]], dtype=torch.int32, device=device).view(1, 1, Wlen)
+    topk = torch.tensor([Wlen], dtype=torch.int32, device=device)
+    core.capture(pool, idx, topk, position=31906)
+    for _ in range(20):
+        core.replay()
+    torch.cuda.synchronize()
+    N = 200
+    t0 = time.perf_counter()
+    for _ in range(N):
+        core.replay()
+    torch.cuda.synchronize()
+    us = (time.perf_counter() - t0) * 1e6 / N
+    print(f"FlashMlaWoA graph replay: {us:.2f} us/call")
+    print(f"40 layers x this core only: {us * 40 / 1000:.3f} ms")

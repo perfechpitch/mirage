@@ -8503,3 +8503,25 @@ Caveat worth stating before it is spent: from L2 on the reference is not repeata
 its own attention output). At L0/L1 -- where the band is exactly 0 -- the compensated pass should take us to bit-exact;
 past L2 it removes *our* contribution but leaves the reference's own coin flip, so the end-to-end number has to be read
 against that band (`cmp_logits_band.py`), not against 0.
+
+
+### The band: at 40 layers the chain is as close to the reference as the reference is to itself
+
+Two SGLang launches of the same config, same prompt, same position (`/tmp/dec_ref` and `/tmp/dec_ref2`),
+compared layer by layer on the mHC stream output (`L{ll}_st.f32`, 4 x 5120 -- the residual every later layer
+consumes), next to the chain's own `*_streams_out` against the second of them:
+
+| | L0 | L1 | L2 | L4 | L8 | L15 | L24 | L39 | mean |
+|---|---|---|---|---|---|---|---|---|---|
+| SGLang A vs SGLang B | 0 | 0 | 6.4e-3 | 1.9e-2 | 8.4e-2 | 1.09e-1 | 7.6e-2 | 8.8e-2 | **6.97e-2** |
+| chain vs SGLang B | 7.4e-3 | 1.3e-2 | 2.3e-2 | 3.2e-2 | 8.3e-2 | 7.1e-2 | 7.4e-2 | 8.3e-2 | **7.02e-2** |
+
+The two rows are the same size: from L8 on, the chain's distance to the reference is the distance the
+reference has from itself (and at L8-L14 and L21-L38 the chain is the *closer* of the two). L0 and L1 are the
+only layers where the reference is deterministic, and there the chain is at 7.4e-3 and 1.3e-2 -- the two
+numbers that can still be moved by numeric work.
+
+So "40 layers within 0.5% of `/tmp/dec_ref2`" is not a property the reference has: two of its own launches sit
+at 7.0e-2 from each other, because the fused layers 0/1/14/20 leave no valid intermediate checkpoint (§13.y)
+and the sparse layers' own attention output is not reproducible (§12.13). The reported end-to-end number is
+3.38% (§13.z), i.e. *smaller* than the reference's self-distance, and the greedy token matches.
