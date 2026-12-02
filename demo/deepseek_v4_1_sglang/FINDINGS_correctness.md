@@ -8636,3 +8636,27 @@ does not go away at forty is the work itself -- the pass is a second traversal o
 decode step is attention-bound (a pure window layer with a single pair shows no cost at all, 136 -> 137 us, while the
 sparse layers pay the full double). So `DSV41_SA_PV_COMPENSATE` is opt-in: 1.35 points of end-to-end logits for 2.2x
 of the step, the caller's call.
+
+
+### Correction: the two-ulp steps are not `bf16(P)` quanta
+
+The previous section attributed the 1.5-2.5 ulp bucket to one `bf16(P)` quantum propagating through the PV sum. The
+compensated pass refutes that, and it is the cleanest test the hypothesis could have. Same 2-layer probe, same
+per-rank files, only `DSV41_SA_PV_COMPENSATE` changed -- i.e. P goes from 8 significant bits to ~16:
+
+| | mean `o` vs golden | < 0.5 ulp | 0.5-1.5 | 1.5-2.5 | > 2.5 |
+|---|---|---|---|---|---|
+| L0, `p_hi` only | 4.310e-3 | 73.3% | 0.1% | 20.3% | 6.3% |
+| L0, hi + lo | 4.380e-3 | 71.9% | 0.0% | 21.8% | 6.3% |
+| L1, `p_hi` only | 1.116e-2 | 24.6% | 0.1% | 35.2% | 40.1% |
+| L1, hi + lo | 1.088e-2 | 27.3% | 0.1% | 34.4% | 38.2% |
+
+Doubling P's precision moves the histogram by ~1 point in either direction and `o`'s distance from the golden by
+1-2%. So P's rounding is a small part of that bucket, not its source: what is left is upstream of P -- the scores
+themselves, whose logits differ between the two kernels in their last fp32 bits before `exp` (and `exp` maps a
+relative difference in the score to the same relative difference in the probability, with no compression).
+
+That also explains why the compensated pass is worth less on `o` than on the logits: 1.35 points end to end
+(4.732% -> 3.383%) for 1-2% on a single layer's `o` means the improvement is not a per-layer accuracy gain but a
+change in the *direction* of the error, which then accumulates differently over forty layers. Both statements are
+measurements of the same run pair.
