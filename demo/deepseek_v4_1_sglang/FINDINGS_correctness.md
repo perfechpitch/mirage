@@ -9010,3 +9010,44 @@ same day -- the timing here is contention, and it reproduced to 0.1%). Under tha
 bit-equality could have been an absence of interference; here another process was saturating the SMs throughout.
 
 Timing must be re-measured on an idle machine before it is quoted; the correctness numbers above are not affected by it.
+
+## 13.ac L0 read properly: the error is one stream, the mix divides out to 5.08e-3, and it is the MXFP8 tail's own floor
+
+13.aa reported L0's residual at 0.64 bf16 ulp mean (86.1% bit-identical) without saying what that is the mean *of*.
+Taken apart by stream it is not a uniform row at all:
+
+| stream | bit-identical | mean ulp | >= 3 ulp |
+|---|---|---|---|
+| 0 | 98.3% | 0.02 | 0.0% |
+| 1 | 98.7% | 0.01 | 0.0% |
+| 2 | **100.0%** | 0.00 | 0.0% |
+| 3 | 47.4% | 2.55 | 15.0% |
+
+The reason is the mHC coefficients: `post = [7.0e-4, 4.8e-4, 2.5e-9, 1.36e-1]`, so `R'[k] = post[k] y + comb[:,k] . R`
+is `comb . R` almost alone for streams 0-2 -- and `R` is the golden's own input bytes, so those streams are copied,
+not computed. Only stream 3 carries `y`, and the whole of L0's error is there.
+
+**Dividing the mix out** (`y_from_row.py`): the comb term is identical on both sides (same `R` bytes, same
+coefficients), so `y`'s difference is stream 3's difference over `post[3]`, with no model in between. L0's attention
+sublayer is **5.079e-3** from the reference's -- the residual's 4.408e-3 diluted by only 1.15x.
+
+**It is uniform across the columns.** A first pass reported the per-32-column relative error ranging 12.6x, which
+looked like a local defect; measured with each group's magnitude next to its absolute error (`y_groups.py`) the
+absolute error is 0.76x to 1.49x of the row's rms for every group, and the correlation between a group's magnitude and
+its relative error is -0.51. The 12.6x was per-element division by values near zero -- the third artifact of that kind
+in this file (13.x's ulp/magnitude bias, 13.y's inverted scale formula, and this).
+
+**And it is the tail's floor, not the attention core's.** Feeding the reference's own recorded `o` through an fp64
+model of the tail gives **5.082e-3** against the reference's own row, once the model applies the same e4m3 block
+quantization to wo_b's operand that the chain does; the chain gives **5.079e-3**. Two independent paths landing on the
+same three digits means the number is set by the tail's quantization grid, not by whose `o` goes in. The reference
+runs the same grid: `sgl_nvidia_mega/deepseek_v41` has `use_flashinfer_mxfp8_wo_b` and builds wo_b's MXFP8 rows from a
+fused wo_a (`draft_attention.py`), so the chain's `act_quant` on that operand is an alignment, not a deviation.
+
+The mechanism behind the floor: at the MXFP8 stage an input difference of 1.277e-3 (what `o` is off by, 13.z) flips a
+code wherever a value sits near a rounding boundary, so the output moves by a discrete step rather than in proportion.
+That is why improving `o` does not move `y` proportionally, and it is why the fp64 tail built from the reference's own
+`o` is not better than the chain -- the conclusion 13.ab reached from the other direction.
+
+**Where L0 now stands**, as the number to compare against later: residual 86.1% bit-identical, 0.64 ulp mean; attention
+sublayer 5.079e-3; `o` in rope space 1.277e-3 (13.z); the layer-0 logits path ends at argmax 343.
