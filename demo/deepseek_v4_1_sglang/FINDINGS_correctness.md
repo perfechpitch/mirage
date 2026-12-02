@@ -8576,3 +8576,45 @@ for f in attn*_streams_out.bin moe*_streams_out.bin; do
 for f in /tmp/chain40/*_coef.bin; do ln -sf $f /tmp/ch_c/; done
 python attn64.py --layer 0 --chain /tmp/ch_c
 ```
+
+
+### Per rank, against exact arithmetic: the chain is not the less accurate of the two
+
+The `--dump` used to write one file name per buffer for all eight ranks, so a reader of `attn01_buf_o_q.bin` got
+whichever rank wrote last (that is why a 1-layer run's `o` read corr +0.75 while a 40-layer run's read +0.99999). The
+dump now suffixes ranks 1..7 with `_r{rank}` (`e2e_decode.py`), and `attn64.py` reads the per-rank file. With that, the
+attention's own output against float64 exact (same input, same K pool, exact-dequantised weights):
+
+| L | rank | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | mean |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 0 | golden | 4.49e-3 | 5.24e-3 | 1.30e-2 | 3.88e-3 | 8.82e-3 | 5.17e-3 | 4.99e-3 | 4.06e-3 | 6.21e-3 |
+| 0 | chain | 5.01e-3 | 5.73e-3 | 1.53e-2 | 3.98e-3 | 1.02e-2 | 5.80e-3 | 5.97e-3 | 3.86e-3 | 6.98e-3 |
+| 1 | golden | 1.16e-2 | 5.79e-3 | 9.61e-3 | 1.66e-2 | 1.04e-2 | 8.82e-3 | 8.94e-3 | 1.34e-2 | 1.07e-2 |
+| 1 | chain | 1.19e-2 | 5.76e-3 | 8.78e-3 | 1.39e-2 | 1.08e-2 | 8.99e-3 | 9.74e-3 | 1.01e-2 | 9.99e-3 |
+
+and the two against each other: L0 4.72e-3 mean, L1 1.09e-2 mean.
+
+Two things follow. First, the attention core's intrinsic distance from exact arithmetic at these layers is 0.6%-1.1%:
+the reference itself sits there, so a correct implementation has no way to be much closer to exact than the reference
+is. Second, at L1 the chain is the *more* accurate of the two on the mean (9.99e-3 vs 1.07e-2) and on four of eight
+ranks; at L0 it is 12% behind (6.98e-3 vs 6.21e-3). Neither is systematically worse. What separates them is which
+roundings they make, not how many.
+
+The shape of the disagreement says the same thing. ULP histogram of `o` against the golden at L0 and L1, all ranks,
+elements above a quarter of the row rms:
+
+| | < 0.5 ulp | 0.5-1.5 | 1.5-2.5 | > 2.5 |
+|---|---|---|---|---|
+| L0 | 71.9% | 0.0% | 21.8% | 6.3% |
+| L1 | 27.3% | 0.1% | 34.4% | 38.2% |
+
+The 0.5-1.5 bucket is *empty*: the difference is not a smooth drift of the fp32 accumulator but a set of discrete
+two-ulp steps. Two ulps of `o` is one `bf16(P)` quantum propagated through the sum (a bf16 value has 8 mantissa bits,
+so 1 ulp of P is 0.4% of it, and the terms are positive so a rounding of P lands coherently). The two pipelines round
+the same probabilities to bf16 differently at a subset of positions because their logits differ in the last fp32 bits
+-- `sparse_attn.cuh` reproduces the *tilelang* kernel bit for bit, while the golden ran `flashmla`
+(`decode_attention_sm100_gluon`), whose q/K and hence scores sit a few fp32 bits elsewhere. Nothing in our arithmetic
+is wrong there; a different set of bf16 roundings is taken.
+
+That is the end of the per-layer story: with `p_lo` in place, every remaining difference is a rounding *choice* of a
+kernel we do not run, at a magnitude already equal to the reference's own distance from exact math.

@@ -2583,6 +2583,8 @@ if a.dump:
     # for bit. That is what proves the async (no host synchronize) path equals the fully synchronized one.
     import numpy as np
     os.makedirs(a.dump, exist_ok=True)
+    # eight ranks write into this one directory: rank 0 keeps the legacy names, the others suffix their own
+    _rsuf = "" if RANK == 0 else f"_r{RANK}"
     for i in range(a.layers):
         for name, lay in (("attn", attn[i]), ("moe", moe[i])):
             for t in ("x_out", "streams_out", "streams_eg", "h_pre"):
@@ -2597,7 +2599,7 @@ if a.dump:
                     # numpy has no bf16: the raw bits (the CHAINDUMP block does the same)
                     w = v.detach().contiguous().cpu()
                     w = w.view(torch.uint16) if w.dtype == torch.bfloat16 else w
-                    w.numpy().tofile(os.path.join(a.dump, f"{name}{i:02d}_{t}.bin"))
+                    w.numpy().tofile(os.path.join(a.dump, f"{name}{i:02d}_{t}{_rsuf}.bin"))
             for t, v in ((lay.bufs or [{}])[0] or {}).items():
                 if not torch.is_tensor(v) or v.numel() == 0:   # (a node's own buffers: the Engram re-derivation
                     continue                                   #  reads hc_coef; a census is what localizes a break)
@@ -2605,7 +2607,7 @@ if a.dump:
                 w = w.view(torch.uint16) if w.dtype == torch.bfloat16 else w
                 if w.dtype in (torch.int64, torch.float64):
                     w = w.view(torch.uint8) if w.dtype == torch.int64 else w
-                w.numpy().tofile(os.path.join(a.dump, f"{name}{i:02d}_buf_{t}.bin"))
+                w.numpy().tofile(os.path.join(a.dump, f"{name}{i:02d}_buf_{t}{_rsuf}.bin"))
     if moe[-1].head and "logits" in moe[-1].w:
         moe[-1].w["logits"].detach().cpu().contiguous().numpy().tofile(os.path.join(a.dump, "logits.bin"))
     for i, (xv, rv) in enumerate(XIN):        # (DSV41_E2E_DUMPX) the launch inputs: the first divergence, layer by layer
@@ -2614,7 +2616,7 @@ if a.dump:
                 continue
             w = v.detach().contiguous().cpu()
             w = w.view(torch.uint16) if w.dtype == torch.bfloat16 else w
-            w.numpy().tofile(os.path.join(a.dump, f"in{i:02d}_{tag}.bin"))
+            w.numpy().tofile(os.path.join(a.dump, f"in{i:02d}_{tag}{_rsuf}.bin"))
     log(f"dumped {a.layers} layers' x_out/streams_out and the logits to {a.dump}")
 
 
@@ -2837,6 +2839,8 @@ if a.dump:
     torch.cuda.synchronize()
     import numpy as np
     os.makedirs(a.dump, exist_ok=True)
+    # eight ranks write into this one directory: rank 0 keeps the legacy names, the others suffix their own
+    _rsuf = "" if RANK == 0 else f"_r{RANK}"
     for i in range(a.layers):
         for name, lay in (("attn", attn[i]), ("moe", moe[i])):
             for t in ("x_out", "streams_out", "streams_eg", "h_pre"):
@@ -2849,7 +2853,7 @@ if a.dump:
                 if v is not None:
                     w = v.detach().contiguous().cpu()
                     w = w.view(torch.uint16) if w.dtype == torch.bfloat16 else w
-                    w.numpy().tofile(os.path.join(a.dump, f"{name}{i:02d}_{t}.bin"))
+                    w.numpy().tofile(os.path.join(a.dump, f"{name}{i:02d}_{t}{_rsuf}.bin"))
             for t, v in ((lay.bufs or [{}])[0] or {}).items():
                 if not torch.is_tensor(v) or v.numel() == 0:
                     continue
@@ -2857,7 +2861,7 @@ if a.dump:
                 w = w.view(torch.uint16) if w.dtype == torch.bfloat16 else w
                 if w.dtype in (torch.int64, torch.float64):
                     w = w.view(torch.uint8) if w.dtype == torch.int64 else w
-                w.numpy().tofile(os.path.join(a.dump, f"{name}{i:02d}_buf_{t}.bin"))
+                w.numpy().tofile(os.path.join(a.dump, f"{name}{i:02d}_buf_{t}{_rsuf}.bin"))
     if moe[-1].head and "logits" in moe[-1].w:
         moe[-1].w["logits"].detach().cpu().contiguous().numpy().tofile(os.path.join(a.dump, "logits.bin"))
     if RANK == 0:

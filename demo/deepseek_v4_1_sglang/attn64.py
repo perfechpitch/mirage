@@ -205,8 +205,10 @@ def main():
                 d = _T.load(_pt, map_location="cpu")
                 _raw = d["buf.o_q"].numpy().tobytes()
             else:
-                _bin = os.path.join(a.run, "dump", f"attn{L:02d}_buf_o_q.bin") if os.path.isdir(os.path.join(a.run, "dump")) \
-                    else os.path.join(a.run, f"attn{L:02d}_buf_o_q.bin")
+                # each rank writes its own file (e2e_decode's _rsuf); rank 0's keeps the legacy name
+                _nm = f"attn{L:02d}_buf_o_q{'' if r == 0 else f'_r{r}'}.bin"
+                _bin = os.path.join(a.run, "dump", _nm) if os.path.isdir(os.path.join(a.run, "dump")) \
+                    else os.path.join(a.run, _nm)
                 _raw = open(_bin, "rb").read()
             cr = _T.frombuffer(bytearray(_raw), dtype=_T.bfloat16).float().numpy().astype(np.float64)
             cr = _rot(_T.from_numpy(cr))
