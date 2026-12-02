@@ -8891,3 +8891,67 @@ apart:
 3.275e-3 at L0 is entirely the attention sublayer, and an earlier reading of it as an MoE gap (`moe_audit`/`moe_ref`
 against the chain's MoE slots) was comparing the wrong tensors -- `moe_ref.py`'s routed-vs-chain cosine comes out 0.03
 because the chain's `routed_rows` slot is an aliased partial, not the sublayer's y.
+
+## 13.ab The band, measured: SGLang is 5% from itself, and the criterion that replaces a fixed tolerance
+
+13.z and 13.aa compared against one dump. With the reference launched three times on the same fixture -- `/tmp/dec_ref2`
+(the golden all of this file is written against) and two fresh launches `/tmp/dec_rep_a`, `/tmp/dec_rep_b`, same script,
+same flags, `dump_golden2.sh` -- the distance to a single dump can be replaced by where a candidate sits in the cloud.
+
+**The cloud's width.** Pairwise on the decode step's logits:
+
+| pair | relRMS |
+|---|---|
+| `dec_ref2` vs `dec_rep_a` | 0.03579 |
+| `dec_ref2` vs `dec_rep_b` | 0.06458 |
+| `dec_rep_a` vs `dec_rep_b` | 0.05033 |
+| **mean pairwise** | **0.05023** |
+
+Three launches of the same code on the same tokens, and the reference is a **5.0%**-wide cloud around itself
+(`ref_self.py`, `band3.py`). Per layer the width is not uniform: L0 and L1 are **bit-identical** across launches, L2 is
+5.98e-3, it grows until L8, and from L15 on every pair sits at 1.0e-1 to 1.3e-1. So the layers split into exactly two
+kinds, and they need different acceptance:
+
+* **L0, L1** -- the reference reproduces itself bit for bit, so a gap there is an error with a cause, and the only place
+  left where "lower the RMS" is a statement about the model.
+* **L2 onwards** -- the cloud has a width, and from L8 the width is larger than anything a candidate contributes. A
+  number in that range is a draw, not a grade.
+
+**The candidates, against all three.** `e2e40_a` and `e2e40_b` are two replays of the same configuration and their
+logits are bit-identical (`replay_bits.py`), so they are one point:
+
+| configuration | vs `dec_ref2` | vs A | vs B | mean | mean / band |
+|---|---|---|---|---|---|
+| base (`e2e40_a`/`b`) | 0.04732 | 0.04101 | 0.04354 | **0.04396** | 0.875 |
+| `+ p_lo` (`e2e40_rep`) | 0.03383 | 0.03738 | 0.06212 | 0.04444 | 0.885 |
+| `+ p_lo + DSV41_SA_KNEW_LEGACY` (`e2e40_knew2`/`knew3`) | 0.06470 | 0.05204 | 0.03616 | 0.05097 | 1.015 |
+
+All three are inside or at the cloud's edge. **They are not distinguishable from each other either**: the three
+distances of the base configuration have a standard deviation of 3.2e-3, those of the patched one 1.44e-2, so the 7.0e-3
+between their means is under one standard error (8.3e-3) -- and 13.aa already showed the patched run is bit-identical to
+itself, so this spread is the reference's, not the candidate's.
+
+**What that settles, and what it does not.**
+
+* The end-to-end logits cannot be brought to 0.5%: the reference's own repeatability is 5.0%, so a tolerance below that
+  is measuring the reference's chaos. Every candidate the chain can produce sits in 0.044-0.051, i.e. 0.87-1.02 of the
+  band.
+* It also means the 3.383% of 13.y was **luck on a single draw**, not a better implementation: against A and B the same
+  run is 0.03738 and 0.06212. Any future comparison has to be against at least two launches, or it will read the draw.
+* The one place the patch shows is where the cloud has no width. L0's residual stream against the reference: **3.275e-3
+  with `DSV41_SA_KNEW_LEGACY`, 7.438e-3 without** -- halved, deterministic, the same direction as the L0-L7 table in
+  13.z. That is the improvement the patch buys, and it is the only one of the three configurations that can be shown to
+  be better by a measurement rather than by a draw.
+
+**The tail cannot be pinned down from these dumps, and that is recorded deliberately.** Feeding the reference's own
+recorded `o` through the tail gives 8.128e-3 against its own row (`tail_floor.py`), *worse* than the chain's 3.275e-3,
+while its wo_a product reproduces the reference's recorded `oa` to 1.399e-4. Adding the e4m3 quantization of wo_b's
+operand brings it to 5.082e-3; no encoding tried reaches the chain's number. The mix is confirmed the right way round
+(`comb[j][k]`: 8.128e-3, transposed 5.578e-2), and recovering y from the four recorded rows instead gives three
+inconsistent answers (0.45 apart), which says the recorded rows are not all the same sublayer's -- so the fp64 tail is
+the weaker instrument here and the chain-vs-dump comparison is what to believe (13.z said the same thing about the fp64
+model's operand encodings; this is the same conclusion at the tail).
+
+**Reproduction.** `bash dump_golden2.sh` twice with `OUT=/tmp/dec_rep_a|b MF=0.46` (the mem fraction had to rise above
+0.44 because another tenant held ~55 GB on these GPUs at the time; the fraction sizes the KV pool and does not touch the
+arithmetic, and both launches used the same one), then `ref_self.py`, `band3.py`, `band_ratio.py`.
