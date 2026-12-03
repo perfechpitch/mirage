@@ -9910,3 +9910,67 @@ direction: kernels are about 75 us a layer (3004 us over 40) against a 4307.4 us
 the host issue path (e2e_decode.py's own note: spans 3067 us of a 9187 us step) is the next thing to
 separate, and it has to be measured on the captured 40-layer graph rather than inferred from the
 2-layer spans.
+
+### 13.am.7 The 40-layer spans: a correction to 13.am.6, and where the 2x really is
+
+13.am.6 compared a 2-layer `--spans` read against Mega's benches. The 40-layer read disagrees with it on
+two points, and the 2-layer run was not a sample of the 40-layer chain:
+
+| | 13.am.6 said (2 layers) | the 40-layer read |
+|---|---:|---:|
+| attention, per layer | 41.2 | **61.5** (2461.6 total, 57 %) |
+| host gaps | 173.8 us, 53.6 % | **534.6 us, 12.4 %** |
+| MoE, per layer | 33.9 | 32.7 (1309.0 total, 30 %) |
+| kernel sum | -- | 3770.6 us against a 4305.2 us step |
+
+The 2-layer `attn0` is a light window layer and the smallest reading in the whole chain; using it as "the
+attention half" understated the segment by half. And 53.6 % of a 2-layer step is two launches plus one
+boundary, which does not scale to 80 launches plus 39 boundaries. Both corrections point the same way:
+**the attention slot is a bigger share than 13.am.6 recorded, and the launch gaps are a smaller one.**
+
+Per layer, by layer kind (`[span] attn{n}` from the 40-layer run):
+
+| kind | layers | this tree | Mega `attn_half` | ratio |
+|---|---|---:|---:|---:|
+| base (window) | 30 | **53.0** (52.0-54.3) | 19.97 (`kind=reuse`) | **2.65x** |
+| index (sparse) | 2, 8, 14, 20, 24, 28, 32, 36 | **97.1** (91.1-102.6) | 22.87 (`kind=index`) | **4.24x** |
+| attn0 / attn1 | 2 | 48.7 / 47.0 | -- | -- |
+| routed MoE | 40 | 32.7 | 28 | 1.17x |
+
+Two things follow that the earlier section could not see. The **index layers are the worst single
+item in the chain**: eight layers at ~97 us against a 53 us base, so the sparse-index path adds ~44 us a
+layer and ~352 us a step, 8.2 % of it. And the base layer itself is 2.65x Mega, which is the larger
+number in absolute terms: 30 layers x 33 us of excess is ~990 us.
+
+### 13.am.7.1 PDL is not the gap, and the 34 skipped edges are not either
+
+The PDL table on the 40-layer graph answers the question 13.am.6 left open:
+
+```
+[pdl] cross-layer MoE -> Attention: 37/37 edges programmatic; 39 layer boundaries predicted
+[pdl] 197 of 231 edges converted to programmatic (40 nodes); skip_none=0 skip_mine=34
+```
+
+Every projection edge converts (4 a layer) and every cross-layer edge converts (37 of 37). The 34
+skipped are 2 boundaries x 17, and the verbose 2-layer read shows what they are: `moe0 -> node5 ... ->
+node20 -> attn1`, a chain of 14 `at::native::` elementwise kernels. That is the Engram re-derivation,
+which with `EG_ASYNC=1` is captured *inside* the single graph as device ops, not host work. There is no
+PDL lever there: they are not projection boundaries.
+
+So the 534.6 us of non-span time is the Engram device kernels plus the head and the memset nodes, not
+host submission. `step()` is one graph replay at this configuration (`_segments()` returns a single
+segment when `EG_ASYNC` is set), so the 1.79 ms of host round trips the code comments describe is
+already gone.
+
+### 13.am.7.2 The 2 ms target is below what Mega itself measures
+
+This is worth stating plainly because it reframes what the target asks for. Mega's own verify half is
+2617.5 us over 43 layers, 60.9 us a layer, which at this model's 40 layers is **2436 us**. The target is
+2000 us, so it is 18 % *below* Mega, not a port of it.
+
+The budget says the same. At 50 us a layer, Mega's own split (28 MoE + 33.6 everything else) already
+spends 61.6. Reaching 50 needs the attention slot at ~20 us against Mega's 19.97-22.87 *and* the MoE at
+28 *and* essentially no boundary cost, which is a chain that is at or under Mega on every segment at
+once. That is the shape of the remaining work, and it is why aligning configuration (13.am) could not
+have closed it: configuration moved MoE from 1.21x to 1.17x and left the 2.65x/4.24x attention rows
+untouched.
