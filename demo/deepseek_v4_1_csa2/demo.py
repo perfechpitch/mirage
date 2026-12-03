@@ -726,6 +726,11 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
         if os.environ.get("HCP_SMS") else []
     cluster_bases = {}
     placed_groups = {}
+    # A cluster-8 node cannot have more resident clusters than the device allows (15 on B300: the occupancy API
+    # reports it, so 120 CTA lists), whatever the plan's own width is. Confining the clustered nodes to that
+    # budget lets the plan carry more lists for the unclustered slots (Mega attention) instead of holding the
+    # whole plan at the narrowest slot's ceiling (STATIC_CLUSTER_CTAS overrides the budget for measurement).
+    cluster_sms = min(sms, int(os.environ.get("STATIC_CLUSTER_CTAS", 120)))
     for i, tk in enumerate(tk for tk in after if tk not in hcp):
         idx, pos = tk
         if idx in cluster_nodes:
@@ -733,9 +738,9 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
             if key not in placed_groups:
                 # Each node starts at an aligned CTA. Groups of the same node occupy distinct clusters.
                 base = cluster_bases.get(idx, ((n + i + 7) // 8) * 8)
-                if compiler.wo_a_cluster_requested(cluster_nodes[idx]) and base + 8 > sms:
+                if compiler.wo_a_cluster_requested(cluster_nodes[idx]) and base + 8 > cluster_sms:
                     raise ValueError(f"wo_a group {key} needs eight CTA lists disjoint from attention")
-                placed_groups[key] = base % sms
+                placed_groups[key] = base % cluster_sms
                 cluster_bases[idx] = base + 8
             lists[placed_groups[key] + rank].append(tk)
         else:

@@ -9525,3 +9525,72 @@ That also makes the 2.18x arithmetic of 13.ai.5 concrete, because the two caps m
 
 1.23 x 2 = 2.4x against the 2.18x required. Both are kernel-level changes to `config.cuh`/`swiglu_moe_experts.cuh` and the
 plan's list count, both change every generated layer.cu, and both have to clear the 8729-file gate; neither is a knob.
+### 13.aj The plan is no longer pinned at 120: a cluster budget, and where a layer's 109 us actually sits
+
+13.ai.7 called the 120-CTA width structural and named narrowing `wo_b`'s cluster as the only escape. That was wrong. The
+per-slot launch grid already equals *the lists that slot's node occupies* (`mega_projection_slots` collects the lists whose
+task count for that node is non-zero, at cluster alignment), so a slot can be narrower than the plan. What pinned the plan
+was the **placement**: clustered tasks were dealt with `base % sms`, so on a 144-list plan `wo_b`'s 160 tasks landed on
+lists past 120 and the launch asked for 18 clusters.
+
+`hand_plan` now confines the clustered nodes to a **cluster budget** of 120 lists (`STATIC_CLUSTER_CTAS`) and lets the
+remaining lists carry the unclustered slots only:
+
+    cluster_sms = min(sms, int(os.environ.get("STATIC_CLUSTER_CTAS", 120)))
+    ...  placed_groups[key] = base % cluster_sms
+
+`mega_slot_attn` is launched with `cfg.gridDim = dim3(static_mk::NSM)` at cluster size 1, so it follows the plan's width
+for free. With `STATIC_FREE_SMS_ATTN=4` (144 lists) the launch budgets read
+
+    [e2e] Mega Graph slot budgets: attention=144 CTA lists, MoE=148 CTA lists
+
+and the gate is clean on the *changed plan*, which is the part that matters: **8729/8729 byte-identical, logits
+`21715f8bddd0f37f7f8b0115c05cd258`** (runs/e2e40_sm144.ey5ljR). `wo_b` still occupies its 120 clustered lists
+(`mega_slot_wo_b_lists[] = 0..119` in the generated layer), `wo_a` its 64, `mhc` its 8; the 24 new lists carry attention
+tasks only.
+
+The 148 ceiling is arithmetic: `sm % 8 == rank` puts each cluster on lists `[8j, 8j+8)`, so the width must be a multiple of
+8 and 144 is the largest at or below 148.
+
+### 13.aj.1 What a layer's 109 us is made of, measured rather than inferred
+
+`--spans` reads each kernel's own `STAMP_START`/`STAMP_END` (`core.cuh` writes them in every build, so this costs no
+rebuild and perturbs nothing). On the delivered five-launch plan, 40 layers:
+
+| item | per layer | share |
+|---|---|---|
+| the attention-side launch (`mega_slot_attn`) | 46 us (min over 40 layers) | 42% |
+| the MoE launch (`mega_slot_moe`) | 32 us | 29% |
+| the three projection launches + inter-launch gaps | 31 us | 28% |
+| of which host gaps, whole step | 846 us / 5686 us | 15% |
+
+`--spans` covers the two launches `attn[i]`/`moe[i]` name, not all five; the third row is the residual against the step,
+so it holds the projection slots *and* the gaps. The per-layer medians under a co-tenant were 72 us and 49 us; the minimums
+above are the uncontended floor, which is the number to plan against.
+
+That table reorders the work. 13.ai treated attention and MoE as similar-sized; attention is the larger half by a third.
+
+### 13.aj.2 Attention is 5 CTAs out of 120, and that is why it costs 46 us
+
+`sparse_attn`'s grid is `(T, H/HL, splits)`: `T = 1`, `H = 8` heads per GPU (TP8), `HL = 8`, and `splits = 1 + NC/128 = 5`
+for a compressed layer (layer 0, which has no compressor, is `(1, 1, 2)`). So the whole attention of a layer is **5 CTAs**
+with `concurrent_along_axis = 2` — they must co-reside, and the plan gives them the first five lists.
+
+Its traffic is 5 x (8 heads x 640 keys x 576 B) = 2.95 MB a layer, i.e. **64 GB/s over 46 us**: an eighth of what one GPU
+does on a streaming copy, and far below HBM. It is not bandwidth bound; it is one serial chain of 128-key blocks inside
+five CTAs, 8 warps each.
+
+### 13.aj.3 The head axis cannot be used: it flips V4_TILE, and the gate says so
+
+`SA_HEAD_TASK` (`HL = min(H, 16, SA_HEAD_TASK)`) is the one parallel axis a head has that is *independent* — a head's S,
+softmax and P V are its own, so splitting heads cannot change a head's bits. The header is written for it (output and `o_q`
+writes index `g * HL + r`; the split factors live in the 16-row tile at `s2 * SA_HPT + r`, i.e. per head). Two Python
+conditions and one `static_assert` did gate it to `HL == 8`; relaxing those three is enough to make it compile and run.
+
+It does not hold the bits. With `-DSA_HEAD_TASK=4` (2 head groups x 5 splits = 10 CTAs): **exact 344/8729**, logits
+`18b3e784...`. The cause is `V4_TILE = V4 && SA_HL<H> == 8 && !BF16K`: below 8 heads a task, the swap-AB PV tile path is
+compiled out and the fallback's rounding differs. The reduction order and the tile path both have to be the reference's,
+so the head axis is closed under this gate. Reverted.
+
+That is the third structural cap to sit next to the two in 13.ai.7, and the first one that binds *arithmetic* rather than
+scheduling: attention cannot be widened without changing bits, at any list count.

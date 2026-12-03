@@ -11,13 +11,20 @@ export LD_LIBRARY_PATH=$ROOT/venvs/mirage/lib/python3.12/site-packages/z3/lib:${
 export PYTHONPATH=$PWD/boot
 export MIRAGE_STATIC_BUILD_CACHE=$ROOT/static_cache_hop_a MIRAGE_STATIC_JOBS=${JOBS:-4}
 export DSV41_E2E_FUSE=${FUSE:-0} DSV41_E2E_GRAPH=1 DSV41_E2E_HOP=0
-export DSV41_MEGA_GRAPH_SLOTS=1 DSV41_MEGA_PROJECTION_SLOTS=1 DSV41_MEGA_HOP_B_SPLIT=1
+# The delivered plan: the MoE collector merged back into the MoE launch, and the previous layer's tail carrying a
+# programmatic edge into this layer's attention. Five launches a layer instead of six, measured 0.949-0.953 of the
+# six-launch plan with all 8729 dump files byte-identical (FINDINGS 13.ah.4). HOPB=1 restores the six-launch plan.
+export DSV41_MEGA_GRAPH_SLOTS=1 DSV41_MEGA_PROJECTION_SLOTS=${PROJ:-1} DSV41_MEGA_HOP_B_SPLIT=${HOPB:-0}
+export DSV41_MEGA_XLAYER_PDL=${XL:-1}
 export DSV41_MEGA_FUSE_CHAIN=0 DSV41_SA_MEGA_DSM=0 DSV41_SA_MEGA_NATIVE_KV=1
 export DSV41_MEGA_PARITY_WIP=1 DSV41_GRAPH_PDL=${GPDL:-1}
 export DSV41_STATIC_TPB=1 DSV41_E2E_EG_ASYNC=1 STATIC_RING_STAGES_T16=6
-export DSV41_STATIC_FLAGS=-DSTATIC_RING_STAGES_T16=6
+export DSV41_STATIC_FLAGS="-DSTATIC_RING_STAGES_T16=6 ${EXTRA:-}"
 export DSV41_E2E_TEARDOWN_S=30 DSV41_HEAD_FP8=0 DSV41_MOE_XQ_Y=1
-export STATIC_FREE_SMS_ATTN=28 STATIC_FREE_SMS_MOE=0
+# SMS: the SMs left out of the attention-side plan. 28 makes the plan 120 CTAs, the widest a cluster-8 slot fits in
+# the device's 15 resident clusters; 4 makes it 144, because the clustered slots are confined to the same 120 lists
+# (hand_plan's cluster budget) and the extra 24 carry the unclustered Mega attention only.
+export STATIC_FREE_SMS_ATTN=${SMS:-28} STATIC_FREE_SMS_MOE=0
 export DSV41_MEGA_PV_MODE=${PV:-warp}
 export DSV41_WOA_LEGACY_O_ROUND=${WOA:-1} DSV41_MOE_MEGA_SWIGLU=${SWIGLU:-0}
 export DSV41_MOE_MEGA_FINALIZE=${FINALIZE:-0} DSV41_MEGA_MOE_FP32_MAILBOX=${FP32MB:-1}
@@ -29,7 +36,7 @@ OUT=$(mktemp -d "$ROOT/runs/e2e40_${TAG:-a}.XXXXXX")
 printf 'e2e40%s: %s\n' "${TAG:-a}" "$OUT"
 timeout -k 30s 3000s "$VENV/torchrun" --nnodes=1 --nproc_per_node=8 --rdzv-backend=c10d --rdzv-endpoint=localhost:0 \
   e2e_decode.py --checkpoint "$ROOT/models/DeepSeek-V4.1-Flash-1017" --row 0 --pos 31906 --layers ${LAYERS:-40} \
-  --inputs-dir /tmp/dec_ref2 --reps 1 --warmup 0 --pdl 0 --flush-l2-mb 0 --out "$OUT" --dump "$OUT/dump" \
+  --inputs-dir /tmp/dec_ref2 --reps ${REPS:-1} --warmup ${WARMUP:-0} --pdl 0 --flush-l2-mb 0 --out "$OUT" --dump "$OUT/dump" \
   > "$OUT/run.log" 2>&1
 printf 'rc=%d\n' $?
 grep -hE "decode token|median step|validation|requires|Traceback|SystemExit|dumped|sig|finite" "$OUT/run.log" | tail -8
