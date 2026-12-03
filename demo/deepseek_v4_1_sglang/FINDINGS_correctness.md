@@ -9721,3 +9721,106 @@ fewer tasks per node. Both change what a task computes or which cluster it joins
 and would move `hc_post_combine` to a 3-task list only if that lowered the global maximum, which by the count above it
 cannot. It is worth running for the MoE slot, whose plan is separate (148 lists over 148 SMs, `moe0 max 42.1` against
 `p90 35.0`) and whose tasks are not all clustered.
+
+## 13.am The MoE side is now Mega's configuration, and one axis of it is not free
+
+The authority is `third_party/sgl_nvidia_mega` (commit `1984e1d8`), the vendored copy of the NVIDIA
+checkout whose `benchmark/` and `docs/findings/deepseek_v41_bs1_attention.md` every Mega number comes
+from. Read out of that tree, the MoE configuration is:
+
+| item | Mega (`sm103/moe/`) | this tree | status |
+|---|---|---|---|
+| intermediate slice | `SLICE = 576`, `PADDED = 640` | `I = 576`, `IRP = 640` | same |
+| W13 output tiles | `GEMM1_UNITS = 9` (9 x 128 rows of w13) | `MT13 = I / 64 = 9` | same |
+| W2 output tiles | `GEMM2_UNITS = 40` (`HIDDEN / 128`) | `OT2 = L / 128 = 40` | same |
+| rows per tile | `TILE = 8` | 8-row tiles | same |
+| experts | `MAX_EXPERTS = 384` | `NE = 384` | same |
+| routing record | one eight-row tile per selected expert (`route.cuh`, `MaxCtas`) | `MEGA_ROUTE` small-batch record | synced (`DSV41_MEGA_PARITY_WIP`) |
+| W13 layout | M128xN8 MMA pack (`gemm1.cu`) | `MEGA_W13_PACK` | synced |
+| W2 layout | FlashInfer shuffled `[expert, row, K/2]` | `MEGA_W2_PACK` | synced |
+| W2 consumer | `gemm2_pipe.cu`: reference pipeline + prelude, TMA tensor map, split loaders | `MEGA_GEMM2_PIPE` | **sync added here, now on by default** |
+| W2 K depth | `NUM_K_PIPE_STAGES = 5` | `KT2 = IRP / 128 = 5` | same count |
+| reduction protocol | Lamport flag (`pipe_clc`, no FP32 mailbox) | `DSV41_MOE_LAMPORT` | synced |
+| EP placement | `moe_balanced`: all 384 ids per half, a quarter of each expert per rank, top-6 dealt alternately (`DEAL_GROUPS = 2`) | `DSV41_MOE_BALANCED_EP` | synced |
+| routed SwiGLU | FP32 epilogue, limit clamps, `ex2.approx.ftz` + `rcp.approx.ftz`, `mega_swiglu_scale` | `MEGA_SWIGLU` | **synced here, and it is not free (below)** |
+| routed finalize | narrow each half to BF16, then add | `MEGA_FINALIZE` | synced here |
+
+### 13.am.1 The run script was overriding the framework's own default
+
+`e2e_decode.py` already defaulted `DSV41_MOE_MEGA_SWIGLU` and `DSV41_MOE_MEGA_FINALIZE` to `1` under
+parity; `run_e2e40.sh` then set both to `${SWIGLU:-0}` / `${FINALIZE:-0}`, so every recorded run was
+built without them. The delivered 0.04327 logits therefore came from a configuration that is *not*
+Mega's MoE arithmetic. The script now defaults them to 1, so `SWIGLU=0` / `FINALIZE=0` are the explicit
+diagnosis arms rather than the default.
+
+Two things were also wrong in the script and are fixed with it. It hard-coded
+`cd "$ROOT/mirage/demo/deepseek_v4_1_sglang"`, so running it from `mirage_old` executed the other
+checkout; it now cds to its own directory. And `gemm2_pipe` was reachable only by hand-adding a flag to
+`DSV41_STATIC_FLAGS`, which no run did.
+
+`DSV41_MOE_MEGA_GEMM2_PIPE` is now added by `e2e_decode.py` under parity, gated on the packed W2 layout
+being present (the `static_assert(MEGA_W2_PACK)` in `swiglu_moe_experts.cuh` makes it a hard
+requirement, and compiling without it fails with exactly that assert). `GEMM2PIPE=0` opts out.
+
+### 13.am.2 The arithmetic axis is a real conflict, and the recorded evidence says so
+
+`13` (12.62.140) classified the switches by whether they move values. `MEGA_SWIGLU` and
+`MEGA_FINALIZE` do; `W13_PACK`, `W2_PACK`, `LAMPORT` and `GEMM2_PIPE` do not. So "sync Mega's
+configuration completely" splits into a free half and a half that trades against the accuracy gate.
+
+The measurement is already in the record, at 12.62.153's pinned-input experiment: with reference L0 MoE
+outputs pinned, `DSV41_MOE_MEGA_SWIGLU=0` **selects the reference routed SwiGLU arithmetic** and lowers
+rank 6's aligned routed-row relative RMS from `1.7095e-2` to `1.6700e-3`, L0 MoE `x_out` from
+`2.6162e-3` to `1.2270e-3`, and L1 Attention `x_out` from `5.1207e-2` to `4.1546e-2`. That is a factor
+of ten on the routed rows, in favour of *not* running Mega's SwiGLU.
+
+The reason is not a bug on either side. The accuracy target is SGLang's own dump (`/tmp/dec_ref2`, TP8,
+row 0), and SGLang's routed activation is a plain BF16 SwiGLU. Mega's is deliberately cheaper —
+`ex2.approx.ftz` and `rcp.approx.ftz` are approximate SFU ops, and `mega_swiglu_scale` replaces
+`xq_exponent`. Aligning to Mega on this axis therefore moves away from SGLang by construction.
+
+**What that means for the two targets.** "Aligned to Mega" and "within the logits gate of SGLang" are
+different objectives, and this axis is where they separate:
+
+- `SWIGLU=0 FINALIZE=0` — the configuration the 0.04327 logits were measured on. Best agreement with
+  SGLang, and the MoE is Mega's in every layout, protocol, routing and placement respect.
+- `SWIGLU=1 FINALIZE=1` — literally Mega's MoE arithmetic. Expected to cost routed-row accuracy against
+  SGLang by the factor above; not measured at 40 layers in this configuration, so the logits number for
+  it does not exist yet.
+
+The default is now the second, because that is what "sync Mega's configuration" means, and the first is
+one env var away. Which of the two the tree should ship is a decision, not a measurement, and it is
+recorded here rather than silently folded into a default.
+
+### 13.am.3 What is not synchronized, and cannot be by configuration
+
+These are structural, and each is a kernel change rather than a knob:
+
+| item | Mega | this tree |
+|---|---|---|
+| threads per CTA | `512` (`__launch_bounds__(512, 1)` in both `gemm1.cu` and `gemm2_pipe.cu`) | `256` (`__launch_bounds__(256, 1)`) |
+| launches per MoE | two: `gemm1` then `gemm2_pipe` | one fused `swiglu_moe_experts` node |
+| dispatch | routing-sized grid (`(9, ctas)` and `(40, ctas)`, 1440 blocks) pulling tiles through CLC cancellation, 148 resident CTAs at 9.73 tiles each | 148 static CTAs, one task per SM, shared-memory queue |
+| shared memory | `SMEM_TOTAL 216832` (W13) and `182912` (W2) | `Smem::BYTES = 225280` at `SMAX = 6` |
+| W13 pipe depth | `NUM_K_PIPE_STAGES = 3` over a 64 KB A stage | `SMAX = 6` over a 32 KB weight stage |
+
+Both trees are one CTA per SM (`launch__occupancy_limit_shared_mem 1 block` on Mega's side), so
+occupancy is not part of the gap. The resident-CTA count already matches at 148; what differs is that
+Mega reaches it through CLC from a 1440-block grid across two launches, and this tree reaches it with
+148 static lists in one.
+
+### 13.am.4 The build
+
+The e2e MoE layer (`runs/e2e40_L2_sm0.wVKIKf/rank0/moe0_t1/build/layer.cu`) compiles with the complete
+Mega define set, `nvcc` exit 0:
+
+```
+-DDSV41_MEGA_PARITY_WIP=1 -DDSV41_MOE_MEGA_W13_PACK=1 -DDSV41_MOE_MEGA_W2_PACK=1
+-DDSV41_MOE_MEGA_GEMM2_PIPE=1 -DDSV41_MOE_LAMPORT=1 -DDSV41_MOE_BALANCED_EP=1
+-DDSV41_MOE_MEGA_SWIGLU=1 -DDSV41_MOE_MEGA_FINALIZE=1 -DSTATIC_RING_STAGES_T16=6
+```
+
+Nothing was measured on a device: the eight GPUs were held at 98-100 % utilisation by another user's
+training job for the whole of this change, so there is no step time and no 40-layer logits for the new
+default here. What is established is that the configuration builds and that the accuracy consequence
+has a number from the earlier pinned-input experiment rather than a guess.

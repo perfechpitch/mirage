@@ -356,6 +356,17 @@ if MEGA_FUSE_CHAIN or MEGA_GRAPH_SLOTS:
         flag.split("=", 1)[0] in ("-DDSV41_MOE_MEGA_W2_PACK", "-UDSV41_MOE_MEGA_W2_PACK") for flag in _flags
     ):
         _flags.append("-DDSV41_MOE_MEGA_W2_PACK=1")
+    # gemm2_pipe is Mega's W2 consumer (sm103/moe/src/gemm2_pipe.cu): the reference pipeline plus
+    # the prelude build, W2 carried as a TMA tensor map with the two operand loaders split. It is a
+    # layout and a protocol, not an arithmetic change, so it belongs to the Mega configuration and
+    # is on by default under parity. It needs the packed W2 layout (the static_assert in
+    # swiglu_moe_experts.cuh), so it is only added when that layout is present.
+    _w2_packed = any(flag.split("=", 1)[0] == "-DDSV41_MOE_MEGA_W2_PACK" and
+                     flag.split("=", 1)[1:] in ([], ["1"]) for flag in _flags)
+    if parity and _w2_packed and os.environ.get("DSV41_MOE_MEGA_GEMM2_PIPE", "1") == "1":
+        _mega_defines.add("DSV41_MOE_MEGA_GEMM2_PIPE")
+    else:
+        _flags_to_remove.add("DSV41_MOE_MEGA_GEMM2_PIPE")
     os.environ["DSV41_STATIC_FLAGS"] = " ".join(
         [flag for flag in _flags if not (flag.startswith("-D") and
                                          flag[2:].split("=", 1)[0] in (_mega_defines | _flags_to_remove))]

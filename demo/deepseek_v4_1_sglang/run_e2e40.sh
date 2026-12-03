@@ -4,7 +4,8 @@
 # Two runs of this script answer the replay question bit for bit.
 set -uo pipefail
 ROOT=/opt/dlami/nvme/saboxu
-cd "$ROOT/mirage/demo/deepseek_v4_1_sglang"
+# Run the tree this script lives in, not a fixed sibling: the two checkouts differ (mirage vs mirage_old).
+cd "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VENV=$ROOT/venvs/sglang/bin
 export PATH=$VENV:/usr/local/cuda-13.5/bin:$PATH
 export LD_LIBRARY_PATH=$ROOT/venvs/mirage/lib/python3.12/site-packages/z3/lib:${LD_LIBRARY_PATH:-}
@@ -26,8 +27,13 @@ export DSV41_E2E_TEARDOWN_S=30 DSV41_HEAD_FP8=0 DSV41_MOE_XQ_Y=1
 # (hand_plan's cluster budget) and the extra 24 carry the unclustered Mega attention only.
 export STATIC_FREE_SMS_ATTN=${SMS:-28} STATIC_FREE_SMS_MOE=0
 export DSV41_MEGA_PV_MODE=${PV:-warp}
-export DSV41_WOA_LEGACY_O_ROUND=${WOA:-1} DSV41_MOE_MEGA_SWIGLU=${SWIGLU:-0}
-export DSV41_MOE_MEGA_FINALIZE=${FINALIZE:-0} DSV41_MEGA_MOE_FP32_MAILBOX=${FP32MB:-1}
+export DSV41_WOA_LEGACY_O_ROUND=${WOA:-1} DSV41_MOE_MEGA_SWIGLU=${SWIGLU:-1}
+# Mega's MoE arithmetic is the default: MEGA_SWIGLU (FP32 routed epilogue, limit clamps, ex2/rcp
+# sigmoid, mega_swiglu_scale) and MEGA_FINALIZE (BF16-narrow each half, then add). Both move values,
+# so leaving them off means the chain is not running Mega's MoE. SWIGLU=0 / FINALIZE=0 are diagnosis.
+export DSV41_MOE_MEGA_FINALIZE=${FINALIZE:-1} DSV41_MEGA_MOE_FP32_MAILBOX=${FP32MB:-1}
+# gemm2_pipe: Mega's W2 consumer, on by default under parity (see e2e_decode.py). GEMM2PIPE=0 opts out.
+export DSV41_MOE_MEGA_GEMM2_PIPE=${GEMM2PIPE:-1}
 export DSV41_E2E_SIG=1
 # The graph tensors by name: the only handles that keep a buffer's own dtype, and the only ones that are still
 # valid at the end of the run (a module slot is reused by the next writer). NODES=<dir> turns it on.
