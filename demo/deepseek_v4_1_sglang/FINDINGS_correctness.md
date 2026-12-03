@@ -10032,3 +10032,70 @@ rather than 148. Aligning configuration and removing boundaries cannot reach 50 
 worth ~13 % between them. The 39 % has to come out of the work, and the two rows that hold it are
 `gemm_fp8_tile`/`gemm_tile` (the projection tiles, 2.65x Mega on base layers) and the 5-CTA
 `sparse_attn` chain (13.aj.2), which is also why the index prefix costs 44 us instead of Mega's 2.9.
+
+### 13.am.9 The per-task table, and a correction to how 13.am.7 read `--spans`
+
+`--task-times` gives what `--spans` cannot: every task's own busy time and the SM that ran it. Taken
+on a quiet node with `PROJ=0 XL=0` (the timing build requires both off, `Mega projection slots require
+in-kernel sparse attention and profiling off`; the task set is the same, only the launch cut differs),
+2 layers, one kernel a layer.
+
+| node | tasks | SM-time | share | per task |
+|---|---:|---:|---:|---:|
+| `gemm_fp8_tile` (wqkv, q_a, kv_a, **wo_b**) | 400 | 1933 us | **65.4 %** | 4.8 |
+| `gemm_tile` (**wo_a**, hc_mix) | 96 | 934 us | **31.6 %** | 9.7 |
+| `hc_post_combine` | 8 | 42 us | 1.4 % | 5.2 |
+| `sparse_attn` | 2 | 28 us | **0.9 %** | 14.0 |
+| `hc_coef`, `q_norm`, `act_quant`, `kv_post` | 6 | 17 us | 0.6 % | -- |
+
+```
+span (last SM end)   28.5 us
+SM-time floor        24.6 us   (2953 us over 120 lists)
+difference            3.9 us
+```
+
+The last-finishing node on 112 of 120 lists is `gemm_fp8_tile`; on the other 8 it is
+`hc_post_combine`. **`sparse_attn` is not on the critical path of this shape at all** -- it is 14 us and
+0.9 % of the work, and it is hidden under 400 projection tiles.
+
+### 13.am.9.1 `--spans` does not count wo_a, wo_b or mhc
+
+This corrects 13.am.7. The spans loop reads `Harness(attn[i].sk).span_us()` and
+`Harness(moe[i].sk).span_us()` only (`e2e_decode.py:3213`), so under `MEGA_PROJECTION_SLOTS` the three
+projection launches -- `mega_slot_wo_a`, `mega_slot_wo_b`, `mega_slot_mhc` -- are never in the sum, and
+their duration lands in the reported "host gaps". The 534.6 us that 13.am.7 called a gap is therefore
+**wo_a + wo_b + mhc for 40 layers plus the Engram device nodes**, not idle time between kernels.
+
+The number that survives is the kernel sum: 3770.6 us of 4305.2, 12.4 % outside the two counted slots.
+Whether any of that remainder is genuinely idle is unmeasured, because a consistent read needs the
+spans of all five launches, and `--spans` does not produce them.
+
+### 13.am.9.2 The fused shape is 6.6 % faster, and the reason is not the launch count
+
+The same 40-layer step, `PROJ=0 XL=0` against the shipped plan, both on a quiet node:
+
+| plan | step | min | tok/s |
+|---|---:|---:|---:|
+| shipped (5 launches a layer) | 4305.2 us | 4292.3 | 232 |
+| `PROJ=0 XL=0` (2 launches a layer) | **4021.7 us** | 4011.7 | 249 |
+
+13.ah attributed the projection-slot cut's win to the launch boundaries it removes, and that reading is
+incomplete: the task table above says the projection slots add no work, so what the cut changes is
+**which work can overlap the attention chain**. At 28.5 us a layer the fused shape is 6.6 % faster while
+doing the identical set of tasks, and the difference against the 4305.2 us plan is 283.5 us -- larger
+than the 232 us that 13.ah's `projection slots off, collect merged` row reports, and both are the same
+direction.
+
+This does not make `PROJ=0` the deliverable: it is the profiling shape, and the shipped plan's
+projection slots exist to give `wo_a`'s 8-CTA cluster its own launch. What it establishes is that the
+per-layer critical path is the projection tiles, not `sparse_attn`, which is the opposite of what the
+5-launch shape's slot times suggest.
+
+### 13.am.9.3 What this leaves open
+
+- The 40-layer `--spans` read under `PROJ=0` was started and then killed to free the node, so there is
+  no consistent all-five-launch span total. The 12.4 % remainder is still un-attributed.
+- Everything here is one node, one position (31906), `T = 1`. The 6.6 % was not re-taken paired, so it
+  is one arm against one arm, not an interleaved comparison.
+- No 40-layer logits RMS for any of it; `PROJ=0` also changes the launch cut, and the numerics of that
+  shape were not checked here.
