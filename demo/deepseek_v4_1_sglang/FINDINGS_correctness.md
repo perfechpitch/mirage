@@ -9498,3 +9498,30 @@ exactly 1.000 in a contended window is a failure signature, not a tie. The scrip
 after the variant arm and reports `INCOMPLETE` when the count did not grow. This is the second silent-fallback bug in the
 harness of this thread (the first was a `case` statement that ran the default plan labelled as the variant), so the rule is:
 **every arm's line count is checked, never its last match**.
+
+### 13.ai.7 The whole plan is pinned at 120 CTAs by one clustered slot
+
+Chasing whether attention could take all 148 SMs ends at a single fact. `mega_projection_slots` already gives each slot its
+own grid (`wo_a` 64, `wo_b` 120, `mhc` 8, `attn` 120), so the slots are not forced to share a count -- but they do share one
+*plan*, and a plan has one task list per resident CTA. `hand_plan(..., sms)` is called once with `sms = 120`, so no launch
+in the plan can have more than 120 lists. `wo_b` occupies all 120 and is `cluster=8`, and 120 / 8 = **15 = the resident
+cluster maximum**, so `wo_b` sits exactly on the hardware wall. Raising `sms` to 144 asks `wo_b` for 18 clusters and fails
+(`needs 18 resident clusters, got 15`); lowering `wo_b`'s cluster width is the only thing that would let the plan be wider.
+
+So two independent caps compose, and both are structural rather than tunable:
+
+| cap | value | effect |
+|---|---|---|
+| resident clusters per launch (hardware) | 15 | `wo_b` at cluster 8 fixes the plan at 15 x 8 = **120 CTAs of 148 SMs** (81%) |
+| shared memory per SM | 228 KB, of which a CTA takes 212-224 | **1 CTA per SM**, i.e. 8 of 64 warps = **12.5% occupancy** |
+
+148 x 0.81 x 0.125 is about **15 SM-equivalents of issue capacity out of 148**, which is the same order as the measured 1.6-3.9%
+of DRAM peak. The two numbers are not two problems; they are the same problem seen twice.
+
+That also makes the 2.18x arithmetic of 13.ai.5 concrete, because the two caps multiply:
+
+- widen the plan to 148 CTAs (needs `wo_b` on a narrower cluster, or `wo_b` split in two) -> **1.23x**
+- two CTAs per SM (needs the ring at `STATIC_RING_STAGES_T16=3`, ~100 KB, so twice the lists) -> **~2x**
+
+1.23 x 2 = 2.4x against the 2.18x required. Both are kernel-level changes to `config.cuh`/`swiglu_moe_experts.cuh` and the
+plan's list count, both change every generated layer.cu, and both have to clear the 8729-file gate; neither is a knob.
