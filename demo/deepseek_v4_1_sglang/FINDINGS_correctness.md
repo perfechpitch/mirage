@@ -10235,3 +10235,49 @@ At 11:01 a second job under the same account appeared on all eight GPUs (`driver
 above re-measured **4862.0 µs** where the paired run had 4139.5 µs, which is the size of the error.
 The sweep's other arms died on the assert before producing a number, so nothing here depends on those
 readings, but any re-measurement has to start from a node with no other compute on it.
+
+
+### 13.am.12 Splitting indexer_topk across CTAs costs more than the serial scan it removes
+
+13.am.11.2 left `indexer_topk` as one task on one CTA taking 44.7 µs, and `IT_CTAS`
+(`-DIT_CTAS=n`, `static_megakernel.py:1353`, grid `(T, IT_CTAS, 1)`, a scratch-barrier split of the
+top-k over co-resident CTAs) as the knob aimed at it. Measured, it goes the wrong way.
+
+Three layers (0 = `swa`, 1 = `swa`, 2 = `full_r2`, so layer 2 is the index layer), `PROJ=0 XL=0`,
+same input, position 31906, back to back at 11:08 and 11:10 -- **both before the co-tenant returned at
+11:12:06**, so this pair is a clean-window comparison:
+
+| `IT_CTAS` | step | span sum | `attn0` | `attn1` | `attn2` (index) |
+|---|---|---|---|---|---|
+| 1 (shipped) | **496.8 µs** | 265.8 | 39.1 | 38.9 | **86.3** |
+| 2 | 557.0 µs | 326.5 | 39.0 | 38.7 | **146.7** |
+
+**+60.2 µs a step (+12.1 %), and the whole delta is in the index layer**: `attn2` +60.4 µs while the
+two `swa` layers move by 0.1 and 0.2 µs. That isolates the effect to the split itself -- nothing else in
+the launch changed -- and it is the opposite sign to what the 44.7 µs serial task suggested.
+
+The mechanism is in `tasks/indexer_topk.cuh`. `IT_CTAS > 1` splits the candidate positions across CTAs
+and needs a **global histogram in scratch plus a barrier**: each CTA accumulates into shared scratch,
+and only after all of them arrive does CTA 0 release the selection. The single-CTA path is one
+streaming pass over the CAP candidates with no synchronisation at all. Against that, the parallel win is
+bounded: the split is over a scan whose per-element cost is already small, while the barrier costs a
+full round of co-resident CTA arrival plus the scratch traffic. So `indexer_topk`'s 44.7 µs is not
+unexploited parallelism -- it is a sequential access, and this knob trades a cheap serial pass for an
+expensive rendezvous.
+
+#### 13.am.12.1 What is measured and what is not
+
+`IT_CTAS` = 4 and 8 were launched (11:11:23 and 12:01) and both died: the co-tenant's HAPPA training
+came back at 11:12:06, the 4-arm hung with all ranks at 99 % CPU and no `spans.json` for 50 minutes,
+and both were killed along with the sweep. **No number exists for 4 or 8**, and the monotonicity of the
+trend is therefore established at one point (1 -> 2), not across the range. The sign is unlikely to
+reverse -- a wider split means a wider barrier -- but it is not measured.
+
+Also unmeasured: the same comparison with `--task-times`, which would show directly whether the 60 µs
+lands on `indexer_topk` itself or on the barrier's effect on the co-resident tasks around it.
+
+#### 13.am.12.2 Node contention at the time of writing
+
+22:03: `skyhappy`'s HAPPA training occupies all eight GPUs (100 % utilization, 62-118 GB a card, started
+58 minutes earlier). No clean window is available, so no re-measurement of 4/8 and no `wo_b` work can
+be taken without waiting for the node or clearing the co-tenant.
