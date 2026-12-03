@@ -41,7 +41,7 @@ if [ -n "${NODES:-}" ]; then export DSV41_E2E_DUMP_NODES="$NODES"; fi
 OUT=$(mktemp -d "$ROOT/runs/e2e40_${TAG:-a}.XXXXXX")
 printf 'e2e40%s: %s\n' "${TAG:-a}" "$OUT"
 timeout -k 30s 3000s "$VENV/torchrun" --nnodes=1 --nproc_per_node=8 --rdzv-backend=c10d --rdzv-endpoint=localhost:0 \
-  e2e_decode.py ${SPANS:+--spans} --checkpoint "$ROOT/models/DeepSeek-V4.1-Flash-1017" --row 0 --pos 31906 --layers ${LAYERS:-40} \
+  e2e_decode.py ${SPANS:+--spans} ${E2E_ARGS:-} --checkpoint "$ROOT/models/DeepSeek-V4.1-Flash-1017" --row 0 --pos 31906 --layers ${LAYERS:-40} \
   --inputs-dir /tmp/dec_ref2 --reps ${REPS:-1} --warmup ${WARMUP:-0} --pdl 0 --flush-l2-mb 0 --out "$OUT" --dump "$OUT/dump" \
   > "$OUT/run.log" 2>&1
 printf 'rc=%d\n' $?

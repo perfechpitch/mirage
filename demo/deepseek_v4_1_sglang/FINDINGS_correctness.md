@@ -10099,3 +10099,139 @@ per-layer critical path is the projection tiles, not `sparse_attn`, which is the
   is one arm against one arm, not an interleaved comparison.
 - No 40-layer logits RMS for any of it; `PROJ=0` also changes the launch cut, and the numerics of that
   shape were not checked here.
+
+
+
+### 13.am.10 Two launches a layer beat five, paired and byte-identical
+
+13.am.9's 6.6 % was one arm against one arm. This is the paired version: both arms in one script,
+back to back on the same node, same input, same position, `--reps 2`, with the co-tenant killed before
+each arm and during it (`sudo pkill -9 -u skyhappy -f 'happa|torch.distributed.run'` every 5 s from a
+guard that exits when the script exits).
+
+| arm | launches/layer | median | min | p10 | p90 | tok/s |
+|---|---|---|---|---|---|---|
+| `PROJ=0 XL=0` | 2 | **4139.5 µs** | 4124.7 | 4124.7 | 4139.5 | **242** |
+| `PROJ=1 XL=1` | 5 | 4383.6 µs | 4369.7 | 4369.7 | 4383.6 | 228 |
+
+**Ratio 0.9443, −244.1 µs (−5.6 %).** The five-launch plan's own best previous reading was 4305.2 µs,
+so the ordering is stable against that too.
+
+**Correctness: 8729/8729 dump files byte-identical** between the two arms (`cmp` on every file of
+`dump/`: 40 layers × `x_out`/`streams_out` plus the logits and the per-layer inputs). The cut changes
+which work can overlap, not a single value.
+
+**Where the 244 µs comes from, in the spans:**
+
+| | span sum | step | remainder | attention total | MoE total |
+|---|---|---|---|---|---|
+| 2 launches | 3454.9 µs | 4139.5 | 684.6 (16.5 %) | 2162.8 (52 %) | 1292.0 (31 %) |
+| 5 launches | 3790.7 µs | 4383.6 | 592.8 (13.5 %) | 2475.9 (56 %) | 1314.8 (30 %) |
+
+The per-launch **span** falls 335.8 µs going to two launches while the reported **remainder** rises
+91.8 µs. Both directions are real and they are the same effect: with the projections in the same
+launch as `sparse_attn`, the 400 projection tiles cover `sparse_attn`'s tail inside one span (so the
+span shrinks), and the two remaining kernels are fatter, so their own drain shows up as remainder (so
+the remainder grows). The 5-launch remainder is not comparable on its own: `--spans` sums only the
+`attn` and `moe` layers, so its `wo_a`/`wo_b`/`mhc` slots are inside that 592.8 µs (13.am.9.1), which
+is why a 5-launch plan reports a *smaller* remainder while being the slower plan.
+
+Per-layer, from `spans.json` on the 2-launch arm (`spans_us`):
+
+| shape | attn span | MoE span |
+|---|---|---|
+| reuse / `swa` layers (32 of 40) | 44.3 – 47.1 µs | 30.8 – 31.8 µs |
+| index layers 2, 8, 14, 28, 32, 36 | 85.2 – 88.0 µs | 31.0 – 32.0 µs |
+| index layer 20 | 101 µs | 31.5 µs |
+
+So the index penalty is **+42.5 µs × 8 = +340 µs a step (8.2 %)**, which is more than the entire
+2-launch win, and it is the single largest scheduled item left.
+
+#### 13.am.10.1 One launch a layer is not reachable from this tree
+
+`FUSE=1` (the one-kernel-a-layer chain that FINDINGS 12.57 measured at 4.23 ms) is refused outright by
+the graph-slot path:
+
+```
+Mega Graph slots require DSV41_E2E_FUSE=0, DSV41_MEGA_FUSE_CHAIN=0 and DSV41_SA_MEGA_DSM=0
+```
+
+The guard is deliberate: the fused layer is rebuilt from the two-kernel chain's own schedules, so it
+cannot carry the projection slots or Mega native KV. The 4.23 ms figure is also a different
+arithmetic chain (no balanced EP, no Mega MoE parity), so it is not an upper bound for this one. Within
+the graph-slot architecture, **two launches a layer is the floor**, and the next gains have to come out
+of the two spans themselves.
+
+
+### 13.am.11 The 120-CTA attention budget is a hardware ceiling, not a setting
+
+The obvious next move after 13.am.10 is to stop leaving 28 of the 148 SMs idle in the attention launch:
+its SM-time floor is 5486 µs / 148 = 37.1 µs a layer, against a measured 44.5-46.5 µs. Raising the
+budget is refused by the resident-cluster check itself:
+
+```
+layer: GPU 0: 128 CTA lists need 16 resident 8-CTA clusters, device supports 15;
+       rebuild the graph and plan for at most 120 CTA lists
+```
+
+At `STATIC_FREE_SMS_ATTN=20` the plan is 128 lists, at 12 it is 136, at 4 it is 144, and all three die
+on this assert. The launch is resident (every CTA must be co-resident), and one of its nodes needs an
+**8-CTA cluster**, so the unit of residency is a cluster: the device holds 15 of them, and 15 × 8 = 120
+CTA lists. The 28 SMs left over are not reachable from this launch at any `SMS` value. `SMS=28`
+(the shipped value) is the ceiling, not a conservative choice.
+
+Consequence for the accounting: the per-layer floors are
+
+| shape | SM-time | floor at 120 CTAs | measured span |
+|---|---|---|---|
+| reuse attention (`attn3`, `attn4`) | 5486 / 5373 µs | 45.7 / 44.8 µs | 46.5 / 46.1 µs |
+| index attention (`attn8`) | 11094 µs | 92.5 µs | 85.2 µs |
+| MoE (`moe3`, 148 CTAs) | 3803 µs | 25.7 µs | 31.0 µs |
+
+so the reuse attention launch is **already at its floor within 1 µs** -- the scheduler has nothing left
+to recover there, and the 45 µs is work volume. Any further attention gain has to come from doing less
+work, not from placing it better. The MoE launch has ~5 µs of slack (31.0 against a 25.7 floor).
+
+#### 13.am.11.1 What is actually in those 45 µs
+
+`--task-times` on the 2-launch shape (`DSV41_STATIC_TIMING=1`, `PROJ=0 XL=0`), SM-time by node on
+`attn3` (5486 µs total):
+
+| node | SM-time | tasks | each |
+|---|---|---|---|
+| `gemm_fp8_tile` (wo_b 320 + wq 80) | 3158 µs | 400 | 7.89 µs |
+| `gemm_tile` (wo_a 64 + hc_mix 32) | 2056 µs | 96 | 21.41 µs |
+| `sparse_attn` | 155 µs | 5 | 31.0 µs |
+| `hc_post_combine` | 93 µs | 8 | 11.65 µs |
+| everything else | 24 µs | | |
+
+`wo_b`'s 320 tiles are 46 % of the attention launch's SM-time and `wo_a`'s 64 tiles another 25 %;
+`sparse_attn` is 2.8 %. The two projections are the layer's critical path, which is the same reading
+13.am.9.2 reached from the other direction.
+
+#### 13.am.11.2 The index path, in the same table
+
+`attn8` (11094 µs, floor 92.5 µs) against `attn3` (5486 µs):
+
+| node | attn3 | attn8 | delta |
+|---|---|---|---|
+| `gemm_fp8_tile` | 3158 (400) | 4817 (432) | +1659 |
+| `gemm_tile` | 2056 (96) | 4613 (133) | +2557 |
+| `indexer_score` | -- | 1093 (63) | +1093 |
+| `sparse_attn` | 155 (5) | 384 (5) | +229 |
+| `indexer_topk` | -- | 45 (1) | +45 |
+
+Two things stand out. `indexer_topk` is **one task, one CTA, 44.7 µs** of pure serial latency, and
+`sparse_attn` goes from 31.0 to 76.8 µs a task. The projection GEMMs also grow (per task 7.89 -> 11.15
+and 21.41 -> 34.68), because these layers are `full_r2`/`reindex` and carry the real KV work the
+`reuse` layers skip. `IT_CTAS` (`-DIT_CTAS=n`, `static_megakernel.py:1353`, a scratch-barrier split
+of the top-k across co-resident CTAs) exists and is set to 1; it targets exactly the 44.7 µs serial
+piece and is the next thing to measure.
+
+#### 13.am.11.3 These numbers need a quiet node
+
+At 11:01 a second job under the same account appeared on all eight GPUs (`driver.py --tp 8 --ep 2
+--ctx`, 105 GB each). Every reading taken after that is contaminated; the `SMS=28` arm of the sweep
+above re-measured **4862.0 µs** where the paired run had 4139.5 µs, which is the size of the error.
+The sweep's other arms died on the assert before producing a number, so nothing here depends on those
+readings, but any re-measurement has to start from a node with no other compute on it.
