@@ -9622,10 +9622,14 @@ every one of the 509 attention-side tasks, `sparse_attn` (node 27, 5 of them) in
 therefore spreads those 509 tasks over 144 SM-resident CTAs instead of 120, which is the intended 1.2x on the GEMM side —
 it buys nothing for attention itself, whose 5 CTAs co-reside on the first five lists at either width.
 
-The 8729/8729 gate for the 144 plan is measured. Its speed against the 120 plan is **not**: the box has been saturated by
-a co-tenant (all 8 GPUs at 100%, uncontended step 4.42 ms against 5.5-11.5 ms under load) for the whole window in which
-this was built, and a paired run needs both arms inside one idle window. That measurement is the open item here, and until
-it exists the 144 plan is a correctness-verified change of unverified worth.
+The 8729/8729 gate for the 144 plan is measured. Its speed against the 120 plan is not a win: a paired run
+(`st_attn144c_b1` / `st_attn144c_v1`) gave median 11439.8 -> 11617.1 us and min 9440.9 -> 9719.8 us, **ratio 1.016 / 1.030
+-- 144 is marginally slower on both**. The absolute numbers are unusable (the box has been saturated by a co-tenant for
+the whole window: all 8 GPUs at 100%, uncontended step 4.42 ms against 9.4-11.6 ms under load), but a paired comparison
+inside one window survives that, and it points the opposite way from the expectation. The reason is visible in 13.ak: the
+attention-side launch already finishes all 144 lists together at p50 = p90 = 38 us, so spreading 509 tasks over more lists
+does not shorten the critical path -- and the extra 24 lists put clustered work farther from the CTAs it shares a cluster
+with. The 144 plan is therefore retained only because it is the correctness-verified configuration, not as an optimisation.
 
 
 ### 13.ak The layer is concurrency bound, not bandwidth bound, and that is the whole 2x question
