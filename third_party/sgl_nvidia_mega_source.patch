@@ -1,0 +1,209 @@
+diff --git a/sgl_nvidia_mega/deepseek_v41/sm103/all_reduce_mhc.py b/sgl_nvidia_mega/deepseek_v41/sm103/all_reduce_mhc.py
+index 776b869..a411f31 100644
+--- a/sgl_nvidia_mega/deepseek_v41/sm103/all_reduce_mhc.py
++++ b/sgl_nvidia_mega/deepseek_v41/sm103/all_reduce_mhc.py
+@@ -188,6 +188,34 @@ def _fma_f32(a: Float32, b: Float32, c: Float32, *, loc=None, ip=None) -> Float3
+     )
+ 
+ 
++@dsl_user_op
++def _mul_rn_f32(a: Float32, b: Float32, *, loc=None, ip=None) -> Float32:
++    return Float32(
++        _asm(
++            T.f32(),
++            [x.ir_value(loc=loc, ip=ip) for x in (a, b)],
++            "mul.rn.f32 $0, $1, $2;",
++            "=f,f,f",
++            loc=loc,
++            ip=ip,
++        )
++    )
++
++
++@dsl_user_op
++def _add_rn_f32(a: Float32, b: Float32, *, loc=None, ip=None) -> Float32:
++    return Float32(
++        _asm(
++            T.f32(),
++            [x.ir_value(loc=loc, ip=ip) for x in (a, b)],
++            "add.rn.f32 $0, $1, $2;",
++            "=f,f,f",
++            loc=loc,
++            ip=ip,
++        )
++    )
++
++
+ @cute.jit
+ def _sf_index_row_tiles(
+     row: Int32, col: Int32, scale_cols: cutlass.Constexpr[int]
+@@ -826,14 +854,16 @@ class _LamportMHCDeviceKernel:
+             # peers may st.async into this CTA once every CTA passed this arrive
+             cute.arch.cluster_arrive_relaxed()
+ 
++        # Match static hc_post_combine: FP32 collapse for RMS sum-of-squares;
++        # BF16 round-trip only on the (y * rsqrt * gamma) multiply.
+         prenorm_fragments = cute.make_rmem_tensor(
+             cute.make_layout(
+                 (self.trips, VEC_BF16),
+                 stride=(VEC_BF16, 1),
+             ),
+-            BFloat16,
++            Float32,
+         )
+-        prenorm_fragments.fill(BFloat16(0.0))
++        prenorm_fragments.fill(Float32(0.0))
+         gamma_fragments = cute.make_rmem_tensor(
+             cute.make_layout(
+                 (self.trips, VEC_BF16),
+@@ -978,14 +1008,30 @@ class _LamportMHCDeviceKernel:
+                 collapse = cute.make_rmem_tensor(cute.make_layout((VEC_BF16,)), Float32)
+                 collapse.fill(Float32(0.0))
+                 for target in cutlass.range_constexpr(hc):
+-                    mixed = reduced * post_mix[target]
+-                    for source in cutlass.range_constexpr(hc):
+-                        mixed = (
+-                            mixed
+-                            + residual_fragments[trip, source, None].load().to(Float32)
+-                            * comb_mix[source, target]
++                    # Match static hc_post_combine element-wise with mul.rn/add.rn
++                    # (no FMA contraction): a = sum_i comb*R; out = bf16(post*y + a).
++                    mixed_out = cute.make_rmem_tensor(
++                        cute.make_layout((VEC_BF16,)), Float32
++                    )
++                    residual0 = residual_fragments[trip, 0, None].load().to(Float32)
++                    for element in cutlass.range_constexpr(VEC_BF16):
++                        mixed_out[element] = _mul_rn_f32(
++                            residual0[element], comb_mix[0, target]
++                        )
++                    for source in cutlass.range_constexpr(hc - 1):
++                        src = source + 1
++                        residual_s = residual_fragments[trip, src, None].load().to(Float32)
++                        for element in cutlass.range_constexpr(VEC_BF16):
++                            mixed_out[element] = _add_rn_f32(
++                                mixed_out[element],
++                                _mul_rn_f32(residual_s[element], comb_mix[src, target]),
++                            )
++                    for element in cutlass.range_constexpr(VEC_BF16):
++                        mixed_out[element] = _add_rn_f32(
++                            _mul_rn_f32(reduced[element], post_mix[target]),
++                            mixed_out[element],
+                         )
+-                    mixed_bf16 = mixed.to(BFloat16)
++                    mixed_bf16 = mixed_out.load().to(BFloat16)
+                     output_element = (Int64(token) * hc + target) * self.hidden + Int64(
+                         fragment
+                     ) * VEC_BF16
+@@ -1007,7 +1053,7 @@ class _LamportMHCDeviceKernel:
+                             collapse.load() + mixed_bf16.to(Float32) * pre_mix[target]
+                         )
+                 if cutlass.const_expr(self.write_layer_input):
+-                    prenorm_fragments[trip, None].store(collapse.load().to(BFloat16))
++                    prenorm_fragments[trip, None].store(collapse.load())
+                 if cutlass.const_expr(self.collapse_only):
+                     store_global_u32x4(
+                         Int64(
+@@ -1019,7 +1065,9 @@ class _LamportMHCDeviceKernel:
+                                 )
+                             ).toint()
+                         ),
+-                        bf16x8_to_packed_u32x4(prenorm_fragments[trip, None].load()),
++                        bf16x8_to_packed_u32x4(
++                            prenorm_fragments[trip, None].load().to(BFloat16)
++                        ),
+                     )
+ 
+         if token == 0 and cluster_rank == 0 and tidx == 0:
+@@ -1049,7 +1097,7 @@ class _LamportMHCDeviceKernel:
+             for trip in cutlass.range_constexpr(self.trips):
+                 fragment = base_fragment + trip * self.fragment_stride
+                 if fragment < self.fragments and rank_lane == 0:
+-                    values = prenorm_fragments[trip, None].load().to(Float32)
++                    values = prenorm_fragments[trip, None].load()
+                     thread_sum = thread_sum + (values * values).reduce(
+                         cute.ReductionOp.ADD,
+                         init_val=Float32(0.0),
+@@ -1114,11 +1162,8 @@ class _LamportMHCDeviceKernel:
+                     normalized.fill(BFloat16(0.0))
+                 if fragment < self.fragments and rank_lane == 0:
+                     gamma_values = gamma_fragments[trip, None].load().to(Float32)
+-                    result = (
+-                        prenorm_fragments[trip, None].load().to(Float32)
+-                        * inv_rms
+-                        * gamma_values
+-                    ).to(BFloat16)
++                    y_rounded = prenorm_fragments[trip, None].load().to(BFloat16).to(Float32)
++                    result = (y_rounded * inv_rms * gamma_values).to(BFloat16)
+                     output_element = (
+                         Int64(token) * self.hidden + Int64(fragment) * VEC_BF16
+                     )
+@@ -1191,6 +1236,20 @@ class _LamportMHCDeviceKernel:
+                     word = word + m * self.cluster_size * self.threads
+ 
+ 
++_OUTBUF = {}
++
++
++def _obuf(kind: str, key: int, shape, dtype, device):
++    """A fixed output buffer per (kind, task). The hop runs inside a CUDA graph here, and a ``torch.empty`` allocated
++    during the capture is not replay-idempotent (measured: the eager chain was bit-stable over 8 steps, the graph
++    drifted at its third replay; the remaining per-call allocation was the outputs)."""
++    t = _OUTBUF.get((kind, key))
++    if t is None:
++        t = torch.empty(tuple(shape), dtype=dtype, device=device)
++        _OUTBUF[(kind, key)] = t
++    return t
++
++
+ class AllReduceMHC:
+     """Lamport TP all-reduce fused with mHC post, collapse and RMSNorm.
+ 
+@@ -1463,6 +1522,7 @@ class AllReduceMHC:
+ 
+         """
+         m = x.shape[0]
++        self._cur_key = x.data_ptr()      # the preallocated outputs are per task (see _obuf)
+         self._check(m, residual, post, comb, pre)
+         if x.shape != (m, self.hidden_size):
+             raise ValueError("unexpected x shape")
+@@ -1522,6 +1582,7 @@ class AllReduceMHC:
+         if self._published is not None:
+             raise RuntimeError("a published contribution is still unreduced")
+         m = shared_output.shape[0]
++        self._cur_key = shared_output.data_ptr()
+         hidden, top_k = self.hidden_size, self.top_k
+         self._check(m, residual, post, comb, pre)
+         if gemm2_permuted.dim() != 2 or gemm2_permuted.shape[1] != hidden:
+@@ -1600,8 +1661,9 @@ class AllReduceMHC:
+         if pre is None:
+             raise ValueError("the collapse needs the pre-mix")
+         hidden, hc = self.hidden_size, self.hc_mult
+-        residual_output = torch.empty_like(residual)
+-        collapsed = torch.empty((m, hidden), dtype=torch.bfloat16, device=pre.device)
++        _k = getattr(self, "_cur_key", 0)
++        residual_output = _obuf("cc.ro", _k, residual.shape, residual.dtype, residual.device)
++        collapsed = _obuf("cc.co", _k, (m, hidden), torch.bfloat16, pre.device)
+         self._collective_collapse(
+             to_cute(self._mailbox.flatten(), 16),
+             to_cute_dynamic(residual.flatten(), 16, divisibility=hc * hidden),
+@@ -1631,7 +1693,8 @@ class AllReduceMHC:
+         mxfp8_out: tuple[torch.Tensor, torch.Tensor] | None,
+     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+         hidden, hc = self.hidden_size, self.hc_mult
+-        residual_output = torch.empty_like(residual)
++        _k = getattr(self, "_cur_key", 0)
++        residual_output = _obuf("c.ro", _k, residual.shape, residual.dtype, residual.device)
+         if (pre is None) != (norm_weight is None):
+             raise ValueError("pre and norm_weight are both given or both None")
+         layer_input: torch.Tensor | None = None
+@@ -1645,9 +1708,7 @@ class AllReduceMHC:
+             collective, quant_args = self._collective_residual, self._no_quant_args
+             pre, norm_weight, norm_output = post, self._no_norm_weight, residual_output
+         else:
+-            layer_input = norm_output = torch.empty(
+-                (m, hidden), dtype=torch.bfloat16, device=residual.device
+-            )
++            layer_input = norm_output = _obuf("c.li", _k, (m, hidden), torch.bfloat16, residual.device)
+             if mxfp8_out is None:
+                 collective, quant_args = self._collective, self._no_quant_args
+             else:
