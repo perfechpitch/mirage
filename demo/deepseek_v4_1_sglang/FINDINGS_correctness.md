@@ -9367,3 +9367,134 @@ the switch that moves them.
 
 So the frontier is exactly two points, and the choice between them is a choice about the gate, not about the machine:
 4.8% with every byte identical, or 11% with one intermediate buffer's last bit relaxed.
+
+### 12.62.156 Six-slot deliver TPOT: 4364.2 us median, finite; MoE at 148 CTAs, attention still 120
+
+A deliver run of Mega Graph / projection slots already exists on this node and closes the "nobody timed Arm B on a real 40-layer step" gap from 12.62.147 / 12.62.154.
+
+**Run.** `runs/st_deliver_v3.I1Qe0A`, finished 2026-12-03 05:44. Forty layers, position 31906, TP8, 21 timed reps. Log reports Mega Graph slot budgets attention=120 CTA lists, MoE=148 CTA lists; every layer `attention=120/cluster 8, MoE=148/cluster 1`. Balanced EP on; FP32 mailbox on. PDL: 197/231 edges programmatic, including 37/37 cross-layer MoE→Attention. Finite validation passed on all 8 ranks; all 40 attn + 40 moe `x_out` finite; logits `(1, 129280)` finite.
+
+**TPOT.** Median step **4364.2 us** (min 4352.3, p10 4357.3, p90 4375.8) = 4.36 ms ≈ 229 tok/s. A sibling deliver `runs/st_deliver_b3.ATqpyx` is 4594.8 us under the same slot shape.
+
+**What this moves.** Against the recorded fused ~4734 us cluster arm, slots are about **370 us** faster on this deliver. Against the 3460.8 us Mirage baseline the gap is still ~903 us; against the 2500 us target the gap is **1864 us**. Against Mega ~2.3 ms the gap is ~2.06 ms.
+
+**Shape inside the slots.** The interesting split is already in the budgets: MoE launches plain 148 CTAs (cluster 1), attention keeps the 8-CTA cluster and therefore 120 lists. That is exactly the "mailbox boundary, per-slot backend" pattern discussed in the framework note — MoE already took the SM-count side of the trade; attention kept DSM width. The remaining work to 2500 us is not "turn slots on"; it is cutting SM work inside the slots (and whatever still forces attention onto 120).
+
+**Caveat.** This is a deliver log on the shared tree, not the pinned `mirage_head@b484f3f0` + `static_cache_head` runner. An NCU pass over `mega_slot_(attn|wo_a|wo_b|mhc|moe)` was in flight on the same node at the time of writing (`runs/ncu_deliver`), so a fresh idle-node confirm is still required before treating 4364.2 as the acceptance number. Reproduce later with `/opt/dlami/nvme/saboxu/run_head.sh` (`ARM=slots`, pinned worktree).
+
+## 13.ai Toward 2 ms: the step is occupancy-bound, not bandwidth-bound
+
+The TPOT target moved from "beat the six-launch plan" to 2.0 ms/step, i.e. 4.36 -> 2.00, a 2.18x that launch-boundary work
+cannot supply: cutting boundaries was measured end to end at 103.6 us a layer (six launches) / 98.0 (five) / 92.7 (two), so
+even the 2-launch plan's floor is 4.09 ms. The remaining 2.05x has to come out of the kernels themselves. Three
+measurements say where they are, and it is not where a bandwidth argument would put them.
+
+### 13.ai.1 ncu cannot profile this chain, and why
+
+Six attempts, each defeated by a different mechanism, all worth recording because four of them produce a plausible-looking
+profile of the wrong program rather than an error:
+
+| attempt | outcome | mechanism |
+|---|---|---|
+| `DSV41_E2E_GRAPH=0` | 373 cache misses, 0 hits | `_balanced_default` requires `GRAPH`, so the define `-DDSV41_MOE_BALANCED_EP=1` drops out of `DSV41_STATIC_FLAGS`; the flag list is part of the build-cache key (`static_schedule.py:1464`), so every layer.cu is new |
+| `sudo env A=1 ... ncu` | ran the default configuration | **`sudo` resets the environment**; every `DSV41_*`/`STATIC_*` not re-listed is silently gone |
+| root wrapper script | `nodes differ from GPU 0's` | the chain plans each layer with a device-side solver that measures real kernel times, and `static_schedule.generate_code` requires every rank to agree; whole-process instrumentation perturbs those measurements |
+| `--nvtx --nvtx-include` | 0 kernels profiled | NVTX ranges do not gate CUDA-graph nodes |
+| `--profile-from-start off` + `cudaProfilerStart` | 0 kernels profiled | the same gate does not apply to graph nodes |
+| control: root wrapper, no ncu | 32 hits, 0 misses, correct budgets | so the failure is the profiler's, not the environment's or root's |
+
+The chain also refuses `GRAPH=0` outright (`Mega decode chain requires native KV, B=1 TP8, CUDA Graph and in-kernel mHC`), so
+there is no instrumentation-free variant to profile. IKET was tried in 12.62 and its trace is empty for the same reason the
+ncu gates fail: the megakernels are precompiled `.so` with no markers.
+
+### 13.ai.2 What nsys's sampled counters say instead
+
+`nsys profile --gpu-metrics-devices=0 --gpu-metrics-set=gb11x --gpu-metrics-frequency=20k` samples 13 counters; the timeline
+attributes each sample to the kernel running at that instant, which is the per-kernel profile ncu would have produced. The
+cards report as **GB110**, not GB20x. Two operational notes: `-f` is `--force-overwrite` and takes `true`/`false`, so
+`-f --gpu-metrics-devices=0` silently makes the flag consume the device option ("--gpu-metrics-devices must be specified"),
+and the counters are privileged (`ERR_NVGPUCTRPERM`) while the planner survives root.
+
+| slot | grid | block | smem/CTA | DRAM read % | DRAM write % | SM active % | tensor active % |
+|---|---|---|---|---|---|---|---|
+| `mega_slot_attn` | 120 | 256 | 218 KB | 3.1 | 0.7 | 16.0 | 0.6 |
+| `mega_slot_moe` | 148 | 256 | 224 KB | 3.1 | 0.6 | 16.4 | 0.5 |
+| `mega_slot_wo_a` | 64 | 256 | 212 KB | 2.0 | 0.8 | 19.1 | 0.8 |
+| `mega_slot_wo_b` | 120 | 256 | 218 KB | 1.6 | 0.7 | 10.9 | 0.5 |
+| `mega_slot_mhc` | 8 | 256 | 2 KB | 3.9 | 0.8 | 25.1 | 0.6 |
+
+Every slot sits in the same narrow band: **DRAM 1.6-3.9% of peak, tensor 0.5-0.8%, SM 11-25%**. No kernel is an outlier, so
+"make the slow kernel match the fast one" is not available either. The step streams 1.63 GB a card (see
+`v41-flash-1017-decode-roofline.md`) in 4.36 ms, i.e. ~374 GB/s of an ~8.2 TB/s HBM3e peak -- 4.6%, which is what the
+sampled 1.6-3.9% read percentages independently report.
+
+The sampler inflates durations (~1.5x here; kernels above 2 ms are obviously loading), so the durations to quote remain the
+clean ones from 13.ah. The percentages are ratios and are the finding.
+
+### 13.ai.3 The cause is a hard 1 CTA per SM, and the arithmetic is exact
+
+`config.cuh` sizes the weight ring as `SMAX` stages of `W_STAGE = 32768` bytes:
+
+```
+FSTAGE = W_STAGE + A_STAGE            A_STAGE = TW * 256
+RING_BYTES = SMAX * FSTAGE + SMAX * 2 * SF_CHUNK        SF_CHUNK = 512
+SMAX = T <= 16 ? STATIC_RING_STAGES_T16 : ...
+```
+
+The chain ships `STATIC_RING_STAGES_T16=6`, so at B=1 the ring alone is ~200 KB, and its own comment records why six was the
+ceiling ("6 do not fit in shared memory next to moe_experts' shared tables"). The measured dynamic shared memory is 212-224
+KB per CTA against **228 KB per SM** on this part, so exactly one CTA resides per SM, by construction. `THREADS = 256` is 8
+warps where a Blackwell SM holds 64, so **occupancy is 12.5%, and the measured `SM active` of 11-25% follows from it**.
+
+That is the whole explanation of the 4.6%: to saturate ~8.2 TB/s at ~700 ns of HBM latency Little's law wants ~5.7 MB in
+flight, which across 148 SMs x 8 warps x 32 lanes is ~150 bytes -- ten outstanding 128-bit loads -- per thread. Eight warps
+cannot sustain that with ordinary loads; it needs TMA/async bulk copies, and even then the ring depth is the only lever, and
+the ring depth is what forces the occupancy down.
+
+### 13.ai.4 A correction: 28 SMs are idle, but they cannot be reclaimed by budget
+
+The attention launch draws 120 CTAs where the part has 148 SMs, and `STATIC_FREE_SMS_ATTN=28` reserves the rest for a fused
+MoE the delivered plan no longer runs in that launch, so the SMs do look wasted. Raising the budget to 144 fails, and the
+error names the real limit:
+
+```
+mega_slot_wo_b: needs 18 resident clusters, got 15
+```
+
+A clustered launch may have at most **15 resident clusters** on this part (nsys reports `maxActiveClusters=15` for these
+kernels), so a cluster-8 kernel tops out at 15 x 8 = **120 CTAs regardless of how many SMs exist**. 120 is already the
+maximum. The 28 idle SMs are a consequence of the cluster width, not of the reservation.
+
+One real piece of slack remains inside that: `mega_slot_attn` is itself `cluster=0`, and it is only rounded to a multiple of
+8 because the projection budget is shared with `wo_a`/`wo_b`, which are clustered. With projection slots on, attention is a
+launch of its own and could take all 148 SMs; that is a budget split, not a kernel change, and is worth ~5% (attention is 31%
+of a layer) if it holds up.
+
+### 13.ai.5 What the 2 ms target now decomposes into
+
+- 2.0 ms/step = 1.63 GB / 2.0 ms = **815 GB/s a card = ~10% of HBM peak**.
+- That is what `mega_slot_attn` already achieves on its best runs (23.6 us for its share of the layer).
+- So the target is not exotic: it is "every slot at the rate attention already reaches".
+
+The single lever with enough range is warps per SM. The concrete experiments, cheapest first:
+
+1. **Split the shared budget** so the unclustered attention slot gets all 148 SMs (~5%, arithmetic untouched, needs the dump
+   gate because the CTA count changes the plan).
+2. **Ring depth against occupancy**: `STATIC_RING_STAGES_T16` is already a compile-time knob. At 3 the ring is ~100 KB, which
+   fits two CTAs per SM. Two CTAs at depth 3 and one at depth 6 hold the same prefetch bytes per SM but offer 16 warps
+   instead of 8, which is where the memory-level parallelism comes from. The clustered slots cannot use it (120-CTA cap), so
+   the immediate candidate is `mega_slot_moe`, unclustered, at 32% of a layer.
+3. **Threads per CTA** (`THREADS = 256` in `static_schedule.py`) -- the last resort, because the warp roles in `runtime.cuh`
+   are written for 8.
+
+Each changes the generated layer.cu, so each rebuilds every layer and each has to clear the 8729-file dump gate before it can
+be called a win.
+
+### 13.ai.6 One trap worth recording
+
+`/tmp/pair.sh` reported a throughput ratio of 1.000x for a variant arm that had **failed** (`rc=1`): the variant's
+`grep "median step"` matched the base arm's line still in the same file, so both arms read the same number. A ratio of
+exactly 1.000 in a contended window is a failure signature, not a tie. The script now counts `median step` lines before and
+after the variant arm and reports `INCOMPLETE` when the count did not grow. This is the second silent-fallback bug in the
+harness of this thread (the first was a `case` statement that ran the default plan labelled as the variant), so the rule is:
+**every arm's line count is checked, never its last match**.
