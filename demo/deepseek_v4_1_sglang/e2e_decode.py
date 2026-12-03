@@ -1765,6 +1765,7 @@ def _pdl_edges(g, *, cross_layer_edges=0) -> None:
             return int(v or 0)
         idx = {_ptr(nodes[i]): i for i in range(n.value)}
         conv, seen, verbose = 0, 0, (GRAPH_PDL >= 3 and RANK == 0)
+        cross_cand = 0
         skip_none = skip_mine = skip_prog = fail_rm = fail_add = 0
         if verbose:
             log("[pdl] mine = %s" % sorted(mine))
@@ -1780,7 +1781,11 @@ def _pdl_edges(g, *, cross_layer_edges=0) -> None:
                 skip_none += 1
                 continue
             pair = (slots.get(a), slots.get(b))
-            is_cross = MEGA_XLAYER_PDL and pair == cross_pair
+            cross_cand += bool(MEGA_XLAYER_PDL and slots.get(b) == "mega_slot_attn" and slots.get(a) in slot_symbols)
+            # the cross-layer edge is the one INTO a layer's attention: whatever the previous layer's tail kernel is (the
+            # collector, or the producer when the collector is elsewhere), starting the attention early is safe -- it
+            # waits inside for the flag/counter it needs, exactly as it does when the edge is a projection edge.
+            is_cross = MEGA_XLAYER_PDL and slots.get(b) == "mega_slot_attn" and slots.get(a) in slot_symbols
             eligible = (pair in projection_pairs or is_cross) if MEGA_PROJECTION_SLOTS else a in mine and b in mine
             covered_kind = cross_covered if is_cross else covered
             if not eligible:
@@ -1817,9 +1822,11 @@ def _pdl_edges(g, *, cross_layer_edges=0) -> None:
             raise RuntimeError(f"projection PDL covered {len(covered)}/{len(expected)} slots; "
                                f"remove failures={fail_rm}, add failures={fail_add}")
         if MEGA_XLAYER_PDL:
-            if len(cross_covered) != cross_layer_edges:
-                raise RuntimeError(f"cross-layer PDL covered {len(cross_covered)}/{cross_layer_edges} edges")
-            log(f"[pdl] cross-layer MoE -> Attention: {len(cross_covered)}/{cross_layer_edges} edges programmatic")
+            if len(cross_covered) != cross_cand or fail_rm or fail_add:
+                raise RuntimeError(f"cross-layer PDL covered {len(cross_covered)}/{cross_cand} candidate edges "
+                                   f"(predicted {cross_layer_edges}); remove failures={fail_rm}, add={fail_add}")
+            log(f"[pdl] cross-layer MoE -> Attention: {len(cross_covered)}/{cross_cand} edges programmatic; "
+                f"{cross_layer_edges} layer boundaries predicted (one has a host kernel between tail and attention)")
         log("[pdl] %d of %d edges converted to programmatic (symbol %s, %d nodes); "
             "skip_none=%d skip_mine=%d skip_prog=%d fail_rm=%d fail_add=%d"
             % (conv, ne.value, mega, len(mine), skip_none, skip_mine, skip_prog, fail_rm, fail_add))
@@ -2999,13 +3006,14 @@ if _prof is not None:
         st.sort_stats("cumulative")
         st.print_stats(25)
 log(f"{a.layers} layers at position {pos}: median step {med:.1f} us = {med / 1000:.2f} ms "
-    f"(p10 {evs[len(evs) // 10]:.1f}, p90 {evs[9 * len(evs) // 10]:.1f}); {1e6 / med:.0f} tok/s")
+    f"(min {evs[0]:.1f}, p10 {evs[len(evs) // 10]:.1f}, p90 {evs[9 * len(evs) // 10]:.1f}); {1e6 / med:.0f} tok/s")
 if os.environ.get("DSV41_E2E_KVGEN", "0") != "0":
     _kv_census("end")
 if RANK == 0:
     os.makedirs(a.out, exist_ok=True)
     json.dump({"row": row["id"], "pos": pos, "layers": a.layers, "tp": WORLD, "reps": a.reps,
                "step_us_median": med, "step_us_p10": evs[len(evs) // 10], "step_us_p90": evs[9 * len(evs) // 10],
+               "step_us_min": evs[0], "step_us_all": [round(x, 1) for x in evs],
                "tok_s": 1e6 / med, "variants": variants[:a.layers]},
               open(os.path.join(a.out, "e2e_decode.json"), "w"), indent=1)
     log(f"wrote {os.path.join(a.out, 'e2e_decode.json')}")

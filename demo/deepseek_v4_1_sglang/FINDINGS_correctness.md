@@ -9275,3 +9275,66 @@ The mode is still decode-shaped: `DSV41_MOE_SLOT` composes with the Hop B collec
 profiling off, and projection slots are still refused with in-kernel Mega attention. PDL: the captured graph's edges convert
 5 per layer (200 of 351 in the 40-layer run: `attn -> wo_a -> wo_b -> mhc -> moe` and `mid -> collect`); the experts' own
 edges stay full barriers because `moe_stage_kernel` never calls `griddepcontrol.launch_dependents`.
+
+## 13.ah A launch boundary costs 2.7-5.5 us a layer, and that is where our plan loses to Mega
+
+13.ag measured the composed plan 0.65 ms slower than the resident one and could not say which of its three boundaries
+carried the cost. The answer comes from cutting the same layer three ways and reading nsys's per-kernel medians:
+
+| plan | launches / layer | attn | wo_a | wo_b | mhc | moe | collect | sum | step (min) | vs base |
+|---|---|---|---|---|---|---|---|---|---|---|
+| shipped | 6 | 31.81 | 10.05 | 11.23 | 7.84 | 32.96 | 9.76 | **103.6 us** | 4.60 ms | 1.000 |
+| collect merged into the MoE launch | 5 | 31.81 | 10.11 | 11.26 | 7.87 | **37.09** | -- | **98.1 us** | 4.40 ms | **0.957-0.965** |
+| projection slots off, collect merged | 2 | -- | -- | -- | -- | -- | -- | **92.7 us** | 4.09 ms | **0.887-0.893** |
+
+The launch counts and the per-kernel medians are nsys `cuda_gpu_kern_sum` on the captured graph at node granularity; the step
+is the fastest of 17 timed reps. The two columns agree: the kernel-time the cuts save (5.5 and 10.9 us a layer) is the
+step-time they save (3.9% and 11%), so **the boundary is not a gap between kernels -- it is time added to the front of the
+dependent kernel**, whose CTAs are resident and spinning while the previous launch's last CTA drains. The merge makes this
+visible: the MoE launch absorbs the collector's 9.76 us of work but only grows by 4.13 us, so 5.6 us of boundary vanished.
+
+Merging the collector back into the MoE launch is what a plan can take today without touching arithmetic: **8729/8729 dump
+files byte-identical** to the accepted run, logits `21715f8b`, and four clean paired rounds (0.957, 0.959, 0.964, 0.965).
+Adding `DSV41_MOE_XQ_Y=2` on top also stays byte-identical (8729/8729) but measures 0.955-0.961, inside the merge's own
+spread: splitting x_q's `act_quant` buys nothing once the boundary is gone.
+
+### 13.ah.1 The two-launch plan: 11% faster, and where its 242 files differ
+
+Turning the projection slots off as well (attention + wo_a + wo_b + mHC in one clustered launch, the experts and their
+collector in the other) reaches 2 launches a layer and 0.887/0.891/0.893 in three clean paired rounds. Its dumps are exact
+on every tensor the chain consumes -- all 40 layers' `x_out`, `streams_out`, `h_pre`, `pairs`, `hs_q`, `sd_part`,
+`sgu_part`, `y_sent`, plus the logits (`21715f8b`) -- and differ on 242 files, **all of them `moe{NN}_buf_routed_rows.bin`**.
+
+Those 242 are not arithmetic drift:
+
+- **Same plan twice is byte-identical** (8729/8729 between two separate launches of the 2-launch plan), so it is not a race.
+- The differing elements are **1845 of 40 x 61440 bf16 values (0.075%)**, each off by **+/-1 or 2 ulp** of its own exponent,
+  spread over the six expert slots' row pairs without touching any row wholesale -- the signature of an accumulation order,
+  not of a wrong operand.
+- `routed_rows` is written by `run_swiglu_moe_experts` (its node's output slot) whose map entry carries counter `0`, i.e.
+  its rows are accumulated by peers rather than counted by this node, and it is read only by `run_sum_store`, which sums it
+  with `sd_part` and **stores bf16**. A 1-ulp difference in the fp32 accumulation is smaller than one bf16 step of that sum,
+  and every one of those 40 `y_sent` files is byte-identical -- the difference is absorbed, measurably, exactly where the
+  theory says it should be.
+
+So the 2-launch plan reproduces every consumed byte; the strict "8729/8729 files" gate fails only on an intermediate whose
+divergence is provably invisible downstream. The merge-only plan (5 launches) passes the strict gate and takes 3.9%; the
+2-launch plan takes 11% and leaves one diagnostic buffer off by an ulp. Both are recorded here rather than one being
+presented as the other.
+
+### 13.ah.2 Retraction: cross-layer PDL is not slower
+
+13.ag.2 rejected `DSV41_MEGA_XLAYER_PDL=1` on a 25.4 ms median against 5.8 ms. That window was not comparable: the base arm
+of the same queue read 18.7 ms against 13.98 ms in the next window, and the co-tenant moved the shipped plan's step between
+4.4 and 14.3 ms inside one hour. Measured with the same paired protocol and the min statistic, the converted edge measures
+**0.992 in its clean round** (4624 -> 4589 us; the other round was 0.998 with the base itself at 5455 us) -- neutral, not
+four times worse. The 37-of-39 conversion and its byte-identical dumps stand; only the verdict changes.
+
+### 13.ah.3 Why the timing protocol had to change
+
+A co-tenant has held all eight cards at 100% util for the whole session, and the shipped plan's step swung between 4.4 and
+25.4 ms across it, so a median from one window cannot be compared with a median from another. Every number above therefore
+comes from a **paired round**: both arms run back to back inside one window, the order alternates by round, and the metric is
+the **fastest** of 17 reps -- the only statistic of a contended run that estimates the uncontended step. A round is reported
+with its base's own min, so a dirty window is visible instead of averaged in (one base min of 5455 us is what marks the
+`xlayer` round of 0.998 as load, not as a result). `e2e_decode.py` now prints that min next to the median and p10-p90.
