@@ -9209,7 +9209,7 @@ collector slot, and the layer becomes four launches on one stream:
 
 ```
 mega_slot_attn -> mega_slot_wo_a -> mega_slot_wo_b -> mega_slot_mhc     (120 CTAs, cluster 8)
-moe_stage_kernel                                                        (294 CTAs at L1+, 270 at L0)
+moe_stage_kernel                                                        (294 CTAs, all 40 layers)
 mega_slot_moe_mid                                                       (sum_store, the streams mix, hc_coef)
 mega_slot_moe_collect                                                   (the mHC post)
 ```
@@ -9226,7 +9226,7 @@ slot list. `generate_code` splits the producer twice: `int(k) < idx` to the pre 
 and refuses only in-kernel Mega attention, projection slots and profiling. `e2e_decode.py`'s PDL table follows the extra cut
 -- the collector's upstream is `mega_slot_moe_mid` -- so the programmatic edges still cover every projection boundary.
 
-The generated `layer.cu` of a composed layer, at the decode shape: `static constexpr int MOE_STAGE_ENTRIES = 294` beside
+The generated `layer.cu` of every composed layer, at the decode shape: `static constexpr int MOE_STAGE_ENTRIES = 294` beside
 `static_mk::NSM = 148`, the three `__global__` kernels above, the four-launch chain, and `grep -c atomic` = 0. The expert node
 still takes its share off `blockIdx` (`[k E / N, (k + 1) E / N)`), so nothing in it claims work at run time.
 
