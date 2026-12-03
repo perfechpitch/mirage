@@ -9790,7 +9790,10 @@ different objectives, and this axis is where they separate:
 
 The default is now the second, because that is what "sync Mega's configuration" means, and the first is
 one env var away. Which of the two the tree should ship is a decision, not a measurement, and it is
-recorded here rather than silently folded into a default.
+**decided: the tree ships the second one.** Mega's arithmetic is what "synced to Mega" means, so
+`SWIGLU=1 FINALIZE=1` is the default and the accuracy gate is re-measured against it rather than
+protected from it. The first row stays one env var away for anyone reading a routed-row number, and a
+40-layer logits RMS for the shipped default is the open measurement this section leaves behind.
 
 ### 13.am.3 What is not synchronized, and cannot be by configuration
 
