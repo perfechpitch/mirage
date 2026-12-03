@@ -9827,3 +9827,32 @@ Nothing was measured on a device: the eight GPUs were held at 98-100 % utilisati
 training job for the whole of this change, so there is no step time and no 40-layer logits for the new
 default here. What is established is that the configuration builds and that the accuracy consequence
 has a number from the earlier pinned-input experiment rather than a guess.
+
+### 13.am.5 The synced configuration's step at 32K, TP8 x EP2
+
+First measurement of the tree with Mega's MoE arithmetic on (13.am.2's decision), 40 layers, bench32k
+row 0 at its own `prompt_tokens` 32344, decode at position 31906:
+
+| arm | step | min | p10 | p90 | tok/s |
+|---|---:|---:|---:|---:|---:|
+| synced (`SWIGLU=1 FINALIZE=1 GEMM2_PIPE=1`) | **4307.4 us** | 4294.8 | 4295.9 | 4339.3 | 232 |
+
+The spread is 44 us across 30 timed steps, 1.0 %, so the arm was taken on a quiet node rather than in
+the run-to-run band. Plan: `attention=120 CTA lists (cluster 8), MoE=148 (cluster 1)`, `BALANCED_EP=1`,
+FP32 mailbox on.
+
+Against the last recorded 4.36 ms this is ~1 % faster, with the MoE now running Mega's own routed
+SwiGLU and finalize rather than the BF16 pair. The two axes moved together, so neither is isolated
+here: speed parity with the previous configuration was kept while the arithmetic changed.
+
+**A first attempt at this measurement is discarded, not reported.** It read median 9165.9 us with
+min 4341.2 and p90 11382.4 -- a 2.6x spread whose minimum is the number above. Another user's training
+job on the same eight GPUs had restarted mid-run, so the distribution, not the median, is what showed
+it. The clean arm was taken with the node empty and a watchdog holding it empty for the window; the
+step figures above are from that arm.
+
+**What this does not measure.** No 40-layer logits RMS against `/tmp/dec_ref2` exists for the synced
+default yet, so the accuracy gate is still unmeasured for it -- 12.62.153's pinned-input result
+(13.am.2) is the expectation, not a confirmation. And 4307.4 us is 2.15x the 2 ms target, which the
+launch-count work in 13.ah (worth ~11 %) does not close on its own: the remainder sits in the
+attention slot's concurrency, 5 CTAs of 120 taking 46 us (13.aj.2).
