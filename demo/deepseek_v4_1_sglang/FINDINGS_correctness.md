@@ -9856,3 +9856,57 @@ default yet, so the accuracy gate is still unmeasured for it -- 12.62.153's pinn
 (13.am.2) is the expectation, not a confirmation. And 4307.4 us is 2.15x the 2 ms target, which the
 launch-count work in 13.ah (worth ~11 %) does not close on its own: the remainder sits in the
 attention slot's concurrency, 5 CTAs of 120 taking 46 us (13.aj.2).
+
+### 13.am.6 The configuration is aligned; the gap is the attention half, measured like for like
+
+The MoE was synchronized to Mega (13.am) and the question this answers is whether that changed where
+the difference sits. It did not: it moved MoE out of the argument. Every number below was taken on the
+same B300 node, in one session, with the node empty and a watchdog holding it empty.
+
+| segment | Mega (rows = 6) | this tree (T = 1) | ratio |
+|---|---:|---:|---:|
+| routed MoE | 15.88 isolated / **28 in-model** | **33.9** (37.9 / 29.9) | **1.21x** |
+| attention half: wqkv_a, q_norm+MXFP8, wq_b, swap-AB, combine, **wo_a**, **wo_b** | **19.97** | **41.2** | **2.06x** |
+| per layer | 61.6 | 107.7 | 1.75x |
+
+The Mega column is `demo/deepseek_v4_1_mega_perf/run_bench.sh` on the vendored tree, which is what
+its published numbers came from: `attn_half --heads 8` reads `base=19.97 [19.96-20.00]`,
+`core_lean` reads 5.48-6.53 for the core alone, `q_cluster` reads 8.74-9.32 for the query cluster, and
+`routed_moe --local-experts 192 --offset 0 --distinct 19 --side 0` reads
+`D=19 side=0 clc 15.88 [15.87 .. 15.89]`. The tree's column is `--spans` on the shipped plan.
+
+**What `attn_half` actually covers matters, and it is not "attention".** Its own docstring lists the
+chain: `wqkv_a -> q_norm + MXFP8 -> wq_b -> swap-AB partial (PDL, RoPE in the kernel, KV before the
+wait) -> narrow combine -> fused inverse RoPE + wo_a + MXFP8 -> wo_b`. So 19.97 us is the whole
+projection half including both GEMMs, not the sparse core. Our 41.2 us is the same set of stages
+(wqkv_a and q_norm live in the attention slot, wo_a and wo_b are the projection slots). The two
+columns are therefore like for like, and the ratio is 2.06x on six times fewer rows.
+
+**So aligning the configuration was necessary and is now done, and it is not the 2x.** Layout, packing,
+pipeline, protocol and expert placement all match; what they buy is the MoE row, 32.96 -> 33.9 against
+Mega's 28. The remaining factor sits where there is no configuration to align:
+
+1. **Mega's attention half is one PDL chain.** Its own description says the swap-AB partial is PDL, the
+   RoPE is inside the kernel, and the KV read happens before the wait; the wo_a and wo_b that follow are
+   the low-latency MXFP8 builds. Segments overlap by construction. This tree runs the same segments as a
+   static megakernel slot with hard boundaries between them.
+2. **The row count cuts against us, not for us.** Mega's numbers are 6 verify rows; ours are 1. A wider
+   step is the harder case, so 2.06x on 1 row against 6 rows understates the structural difference
+   rather than explaining it away.
+
+### 13.am.6.1 The host gaps are not 2.7-5.5 us at this shape
+
+The spans read is worth recording on its own because it disagrees with 13.ah:
+
+```
+[span] sum 150.1 us over 4 launches; the timed step was 323.9 us -> host gaps 173.8 us (53.6%)
+```
+
+A 2-layer step is not a 40-layer step, so this cannot be scaled directly. What it does say is that at
+this shape the time between launches is not the few microseconds per boundary that 13.ah measured
+inside a captured graph -- 53.6 % of the step is outside the kernels. The 40-layer arm agrees in
+direction: kernels are about 75 us a layer (3004 us over 40) against a 4307.4 us step, leaving roughly
+1300 us, 30 %, in launch gaps. Whether that is the PDL table's 8-of-25 conversion (`skip_mine=17`) or
+the host issue path (e2e_decode.py's own note: spans 3067 us of a 9187 us step) is the next thing to
+separate, and it has to be measured on the captured 40-layer graph rather than inferred from the
+2-layer spans.
