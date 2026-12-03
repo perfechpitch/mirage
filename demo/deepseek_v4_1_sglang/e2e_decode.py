@@ -1666,6 +1666,7 @@ def _reset_gen(stream=None) -> None:
 # letting one start early would have it read the previous node's output while it is still being written. The
 # filter is the node's kernel symbol name.
 GRAPH_PDL = int(os.environ.get("DSV41_GRAPH_PDL", "0") or 0)   # 0 off, 1 convert, 2 convert + print the nodes
+MOE_SLOT = os.environ.get("DSV41_MOE_SLOT", "0") == "1"
 MEGA_XLAYER_PDL = os.environ.get("DSV41_MEGA_XLAYER_PDL", "0") == "1"
 if MEGA_XLAYER_PDL and not (MEGA_PROJECTION_SLOTS and GRAPH_PDL):
     raise SystemExit("Mega cross-layer PDL requires projection slots and DSV41_GRAPH_PDL=1")
@@ -1721,7 +1722,8 @@ def _pdl_edges(g, *, cross_layer_edges=0) -> None:
         moe_tail = "mega_slot_moe"
         if MEGA_HOP_B_SPLIT:
             moe_tail = "mega_slot_moe_collect"
-            projection_pairs.add(("mega_slot_moe", moe_tail))
+            # (DSV41_MOE_SLOT) the producer is cut again at the experts, so the collector's upstream is the producer's tail
+            projection_pairs.add(("mega_slot_moe_mid" if MOE_SLOT else "mega_slot_moe", moe_tail))
         cross_pair = (moe_tail, "mega_slot_attn")
         slot_symbols = {symbol for pair in projection_pairs for symbol in pair}
         def _slot_symbol(symbol):

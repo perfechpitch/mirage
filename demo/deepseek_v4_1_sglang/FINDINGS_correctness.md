@@ -9201,3 +9201,77 @@ the shipped configuration keeps its own MoE launch (`mega_slot_moe`, one task pe
 0.04327. Composing the two cuts -- `layer_kernel` -> attention slots -> `layer_kernel_mid` -> the experts' 294-CTA launch ->
 `layer_kernel_resume` -- is the next step, and the accepted accuracy live there, which is why the table above reports both
 plans rather than one.
+
+## 13.af Three cuts on one plan: the experts' routing-sized grid inside the shipped projection-slot schedule
+
+13.ae.4 recorded the two cuts as exclusive. They are one plan now. `generate_code` accepts `moe_stage_slot` together with the
+collector slot, and the layer becomes four launches on one stream:
+
+```
+mega_slot_attn -> mega_slot_wo_a -> mega_slot_wo_b -> mega_slot_mhc     (120 CTAs, cluster 8)
+moe_stage_kernel                                                        (294 CTAs at L1+, 270 at L0)
+mega_slot_moe_mid                                                       (sum_store, the streams mix, hc_coef)
+mega_slot_moe_collect                                                   (the mHC post)
+```
+
+The first launch is the producer up to the expert node, which is the plan the shipped path already runs; the second is
+13.ae's routing-sized launch; the third is the producer's own nodes past the experts (`sum_store` reads the routed rows, and
+the streams mix and `hc_coef` follow it); the fourth is the collector the Hop B split already had. All four keep the
+producer's CTA lists, maps, counters and cluster width, so the only barrier across a cut is stream order.
+
+Three code changes carry it. `moe_stage_code(node, resume_name=...)` names the kernel that follows the experts: with a
+collector plan the resume half does not exist under that name, and the mid stage is what must have its shared-memory
+attribute set. `host_code` chains the four launches (`compose` branch) instead of launching the collector from the resume
+slot list. `generate_code` splits the producer twice: `int(k) < idx` to the pre launch, `int(k) > idx` to the mid launch,
+and refuses only in-kernel Mega attention, projection slots and profiling. `e2e_decode.py`'s PDL table follows the extra cut
+-- the collector's upstream is `mega_slot_moe_mid` -- so the programmatic edges still cover every projection boundary.
+
+The generated `layer.cu` of a composed layer, at the decode shape: `static constexpr int MOE_STAGE_ENTRIES = 294` beside
+`static_mk::NSM = 148`, the three `__global__` kernels above, the four-launch chain, and `grep -c atomic` = 0. The expert node
+still takes its share off `blockIdx` (`[k E / N, (k + 1) E / N)`), so nothing in it claims work at run time.
+
+### 13.af.1 The bytes are the accepted run's, at one layer and at forty
+
+| comparison | what is compared | result |
+|---|---|---|
+| one layer, `DSV41_MOE_SLOT` off vs on, shipped plan | 16 per-rank chain tensors | **16 byte-identical**, logits md5 `b93fabb30a38262b67226ebf2af462d8` in both |
+| 40 layers, composed vs 13.ab.2's accepted shipped run (`e2e40_curdef40`) | 8729 dump files | **8729 byte-identical**, logits md5 `21715f8bddd0f37f7f8b0115c05cd258` |
+| 40 layers, two compose launches (`compose40`, `compose40b`) | 8729 dump files | **8729 byte-identical**, logits md5 `21715f8b` in both |
+| that logits file vs `dec_rep_a` / `dec_rep_b` | 129280 values | 0.04061 / 0.04327, argmax 343 (references 0.04944 apart) |
+
+The second row is the acceptance line: the composed plan does not approximate the shipped one, it produces the same bytes,
+so 13.ab.2's per-layer table (L0 2.647e-3, L1 9.253e-3, layers mean 7.314e-2, logits 0.04327 = 0.860 of the band) is the
+composed plan's table too. What changed is where the experts run: `mega_slot_moe`'s 148 tasks in the resident grid became
+294 CTAs on a grid the routing sizes.
+
+### 13.af.2 The step, on an idle machine: the separate launch costs 0.65 ms
+
+| window | plan | step |
+|---|---|---|
+| 8-card co-tenant at 100% util (13.ae.3) | plain plan, no slot | 14.05 ms |
+| same window | plain plan, **MoE slot** | 10.50 / 10.55 ms |
+| same window | shipped (projection slots) | 14.73 ms |
+| idle (0% util), this section | shipped, **no slot** | 4.670 / 4.651 ms (214 / 215 tok/s) |
+| same window | shipped + **MoE slot (composed)** | 5.357 / 5.316 / 5.304 ms (187 / 188 / 189 tok/s) |
+
+The two windows disagree in sign, and both are real: the co-tenant window ran the plans in the order slot, no-slot, slot,
+shipped inside one hour and the number followed the plan; this one ran them in the order composed, no-slot, no-slot, composed
+and the ordering survived. On an idle machine the experts on a launch of their own are 0.65-0.69 ms (+14%) slower than the
+same experts inside the resident grid.
+
+The structure says why. The resident launch lets an SM take its next task as soon as that task's inputs have landed, and the
+experts' queue opens when the router's last row is in. A launch boundary is a full-grid barrier: the experts cannot start
+until every one of the producer's 120 CTAs has retired, and the collector cannot start until every one of the 294 expert CTAs
+has retired. Which of the three boundaries carries the 0.65 ms is not measured; the co-tenant window is what a plan pays for
+the boundary when the alternative is waiting on a 100%-busy GPU, and it is the more expensive of the two.
+
+Two ways to keep the routing-sized grid and drop a boundary, neither built here: launch the mid stage on a second stream
+that depends on the producer only (its nodes read nothing the experts write, so it can overlap them), and make the
+collector depend on `sum_store`'s completion rather than the expert grid's -- the counter the resident plan already polls.
+
+### 13.af.3 What the composed plan does not do
+
+The mode is still decode-shaped: `DSV41_MOE_SLOT` composes with the Hop B collector slot at `T = 1, TP8` with XFLAG off and
+profiling off, and projection slots are still refused with in-kernel Mega attention. PDL: the captured graph's edges convert
+5 per layer (200 of 351 in the 40-layer run: `attn -> wo_a -> wo_b -> mhc -> moe` and `mid -> collect`); the experts' own
+edges stay full barriers because `moe_stage_kernel` never calls `griddepcontrol.launch_dependents`.

@@ -465,7 +465,8 @@ def cluster_size(schedules: List[dict]) -> int:
     return cs
 
 
-def host_code(pk, schedules: List[dict], profile: bool = False, projection_slots=(), collect_slots=()) -> List[str]:
+def host_code(pk, schedules: List[dict], profile: bool = False, projection_slots=(), collect_slots=(),
+              moe_mid=None) -> List[str]:
     """HOST_CODE with every @NAME@ replaced: the slot args (StaticMegakernel.host_slot_args, e.g. {"buf.0": "out router_logits
     401408 255 1"}), the number of GPUs and of SMs (lists)."""
     args = pk.host_slot_args()
@@ -475,11 +476,23 @@ def host_code(pk, schedules: List[dict], profile: bool = False, projection_slots
     mega = mega_attention_node(schedules[0]["nodes"])
     moe_stage = moe_stage_node(schedules[0]["nodes"]) if getattr(pk, "moe_stage_slot", False) else None
     collect = bool(collect_slots)
-    resume_slots = projection_slots or collect_slots[1:]
+    # (MoE stage + collector slot) the collector is chained after the experts' launch and the mid stage's, not launched
+    # from the resume slot list: the layer is cut three times.
+    compose = bool(moe_stage and collect)
+    resume_slots = () if compose else (projection_slots or collect_slots[1:])
     stage_launch = ""
     if mega:
         stage_launch = ("launch_mega_attention(s.stream, static_host::g_gpus[gpu].g);\n    " +
                         launch_code(cs).replace("layer_kernel", "layer_kernel_resume"))
+    elif compose:
+        if MAPS_PTR:
+            raise ValueError("the dedicated MoE stage takes the maps by value (STATIC_MAPS_PTR off)")
+        post_name, _, post_lists, post_width, _ = collect_slots[1]
+        chain = ["launch_moe_stage(s.stream, static_host::g_gpus[gpu].maps, static_host::g_gpus[gpu].g);"]
+        if moe_mid:
+            chain.append(launch_code(post_width, name=moe_mid))
+        chain.append(launch_code(post_width, name=post_name, grid=len(post_lists)))
+        stage_launch = "\n    ".join(chain)
     elif moe_stage:
         if MAPS_PTR:
             raise ValueError("the dedicated MoE stage takes the maps by value (STATIC_MAPS_PTR off)")
@@ -527,9 +540,11 @@ def host_code(pk, schedules: List[dict], profile: bool = False, projection_slots
     fill = {
         "@LAUNCH@": launch_code(cs) + ("\n    " + stage_launch if stage_launch else ""),
         "@MEGA_CODE@": "\n".join(mega_stage_code(mega[1])) if mega
-                       else ("\n".join(moe_stage_code(moe_stage[1])) if moe_stage else ""),
+                       else ("\n".join(moe_stage_code(moe_stage[1], resume_name=moe_mid or "layer_kernel_resume"))
+                             if moe_stage else ""),
         "@MEGA_SETUP@": "setup_mega_attention();" if mega
-                        else ("setup_moe_stage();" if moe_stage else "\n  ".join(slot_setup)),
+                        else ("\n  ".join(["setup_moe_stage();"] + slot_setup) if moe_stage
+                              else "\n  ".join(slot_setup)),
         "@MEGA_CHECK@": ('if (pdl) return "staged Mega kernels require stream ordering (PDL off)";'
                          if mega or moe_stage or projection_slots or collect else ""),
         "@MEGA_STREAM@": stage_launch.replace("s.stream", "stream"),
@@ -606,14 +621,14 @@ static void launch_mega_attention(cudaStream_t stream, static_mk::G const &g) {{
 """]
 
 
-def moe_stage_code(node: dict) -> List[str]:
+def moe_stage_code(node: dict, resume_name: str = "layer_kernel_resume") -> List[str]:
     """The expert node as a kernel of its own: one CTA per plan entry (the node's grid is that upper bound), each running
     the entries of its own block of the plan order (tasks/swiglu_moe_experts.cuh moe_stage_kernel)."""
     entries = int(node["grid"][0])
     args = task_args(node)
     kernel = f"static_mk::moe_stage_kernel<{args}>"
     smem = f"static_mk::smem_moe_stage<{args}>()"
-    return [f"static auto const moe_experts = {kernel};",
+    lines = [f"static auto const moe_experts = {kernel};",
             f"static constexpr int MOE_STAGE_ENTRIES = {entries};",
             f"static constexpr int MOE_STAGE_SMEM = {smem};", """
 static void setup_moe_stage() {
@@ -636,6 +651,8 @@ static void launch_moe_stage(cudaStream_t stream, static_mk::Maps maps, static_m
   ST_CK(cudaLaunchKernelEx(&cfg, moe_experts, maps, g));
 }
 """]
+    # layer_kernel_resume is the second half of a two-way cut; a collector plan puts the mid stage there instead
+    return [line.replace("layer_kernel_resume", resume_name) for line in lines]
 
 
 def mega_projection_slots(pk, schedules):
@@ -730,9 +747,11 @@ def generate_code(pk, schedules: List[dict], profile: bool = False) -> str:
     slots = mega_projection_slots(pk, schedules)
     collect_slots = downstream_collect_slots(pk, schedules)
     moe_stage = moe_stage_node(nodes) if getattr(pk, "moe_stage_slot", False) else None
+    moe_mid = None   # (MoE stage on a collector plan) the producer's nodes past the experts, a launch of their own
     if moe_stage:
-        if mega or slots or collect_slots or profile:
-            raise ValueError("the dedicated MoE stage requires a plan with no other staged kernel and profiling off")
+        if mega or slots or profile:
+            raise ValueError("the dedicated MoE stage requires a plan with no in-kernel Mega attention, no projection"
+                             " slots and profiling off")
         idx = moe_stage[0]
         for schedule in schedules:
             tasks = schedule["all_tasks"]
@@ -741,12 +760,35 @@ def generate_code(pk, schedules: List[dict], profile: bool = False) -> str:
                 if any(((tasks[d]["node"] > idx) - (tasks[d]["node"] < idx)) > side
                        for d in task["deps"]):
                     raise ValueError("MoE stage launch cut crosses a reverse dependency")
-        pre = {k: n for k, n in nodes.items() if int(k) < idx}
-        post = {k: n for k, n in nodes.items() if int(k) > idx}
-        lines += smem_code({**pre, **post})
-        lines += task_tables(schedules)
-        lines += kernel_code(pre, stage_filter=idx)
-        lines += kernel_code(post, name="layer_kernel_resume", resume=True, stage_filter=idx)
+        if collect_slots:
+            # Three cuts on one plan: the producer up to the experts, the experts on their own grid, the producer's nodes
+            # past them, then the collector. One shared-memory layout (the union's maximum: every task type sizes its own)
+            # serves all four launches, and each keeps the producer's CTA lists, cluster width and order -- stream order is
+            # the only barrier across a cut, which is why these plans run with PDL off.
+            pre_name, cut_pre, _, width, _ = collect_slots[0]
+            post_name, post, _, post_width, _ = collect_slots[1]
+            if width != post_width:
+                raise ValueError(f"the collector's CTA groups ({post_width}) differ from the producer's ({width})")
+            pre = {k: n for k, n in cut_pre.items() if int(k) < idx}
+            mid = {k: n for k, n in cut_pre.items() if int(k) > idx}
+            if not pre:
+                raise ValueError("MoE stage: no node before the experts to produce its inputs")
+            moe_mid = f"{pre_name}_mid" if mid else None
+            # every launch takes the one merged size, so the collector's attribute and launch use it too
+            collect_slots = tuple((nm, nd, ls, w, "STATIC_SMEM_BYTES") for nm, nd, ls, w, _ in collect_slots)
+            lines += smem_code({**pre, **mid, **post})
+            lines += task_tables(schedules)
+            lines += kernel_code(pre, name=pre_name, slot_pdl=True)
+            if mid:
+                lines += kernel_code(mid, name=moe_mid, resume=True, slot_pdl=True)
+            lines += kernel_code(post, name=post_name, resume=True, slot_pdl=True)
+        else:
+            pre = {k: n for k, n in nodes.items() if int(k) < idx}
+            post = {k: n for k, n in nodes.items() if int(k) > idx}
+            lines += smem_code({**pre, **post})
+            lines += task_tables(schedules)
+            lines += kernel_code(pre, stage_filter=idx)
+            lines += kernel_code(post, name="layer_kernel_resume", resume=True, stage_filter=idx)
     elif collect_slots:
         if mega or slots or profile:
             raise ValueError("collector slots require an unstaged, non-profiled producer plan")
@@ -790,7 +832,7 @@ def generate_code(pk, schedules: List[dict], profile: bool = False) -> str:
         lines += task_tables(schedules)
         lines += kernel_code(nodes, profile, name=getattr(pk, "static_kernel_name", "layer_kernel"),
                              slot_pdl=getattr(pk, "static_kernel_signal_dependents", False))
-    lines += host_code(pk, schedules, profile, projection_slots=slots, collect_slots=collect_slots)
+    lines += host_code(pk, schedules, profile, projection_slots=slots, collect_slots=collect_slots, moe_mid=moe_mid)
     return "\n".join(lines)
 
 
