@@ -3222,8 +3222,10 @@ if a.spans:
                 _d = (_st[:, _lay["stamp_end"]] - _s0) / 1e3
                 _d = _d[_d > 0]
                 if _d.size:
+                    _top = _np.argsort(_d)[-5:][::-1]
                     print(f"[span] {_tag} per-SM end: n {_d.size} min {_d.min():.1f} p50 {_np.median(_d):.1f} "
-                          f"p90 {_np.percentile(_d, 90):.1f} max {_d.max():.1f} us", flush=True)
+                          f"p90 {_np.percentile(_d, 90):.1f} max {_d.max():.1f} us | slowest lists "
+                          + " ".join(f"{int(i)}:{_d[i]:.1f}" for i in _top), flush=True)
             except Exception as _e:
                 print(f"[span] {_tag} per-SM end unavailable ({_e})", flush=True)
         print(f"[span] attention total {attn_sum:.1f} us ({100 * attn_sum / med:.0f}% of the step), "

@@ -9678,3 +9678,46 @@ What the first 2x attempt has to change, in order:
   `staged_rotated` wo_a special case `(GPUS, K, N) == (8, 4096, 1024)`, whose grid is fixed at y = 8 (pieces = 4) rather
   than being derived from RING_STAGES like the general polled path.
 - MoE needs >= 2 tasks per SM before occupancy can be spent on it.
+
+
+### 13.al The attention slot's 24 idle SMs cannot be used, and its 19% tail is a 3/4/5 task count
+
+The plan the run uses (`attn0_t1/schedules/schedule_gpu0.json`) against the per-SM finish times:
+
+```
+lists: 144, tasks: 511, non-empty: 120
+empty lists: 24 -> [120 .. 143]
+list sizes: {3: 21, 4: 47, 5: 52}
+tasks per node: gemm_fp8_tile 400, gemm_tile 96, hc_post_combine 8, act_quant 2,
+                sparse_attn 2, q_norm 1, kv_post 1, hc_coef 1
+```
+
+The kernel launches `NSM = 144` CTAs and 24 of them find an empty list and return -- the `min 0.7 us` in every per-SM dump.
+The obvious reading, that 511 tasks over 144 lists (3.55 each) beats 120 (4.26), is **wrong, and the measurement says so**:
+
+```
+SMS=4 (the delivered plan)  attention total 95.1 us   p50 38.9  p90 39.7  max 47.4
+SMS=0 (all 144 SMs)         attention total 94.1 us   p50 39.6  p90 39.8  max 47.3
+```
+
+1% between the two, not the 17% the task count suggests. `SMS=0` does not widen the plan either -- its schedules are still
+120 non-empty -- because `hand_plan` confines every clustered node to `cluster_sms = min(sms, 120)`, and **504 of the 511
+tasks are clustered** (400 `gemm_fp8_tile` + 96 `gemm_tile` + 8 `hc_post_combine`). The only unclustered tasks are
+`act_quant` x2, `q_norm`, `kv_post` and `hc_coef`: five tasks. So lists 120..143 have nothing that may legally run on them.
+The 120 is not a tuning choice, it is the hardware's 15 resident clusters of 8 (`mega_slot_wo_b: needs 18 resident
+clusters, got 15`).
+
+What the span's tail actually is: a task count. 511 tasks over 120 lists is 4.26, so the lists carry 3, 4 or 5 tasks, and
+the span is whichever list holds 5. `hc_post_combine`'s 8 tasks land on a cluster-aligned base and are the ones that turn
+8 four-task lists into five-task lists (lists 32..36 read
+`gemm_fp8_tile, gemm_tile, gemm_fp8_tile, gemm_fp8_tile, hc_post_combine` at 47.3 us against a 4-task list's 35.6).
+Moving those 8 does not help: it removes eight 5s and creates eight 5s elsewhere.
+
+Getting every list to 4 needs 480 clustered tasks in 120 lists and there are 504, so the 5 is structural at this width.
+Removing it means either a smaller cluster contract for the projection nodes (so their work may sit on lists 120..143) or
+fewer tasks per node. Both change what a task computes or which cluster it joins; neither is a placement knob.
+
+`_balance` (13.ak, `dsv41_static_layer.py`) is still the right tool for the *other* half of the problem -- it is cost-aware
+and would move `hc_post_combine` to a 3-task list only if that lowered the global maximum, which by the count above it
+cannot. It is worth running for the MoE slot, whose plan is separate (148 lists over 148 SMs, `moe0 max 42.1` against
+`p90 35.0`) and whose tasks are not all clustered.
