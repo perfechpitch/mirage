@@ -9580,17 +9580,49 @@ Its traffic is 5 x (8 heads x 640 keys x 576 B) = 2.95 MB a layer, i.e. **64 GB/
 does on a streaming copy, and far below HBM. It is not bandwidth bound; it is one serial chain of 128-key blocks inside
 five CTAs, 8 warps each.
 
-### 13.aj.3 The head axis cannot be used: it flips V4_TILE, and the gate says so
+### 13.aj.3 The head axis cannot be used, and not for the reason I first wrote down
 
-`SA_HEAD_TASK` (`HL = min(H, 16, SA_HEAD_TASK)`) is the one parallel axis a head has that is *independent* — a head's S,
-softmax and P V are its own, so splitting heads cannot change a head's bits. The header is written for it (output and `o_q`
-writes index `g * HL + r`; the split factors live in the 16-row tile at `s2 * SA_HPT + r`, i.e. per head). Two Python
-conditions and one `static_assert` did gate it to `HL == 8`; relaxing those three is enough to make it compile and run.
+`SA_HEAD_TASK` (`HL = min(H, 16, SA_HEAD_TASK)`) is the one parallel axis of a head that is independent — a head's S,
+softmax and P V are its own — and the header says so in as many words: "a smaller task covers the same bits for the heads it
+keeps". Three gates keep it at `HL == 8`: the compressed split-local-softmax condition, the window-split condition, and
+the `SELF::y == 1` term of the split grid's `static_assert`. Relaxing the three compiles and runs.
 
-It does not hold the bits. With `-DSA_HEAD_TASK=4` (2 head groups x 5 splits = 10 CTAs): **exact 344/8729**, logits
-`18b3e784...`. The cause is `V4_TILE = V4 && SA_HL<H> == 8 && !BF16K`: below 8 heads a task, the swap-AB PV tile path is
-compiled out and the fallback's rounding differs. The reduction order and the tile path both have to be the reference's,
-so the head axis is closed under this gate. Reverted.
+It is not bit-identical. With `-DSA_HEAD_TASK=4`: **exact 344/8729**, logits `18b3e784...`, relative RMS at the logits
+**5.3e-2**. That is three orders of magnitude above an ulp, so the first explanation I committed — that the head axis only
+flips `V4_TILE` and loses the swap-AB tile's rounding — was wrong, and it was wrong twice over:
 
-That is the third structural cap to sit next to the two in 13.ai.7, and the first one that binds *arithmetic* rather than
-scheduling: attention cannot be widened without changing bits, at any list count.
+- It was true that `V4_TILE = V4 && SA_HL<H> == 8 && !BF16K`, and that `sa_v4_swapab_tile` additionally hardcoded the head
+  count in two places (`row < 8` when staging q from the 16-row tile, `h < 8` when reading S back), so at `HL = 4` it read
+  the *next* head group's q. Making the function `template <int HL>` and dropping the `SA_HL<H> == 8` term is a correct
+  change — an MMA's output rows are independent and a zeroed q row contributes exactly 0 — and it moves the answer
+  (logits `8ba54674...`, relative RMS 5.3e-2 -> 4.4e-2).
+- It was not the cause. 4.4e-2 is still nothing like rounding.
+
+The per-tensor measurement says where it really is. Against the reference dump, **layer 0 is byte-identical** —
+`attn00_buf_o_q`, `streams_out` and `x_out` have zero differing elements — while **every compressed layer's `o_q` differs
+in 3995 of its 4096 bytes**, at `max|d| = 0.17` against `rms|a| = 0.14`, i.e. the size of the signal itself.
+
+Layer 0 is the one layer with no compressor (`NC = 0`, `NS = 2`, the window split), and that branch sizes its block space
+`NB = NBL = HL*D/128`. Every compressed layer takes the `LOCAL_SOFTMAX` split instead, where
+`NB = (WINDOW64 || COMPRESSED64 || COMPACT_PARTIALS) ? NBL : SA_HPT*D/128` evaluates to `SA_HPT*D/128 = 64`, covering all
+16 tile rows when the task owns `HL`. The partials, the block-sum table and the share boundary are all laid out from `NB`,
+so at `HL = 4` the reduction works on rows that belong to the other head group, and each group reduces stale data from the
+other's share. The head axis is therefore closed under this gate by a genuine bug in the compressed split, not by a
+rounding choice — and closing it would mean re-deriving that reduction, which is not a knob.
+
+The ceiling is what decides whether to attempt it: attention spends ~46 us of a 109 us layer, the compressed layers are 39
+of 40, and halving their attention (10 CTAs instead of 5) is ~26% of that half, about **11% of the layer**, i.e. 4.45 ms ->
+~3.96 ms. That is real but it is not the path to 2 ms, and it costs a rewrite of the split reduction. Recorded as closed.
+
+### 13.aj.4 Correction: what the 144-list plan does and does not buy
+
+`mega_slot_attn`'s dispatch table is nodes 3, 7, 9, 13, 19, 23, 27, 38, 42 — everything except `wo_a` (30), `wo_b` (34) and
+`hc_post_combine` (46). Its `blockIdx` *is* the list index, so the attention-side launch does not run five tasks; it runs
+every one of the 509 attention-side tasks, `sparse_attn` (node 27, 5 of them) included. Widening the plan from 120 to 144
+therefore spreads those 509 tasks over 144 SM-resident CTAs instead of 120, which is the intended 1.2x on the GEMM side —
+it buys nothing for attention itself, whose 5 CTAs co-reside on the first five lists at either width.
+
+The 8729/8729 gate for the 144 plan is measured. Its speed against the 120 plan is **not**: the box has been saturated by
+a co-tenant (all 8 GPUs at 100%, uncontended step 4.42 ms against 5.5-11.5 ms under load) for the whole window in which
+this was built, and a paired run needs both arms inside one idle window. That measurement is the open item here, and until
+it exists the 144 plan is a correctness-verified change of unverified worth.
