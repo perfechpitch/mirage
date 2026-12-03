@@ -9974,3 +9974,61 @@ spends 61.6. Reaching 50 needs the attention slot at ~20 us against Mega's 19.97
 once. That is the shape of the remaining work, and it is why aligning configuration (13.am) could not
 have closed it: configuration moved MoE from 1.21x to 1.17x and left the 2.65x/4.24x attention rows
 untouched.
+
+### 13.am.8 The index layers are the sharpest single item, and the SM-time floor says what 2 ms needs
+
+13.am.7 split the attention slot by layer kind and put the index layers at 97.1 us against a 53.0 us
+base. This is what the added work is, read from the two layers' own schedules:
+
+| node | base (attn19) | index (attn20) | delta |
+|---|---:|---:|---:|
+| `gemm_fp8_tile` | 400 | 432 | +32 |
+| `gemm_tile` | 96 | 117 | +21 |
+| `indexer_score` | -- | **63** | +63 |
+| `compressor`, `ckv_post`, `index_k_post`, `indexer_q`, `indexer_topk` | -- | 1 each | +5 |
+| `sparse_attn` | 5 | 5 | 0 |
+| tasks total | 514 | 635 | +121 |
+
+So the index layer adds 121 tasks over 120 lists -- but the span moves by +44 us, not by one task's
+width. The schedule is why: `sparse_attn` is 5 tasks in both layers (13.aj.2), so the layer's critical
+path is not the 115 lists that run GEMM tiles, it is the chain that ends in those 5 CTAs. An index
+layer puts the indexer's own work in front of it -- `compressor` and the K posts, then
+`indexer_score` across 63 tasks, then the single `indexer_topk` that is a barrier over all 63, then
+`sparse_attn`. The base layers do not have that prefix.
+
+Mega's own numbers put the same transition at **+2.9 us**: `attn_half` reads `kind=reuse` 19.97 and
+`kind=index` 22.87, and its docstring says the index case is "the sparse indices arrive from a side
+stream after wq_b (a full graph edge, as the indexer's top-k joins an index layer, not before the
+step)". That is the structural difference: Mega's index work is a slot that overlaps the projection
+chain, and the indexer's arrival is absorbed by a graph edge. Here the prefix is on the critical path.
+
+The item is worth **8 layers x 44 us = 352 us a step, 8.2 %** of the 4305.2 us.
+
+### 13.am.8.1 What the SM-time floor says about 2 ms, which is the larger point
+
+The spans convert to SM-time directly, because a launch's span times the number of lists it occupies is
+the SM-time it consumed:
+
+```
+attention  61.5 us/layer x 120 lists = 7385 SM-us
+MoE        32.7 us/layer x 148 lists = 4843 SM-us
+                                      ------
+                                      12228 SM-us/layer
+```
+
+Two consequences, and the second is the one that matters for the target:
+
+1. **Packed into all 148 SMs with zero tail and zero gap, this work is 82.6 us a layer.** The measured
+   kernel sum is 94.3 us (3770.6/40) and the step is 107.6 us (4305.2/40), so 12.4 % is the imbalance
+   and boundary cost the packing would remove -- which is exactly the host-gap number 13.am.7 reports,
+   and it means the two independent readings agree.
+2. **2 ms is 50 us a layer, i.e. 7400 SM-us over 148 SMs. Current work is 12228, so the target needs
+   the work volume cut by 39 %, not redistributed.**
+
+That is the same conclusion 12.62.59 reached from the older `opt_b39_tt` task table by a different
+route ("即使把负载做到完美均衡、零尾巴、零启动间隙，当前这份工作量也只能到 71.1 us/层 = 2.84 ms"),
+and it holds at the current configuration with a higher floor because attention now runs on 120 lists
+rather than 148. Aligning configuration and removing boundaries cannot reach 50 us a layer; they are
+worth ~13 % between them. The 39 % has to come out of the work, and the two rows that hold it are
+`gemm_fp8_tile`/`gemm_tile` (the projection tiles, 2.65x Mega on base layers) and the 5-CTA
+`sparse_attn` chain (13.aj.2), which is also why the index prefix costs 44 us instead of Mega's 2.9.
