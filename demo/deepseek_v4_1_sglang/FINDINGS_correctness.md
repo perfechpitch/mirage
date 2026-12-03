@@ -9338,3 +9338,32 @@ comes from a **paired round**: both arms run back to back inside one window, the
 the **fastest** of 17 reps -- the only statistic of a contended run that estimates the uncontended step. A round is reported
 with its base's own min, so a dirty window is visible instead of averaged in (one base min of 5455 us is what marks the
 `xlayer` round of 0.998 as load, not as a result). `e2e_decode.py` now prints that min next to the median and p10-p90.
+
+### 13.ah.4 The best strict plan is 5 launches plus the cross-layer edge: 0.949-0.953, 8729/8729
+
+With the collector merged, the layer's tail is `mega_slot_moe` itself, so the programmatic edge into the next layer's
+attention has one fewer launch to cross. That combination measures **0.953, 0.953, 0.949** in three clean paired rounds
+(base min 4571-4596 us in all three) -- 4.8% faster than the shipped plan -- and its dumps are **8729/8729 byte-identical**
+with logits `21715f8b`, including the replay against a second launch of itself. So the whole cross-layer idea, which
+13.ag.2 had rejected at 25 ms, is worth about a point on top of the merge once measured properly.
+
+Two of the three plans therefore sit on a monotone line, which is the useful conclusion:
+
+| launches a layer | step / shipped | 8729-file gate |
+|---|---|---|
+| 6 (shipped) | 1.000 | exact |
+| 5 (+ merge) | 0.957-0.965 | exact |
+| 5 (+ merge + cross-layer edge) | **0.949-0.953** | **exact** |
+| 2 (+ attention side collapsed) | 0.887-0.893 | 242 dead-buffer ulps |
+
+### 13.ah.5 Which cut moves `routed_rows`, and which does not
+
+`hopb0` (projection slots on, collector merged) is exact; the 2-launch plan (projection slots off, collector merged) is the
+one with the 242 ulp files. The two differ only in `DSV41_MEGA_PROJECTION_SLOTS`, so **collapsing the attention side is what
+reorders the experts' cross-rank accumulation** -- the merge alone leaves every byte alone. That also closes the obvious
+middle option: a 3-launch plan (attention side collapsed, collector kept as its own launch) is refused by the chain
+(`Hop B slots require Mega projection slots`), and if it were wired it would carry the same 242 files, because `PROJ=0` is
+the switch that moves them.
+
+So the frontier is exactly two points, and the choice between them is a choice about the gate, not about the machine:
+4.8% with every byte identical, or 11% with one intermediate buffer's last bit relaxed.
