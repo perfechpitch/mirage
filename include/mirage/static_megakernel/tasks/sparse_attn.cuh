@@ -180,6 +180,7 @@ __device__ __forceinline__ void sa_v4_swapab_tile(
     mbar_init(mb, 1);
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
   }
+#ifndef SA_TIME_NOLOAD
   for (int i = tid; i < 128 * 32; i += 256) {
     int const row = i / 32, c = (i % 32) * 16;
     int const id = row >= lo && row < hi ? rows[window ? 127 - row : row] : -1;
@@ -190,6 +191,7 @@ __device__ __forceinline__ void sa_v4_swapab_tile(
     *reinterpret_cast<uint4 *>(kbuf + sa_v4_tile_offset(128, row, c + 8)) =
         *reinterpret_cast<uint4 const *>(v + 8);
   }
+#endif
   for (int i = tid; i < 16 * 64; i += 256) {
     int const row = i / 64, c = (i % 64) * 8;
     *reinterpret_cast<uint4 *>(qbuf + sa_v4_tile_offset(16, row, c)) = row < 8

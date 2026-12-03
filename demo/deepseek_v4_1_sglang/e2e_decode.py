@@ -2478,7 +2478,8 @@ elif not _fin(lg):
 if SA_MEGA_DSM or MEGA_PROJECTION_SLOTS:
     failures = [None] * WORLD
     dist.all_gather_object(failures, bad, group=GROUP)
-    if any(failures):
+    # Measurement builds (SA_TIME_*) compute on purpose-invalid data; the finiteness gate is off for them.
+    if any(failures) and os.environ.get("DSV41_E2E_ALLOW_NONFINITE", "0") != "1":
         raise RuntimeError(f"Mega decode output validation failed by TP rank: {failures}")
     if MEGA_PROJECTION_SLOTS:
         log(f"Mega projection slots: finite validation passed on all {WORLD} TP ranks")
@@ -3209,6 +3210,22 @@ if a.spans:
         print("[span] the 8 heaviest: " + "  ".join(f"{n} {v:.0f}" for v, n in top), flush=True)
         attn_sum = sum(v for n, v in zip(names, spans) if n.startswith("attn"))
         moe_sum = tot - attn_sum
+        # Per-SM spread: a launch's span is either one long list (imbalance: fixable by moving tasks) or every list
+        # finishing late (the work itself). Read the end stamp of each SM, keep the ones that ran.
+        import numpy as _np
+        for _tag, _sk in (("attn0", attn[0].sk), ("moe0", moe[0].sk), ("attn1", attn[1].sk), ("moe1", moe[1].sk)):
+            try:
+                _h = Harness(_sk)
+                _lay = _h.layout
+                _st = _h._array(0, "stamps", _np.int64).reshape(_lay["num_sms"], _lay["num_stamps"])
+                _s0 = int(_h._array(0, "start_barrier", _np.int64)[0])
+                _d = (_st[:, _lay["stamp_end"]] - _s0) / 1e3
+                _d = _d[_d > 0]
+                if _d.size:
+                    print(f"[span] {_tag} per-SM end: n {_d.size} min {_d.min():.1f} p50 {_np.median(_d):.1f} "
+                          f"p90 {_np.percentile(_d, 90):.1f} max {_d.max():.1f} us", flush=True)
+            except Exception as _e:
+                print(f"[span] {_tag} per-SM end unavailable ({_e})", flush=True)
         print(f"[span] attention total {attn_sum:.1f} us ({100 * attn_sum / med:.0f}% of the step), "
               f"MoE total {moe_sum:.1f} us ({100 * moe_sum / med:.0f}%)", flush=True)
         os.makedirs(a.out, exist_ok=True)

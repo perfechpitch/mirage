@@ -9626,3 +9626,51 @@ The 8729/8729 gate for the 144 plan is measured. Its speed against the 120 plan 
 a co-tenant (all 8 GPUs at 100%, uncontended step 4.42 ms against 5.5-11.5 ms under load) for the whole window in which
 this was built, and a paired run needs both arms inside one idle window. That measurement is the open item here, and until
 it exists the 144 plan is a correctness-verified change of unverified worth.
+
+
+### 13.ak The layer is concurrency bound, not bandwidth bound, and that is the whole 2x question
+
+Four measurements, all on the 40-layer chain, decide where the remaining time can come from.
+
+**1. No SM finishes late because its list is long.** The stamps are per SM (`g.stamps[sm * NSTAMP + i]`), so a launch's
+end time can be read for every SM rather than only its maximum:
+
+```
+attn0 per-SM end: n 144  min 0.7  p50 38.4  p90 39.1  max 47.4 us
+moe0  per-SM end: n 148  min 10.6 p50 31.2  p90 35.7  max 42.8 us
+attn1 per-SM end: n 144  min 1.1  p50 39.1  p90 39.7  max 47.3 us
+moe1  per-SM end: n 148  min 10.1 p50 25.9  p90 27.9  max 32.4 us
+```
+
+p50 and p90 are the same number. The attention-side launch occupies all 144 lists for ~38 us; re-dealing the same tasks
+across the same lists cannot shorten it, and there is no 145th list to move work to. The tail between p90 and max (8 us on
+attn0) is the only imbalance, and it is 7% of the launch.
+
+**2. It is not the bytes.** The checkpoint is 510 GB. A decode step touches 6 of 384 routed experts per token, so the
+step's traffic is ~0.24 GB at T = 1 and up to ~4.7 GB at T = 8 (the shape these runs use). At the measured step that is
+0.22 - 1.07 TB/s against ~8 TB/s of HBM -- 3% to 13% of the roofline. Two ms would need 0.5 - 2.1 TB/s, which the memory
+system has.
+
+**3. So it is concurrency.** The generated kernels are `__launch_bounds__(256, 1)`: one CTA of 256 threads per SM, and for
+the MoE launch that CTA is *one task* (148 expert tasks on 148 lists). There is no second task to co-reside, so the
+occupancy lever that 2 CTAs/SM would give does not exist for MoE as the plan stands -- it would need the expert GEMMs
+split finer first, which is a re-tiling rather than a depth change.
+
+**4. The K staging is a sixth of attention, not half.** A paired arm with `-DSA_TIME_NOLOAD` (which guards exactly the V4
+QK tile's 128-row e4m3 -> bf16 staging loop and leaves the MMA, its wait and the tmem read-back in place) moved the
+attention slot from 53.5 to 42.5 us per normal layer. Normalised by the MoE span (untouched code, same window: 1392.4 vs
+1404.9 us total) that is 2471 -> 2037 us, i.e. **17.6%**. Deepening the prefetch is worth ~8 us a layer; it is not where
+the 2x is.
+
+**The decision this forces.** 110 us a layer with every SM busy at p50 = p90 means each stage must halve, and both ways to
+halve a stage -- a second CTA per SM, or finer tasks -- change how K is partitioned, i.e. the summation tree. Under a
+byte-identical gate that is not available. It is available under a relative gate, and the project's earlier target was
+logits within 0.5% (13.ab measured the reference's own launch-to-launch spread at 0.044 absolute). **The gate is therefore
+logits RMS <= 0.5% from here on**, and the byte-identical checks stay as a diagnostic for changes that should not move
+numbers at all (ring depth, list width, scheduling).
+
+What the first 2x attempt has to change, in order:
+- The `pieces = K/128/y` floor (13.aj.2): ring depth 2 needs pieces <= 2, and the node that sets the floor is the
+  `staged_rotated` wo_a special case `(GPUS, K, N) == (8, 4096, 1024)`, whose grid is fixed at y = 8 (pieces = 4) rather
+  than being derived from RING_STAGES like the general polled path.
+- MoE needs >= 2 tasks per SM before occupancy can be spent on it.

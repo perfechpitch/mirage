@@ -18,8 +18,8 @@ export DSV41_MEGA_GRAPH_SLOTS=1 DSV41_MEGA_PROJECTION_SLOTS=${PROJ:-1} DSV41_MEG
 export DSV41_MEGA_XLAYER_PDL=${XL:-1}
 export DSV41_MEGA_FUSE_CHAIN=0 DSV41_SA_MEGA_DSM=0 DSV41_SA_MEGA_NATIVE_KV=1
 export DSV41_MEGA_PARITY_WIP=1 DSV41_GRAPH_PDL=${GPDL:-1}
-export DSV41_STATIC_TPB=1 DSV41_E2E_EG_ASYNC=1 STATIC_RING_STAGES_T16=6
-export DSV41_STATIC_FLAGS="-DSTATIC_RING_STAGES_T16=6 ${EXTRA:-}"
+export DSV41_STATIC_TPB=1 DSV41_E2E_EG_ASYNC=1 STATIC_RING_STAGES_T16=${RING:-6}
+export DSV41_STATIC_FLAGS="-DSTATIC_RING_STAGES_T16=${RING:-6} ${EXTRA:-}"
 export DSV41_E2E_TEARDOWN_S=30 DSV41_HEAD_FP8=0 DSV41_MOE_XQ_Y=1
 # SMS: the SMs left out of the attention-side plan. 28 makes the plan 120 CTAs, the widest a cluster-8 slot fits in
 # the device's 15 resident clusters; 4 makes it 144, because the clustered slots are confined to the same 120 lists
@@ -35,7 +35,7 @@ if [ -n "${NODES:-}" ]; then export DSV41_E2E_DUMP_NODES="$NODES"; fi
 OUT=$(mktemp -d "$ROOT/runs/e2e40_${TAG:-a}.XXXXXX")
 printf 'e2e40%s: %s\n' "${TAG:-a}" "$OUT"
 timeout -k 30s 3000s "$VENV/torchrun" --nnodes=1 --nproc_per_node=8 --rdzv-backend=c10d --rdzv-endpoint=localhost:0 \
-  e2e_decode.py --checkpoint "$ROOT/models/DeepSeek-V4.1-Flash-1017" --row 0 --pos 31906 --layers ${LAYERS:-40} \
+  e2e_decode.py ${SPANS:+--spans} --checkpoint "$ROOT/models/DeepSeek-V4.1-Flash-1017" --row 0 --pos 31906 --layers ${LAYERS:-40} \
   --inputs-dir /tmp/dec_ref2 --reps ${REPS:-1} --warmup ${WARMUP:-0} --pdl 0 --flush-l2-mb 0 --out "$OUT" --dump "$OUT/dump" \
   > "$OUT/run.log" 2>&1
 printf 'rc=%d\n' $?
