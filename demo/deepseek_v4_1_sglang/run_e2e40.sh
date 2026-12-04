@@ -53,13 +53,27 @@ fi
 # 40 layers, position 31906: mean 3297.1 us against 3408.3 us with a per-step synchronize, on the same graph and the
 # same math (every x_out and the logits bit-identical). The steps still alternate 2910/3630, so the MEDIAN sits on one
 # of the two peaks; the mean is the rate. NOSYNC=0 restores the per-step synchronize.
-# EG_PN (DSV41_EG_PN=1, default since 13.ar.33): the Engram layers' pre-combine + RMSNorm is one launch
-# (engram_pre_norm.py) instead of the 14-17 launch torch chain `_apply_pre_into` builds. Those two boundaries carried
-# the step's only non-programmatic graph edges (34 of them, 13.ar.30) and cost ~52 us each; one kernel that does both
-# halves of the PDL handshake removes both the launches and the reason those edges had to stay synchronous. The logits
-# are unchanged bit for bit (sha256 57d70989706dc2ea, argmax 343, sum +342429.875000, absmax 23.375000). Measured 40
-# layers, position 31906: mean 3245.4 us against 3301.4 with the chain. DSV41_EG_PN=0 restores the chain.
-if [ "${EGPN:-1}" != "0" ]; then
+# NXINK (DSV41_EG_NX_INK=1, default since 13.ar.36): the Engram layers' pre-combine + RMSNorm is a task INSIDE the
+# MoE megakernel that produces R'' -- the one that already has streams_eg and h_pre in registers -- so the derivation
+# costs no launch at all and the graph is the two-launch chain with nothing between the kernels (80 nodes; with
+# RBIND below, 79 edges all programmatic, skip_mine=0). That is the invariant this chain is for: one attention launch
+# and one MoE launch a layer, and no other node in the graph.
+# The logits are unchanged bit for bit (sha256 57d70989706dc2ea, argmax 343, absmax 23.375000), and so is every
+# downstream buffer: of the 392 dump files a 2-layer run shares with the fused-kernel build, 384 are identical and the
+# 8 that differ are that Engram host's own x_out, which the fused-kernel build leaves at zero because the derivation
+# ran in its own kernel (13.ar.36). Measured 40 layers, position 31906, 20 reps, paired: 3241.9 us against 3245.3
+# (p10 2864.0 against 2875.3) -- a small win, not a large one, because at 40 layers the two launches this removes were
+# already overlapped (13.ar.33); what it buys outright is the invariant and four graph edges.
+# NXINK=0 falls back: EGPN=1 is the fused standalone kernel of 13.ar.32, EGPN=0 the 14-17 launch torch chain.
+if [ "${NXINK:-1}" != "0" ]; then
+  export DSV41_EG_NX_INK=1 DSV41_EG_PN=0
+  # RBIND (13.ar.34, default here): bind R'' where the MoE already wrote it instead of copying it into R_EG. With the
+  # derivation inside the MoE this removes the last thing in the graph that is not one of our two kernels: **79 edges,
+  # all 79 programmatic, skip_mine=0**, against 81 edges with 4 synchronous ones (the two memcpy nodes' in/out). The
+  # logits are unchanged bit for bit and the step is 3239.8 against 3241.9 us (p10 2859.1 against 2864.0), so it is
+  # promoted for the graph, not for the number. RBIND=0 restores the copy.
+  export DSV41_EG_RBIND=${RBIND:-1}
+elif [ "${EGPN:-1}" != "0" ]; then
   export DSV41_EG_PN=1
 else
   export DSV41_EG_PN=0

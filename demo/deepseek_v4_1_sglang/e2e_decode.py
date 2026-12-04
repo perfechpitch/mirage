@@ -952,8 +952,7 @@ if GATE_ON and EG_ON and NO_MOE_POST and os.environ.get("DSV41_E2E_EG_HOST_NOENG
         _flags = ["-DSTATIC_RESET_IN_KERNEL", "-DSTATIC_PDL_TRIGGER=%d" % int(bool(a.pdl))]
         if os.environ.get("DSV41_GATE_REARM", "0") != "0":
             _flags.append("-DSTATIC_REARM")
-        if _nx and "-DSTATIC_REARM" not in _flags:
-            _flags.append("-DSTATIC_REARM")
+        # (13.ar.36) _nx no longer forces -DSTATIC_REARM: the NX block carries its own token-wide counter now.
         _gsk, _gbufs, _ginfo = _gd.build([_gw], os.path.join(a.out, f"gate{_L}_rank{RANK}"), extra_flags=_flags,
                                          device=dev.index, num_gpus=WORLD, rank=RANK, exchange_pool=pool, nx=_nx)
         GATE_K[_L] = (_gsk, _gw)

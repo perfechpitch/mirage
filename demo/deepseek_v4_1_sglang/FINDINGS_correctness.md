@@ -11560,3 +11560,67 @@ not hidden, so the removable part was never there.
 
 The flag stays, off by default (`EG_NX_INK=0`). What it is missing is not wiring but a kv gather that stays in the MoE
 -- an NX block whose assertion accepts the `allreduce_send` producer, so the attention does not gather at all.
+
+#### 13.ar.36 The derivation on the MoE's own kv: bit-identical, and the graph is now just the two kernels
+
+13.ar.35 ended on the next thing to build: an NX block whose assertion accepts the `allreduce_send` producer, so the
+attention does not gather kv at all. The `static_assert(TEN && REARM)` turned out not to be a requirement of the
+arithmetic. The NX block reads `output` -- the R'' this same kernel has just stored -- so what it needs from the launch
+is narrower than tensor-kv: every HC task of token t finished *storing* before task (0, t) reads all HC rows of it back.
+`engram_gate.cuh` already had that barrier. It lived inside `if constexpr (TEN) { if (REARM && real) { ... } }`, where
+it was also the barrier for the **value re-arm** -- in the tensor-kv build all HC tasks read the whole value region, so
+only a token-wide count can re-arm it. One counter, two jobs, and each path inherited the other's conditions. The NX
+block inherited both.
+
+The change is a hoist:
+
+- `constexpr bool NX_SYNC = NX || (TEN && REARM);` at block level, immediately after the R'' stores;
+- the release/acquire are unchanged -- `cnt_add(vcnt, 1)` in every task of the token, `cnt_wait(vcnt, HC)` in task 0 --
+  followed by the one `__syncthreads()`;
+- the value re-arm keeps its own `TEN`/`REARM` guard and stops owning the counter;
+- `vcnt` is computed for `NX || (TEN && REARM)` instead of only for `TEN`.
+
+`engram_gate_layer` drops `ten` from the `x` assertion and makes `nx = x is not None` -- not `ten` -- decide
+`counters=T` and `concurrent_along_axis=0`, since the barrier is only sound when a token's HC tasks are co-scheduled.
+The exchange-region build pads params 4/5 and buffer slot 3 so NX stays at params 6/7 and slots 4/5/6, where the kernel
+reads them.
+
+`-DSTATIC_REARM` comes back out of the MoE build. 13.ar.35 had added it because NX required REARM, and `config.cuh`
+documents REARM as unsafe for any buffer with more than one reader -- the MoE's mHC/hc and its exchange region have
+several. The NX path now runs on the validated default reset: `kernel_begin` once per launch, before the start barrier.
+
+**Numerics: exact, both at the buffer and at the logits.** A 2-layer run shares 392 dump files with the fused-kernel
+build of 13.ar.32; **384 are bit-identical** and the 8 that differ are that Engram host's own `x_out` (`moe00_x_out`,
+`_r1`..`_r7`), which the fused-kernel build leaves at zero because there the derivation ran in its own kernel and wrote
+a separate buffer. Everything downstream of it -- all 8 ranks' attention-1 and MoE-1 buffers -- is identical, which is
+what makes the derivation exact rather than merely close. At 40 layers the logits are unchanged bit for bit: sha256
+**57d70989706dc2ea**, argmax **343**, absmax **23.375000** (`runs/e2e40_nx36def.cPmcXS`).
+
+**The graph: the invariant, with nothing left between the kernels.** EGPN=1 was 82 nodes and 85 edges with
+`skip_mine=8`; the in-kernel derivation alone is 80 nodes, 81 edges, `skip_mine=4` (the two R'' memcpy nodes' in/out);
+with `DSV41_EG_RBIND=1` (13.ar.34) binding R'' where the MoE wrote it, it is **80 nodes, 79 edges, `skip_mine=0
+skip_prog=79`** -- a chain of the two megakernels a layer and no other node in the graph
+(`runs/e2e40_nx36fin.K2kG5e`). 79 edges for 80 nodes is the whole chain, all of it programmatic.
+
+**What it is worth: a few microseconds, and the invariant.** Paired on one node, 40 layers, position 31906, 20 reps:
+
+| build | mean | p10 | nodes | edges | non-programmatic |
+| --- | --- | --- | --- | --- | --- |
+| EGPN=1 (13.ar.32) | 3245.3 | 2875.3 | 82 | 85 | 8 |
+| NX, RBIND=0 | 3241.9 | 2864.0 | 80 | 81 | 4 |
+| NX, RBIND=1 | **3239.8** | **2859.1** | 80 | **79** | **0** |
+
+A second sample at 5 reps: 3216.0 against 3209.3 (`runs/e2e40_base5.dpanFO`, `runs/e2e40_nx40b.WErE1j`), and the
+promoted default lands at 3206.7 (`runs/e2e40_nx36fin.K2kG5e`).
+
+So removing two launches buys 3-11 us at 40 layers, not the ~58 that 13.ar.33's per-boundary figure suggested, and
+13.ar.33 already said why: at 40 layers those launches were largely overlapped, and the two boundaries' 42 us is mostly
+the wait for the store the next kernel reads, which an in-kernel task also has to pay (it is now a counter wait inside
+the MoE instead of an edge between launches). The reason to take the change is not the microseconds. It is that the
+chain's stated shape -- one attention launch and one MoE launch a layer -- is now what the graph *is*, with no kernel
+between them and no synchronous edge anywhere, and it closes 13.ar.30's 34 non-programmatic edges by construction
+rather than by making them cheaper.
+
+Promoted to default (`NXINK=1`, which sets `DSV41_EG_NX_INK=1` and `DSV41_EG_RBIND=1`; `NXINK=0` falls back to
+`EGPN=1`, the standalone fused kernel, which is still the cheaper thing to reach for if the MoE build cannot host the
+task). `DSV41_EG_NX_INK=0 EGPN=0` restores the 14-17 launch torch chain.

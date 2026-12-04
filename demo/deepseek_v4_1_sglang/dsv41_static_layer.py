@@ -1052,11 +1052,10 @@ class StaticMoE(MhcMixin):
         if os.environ.get("DSV41_STATIC_SERVING", "1") != "0":
             flags.insert(0, "-DSTATIC_RESET_IN_KERNEL")
             tpb_flag(flags, tp, pdl, "the MoE build")
-        if engram and os.environ.get("DSV41_EG_NX_INK", "0") != "0":
-            # (13.ar.35) the NX block re-arms the kv key region per column group, so it needs the serving build's
-            # re-arm (engram_gate.cuh: static_assert(TEN && REARM) on the NX path). The standalone gate sets this from
-            # DSV41_GATE_REARM; in the kernel it is this layer's own flag.
-            flags.append("-DSTATIC_REARM")
+        # (13.ar.36) DSV41_EG_NX_INK used to add -DSTATIC_REARM here, because the NX block sat inside the serving
+        # build's value re-arm and shared its counter. The counter is now its own (engram_gate.cuh: NX_SYNC), so the
+        # kernel keeps the validated default reset -- REARM is documented as unsafe for buffers with several readers
+        # (config.cuh), and the MoE's mHC/hc and exchange have several.
         if engram or head:   # the gate / the head's GEMM waits on the post's counter: a release (tasks/engram_gate.cuh)
             fast = "-DHCP_FAST_END" in flags
             flags = [f for f in flags if f != "-DHCP_FAST_END"]

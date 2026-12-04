@@ -2471,15 +2471,25 @@ class StaticMegakernel(PersistentKernel):
                              "its tasks (or from a graph input, the external-streams mode)")
         GPUS, W = self.num_gpus, kv.dim(1)
         T, HC, H = self._tokens(kv.dim(0) // (GPUS if ten else 1)), weight.dim(0), weight.dim(1)
-        assert x is None or (ten and pre is not None and gamma is not None), "the next input: kv a tensor, pre and gamma"
+        # (13.ar.36) NX no longer needs kv as a graph tensor: with kv in the exchange region the block reads R''
+        # from this kernel's own `output`, and the token-wide barrier is this node's counter (counters= and
+        # concurrent_along_axis below), not the tensor-kv path's. It still needs pre and gamma.
+        nx = x is not None
+        assert not nx or (pre is not None and gamma is not None), "the next input needs pre and gamma"
         assert streams.dim(1) == HC * H and output.dim(1) == HC * H and (HC + 1) * H == GPUS * W and H % 8 == 0
         self._dtypes("engram_gate_layer", kv=(kv, bfloat16), streams=(streams, bfloat16), weight=(weight, float32),
                      output=(output, bfloat16))
-        params = [H, HC, float_bits(eps), float_bits(clamp)] + ([1, W] if ten else []) + \
-            ([1, float_bits(norm_eps)] if x is not None else [])
+        # params 6/7 are the NX (flag, norm_eps) pair whichever builder ran, so the exchange-region build pads 4/5
+        # with zeros where the tensor-kv build keeps (flag, W).
+        params = [H, HC, float_bits(eps), float_bits(clamp)] + \
+            ([1, W] if ten else ([0, 0] if nx else [])) + \
+            ([1, float_bits(norm_eps)] if nx else [])
+        # slot 3 is kv's pointer in the tensor-kv build; the exchange-region build addresses kv by its inline
+        # offset instead, so it repeats `output` there only to keep the NX slots (4/5/6) where engram_gate.cuh
+        # reads them.
         slots = [self._tensor_slot(streams), self._tensor_slot(weight), self._tensor_slot(output)] + \
-            ([self._tensor_slot(kv)] if ten else []) + \
-            ([self._tensor_slot(pre), self._tensor_slot(gamma), self._tensor_slot(x)] if x is not None else [])
+            ([self._tensor_slot(kv)] if ten else ([self._tensor_slot(output)] if nx else [])) + \
+            ([self._tensor_slot(pre), self._tensor_slot(gamma), self._tensor_slot(x)] if nx else [])
         if gen is not None:   # (FINDINGS 12.59.6) the 3-generation kv: the reader's generation, read on the device
             assert ten, "engram_gate_layer: gen needs tensor-kv (TEN)"
             self._dtypes("engram_gate_layer", gen=(gen, int32))
@@ -2494,7 +2504,9 @@ class StaticMegakernel(PersistentKernel):
         self._add_node("engram_gate", (HC, T, 1), block_dim, [kv, streams, weight, output],
                        [(-1, -1, -1), (-1, -1, -1), (-1, -1, -1), (1, 0, -1)],
                        params, buf_slots=slots,
-                       counters=T if ten else 0, concurrent_along_axis=0 if ten else None,   # (ten: a token's HC tasks at once)
+                       # (13.ar.36) the NX block needs a token's HC tasks at once whichever kv producer fed them, so
+                       # the counters and the concurrency come with nx, not with ten.
+                       counters=T if (ten or nx) else 0, concurrent_along_axis=0 if (ten or nx) else None,
                        dry=True)   # its first task on an SM runs once dry (its code warm by the real pass)
 
     def engram_rows_layer(

@@ -201,105 +201,112 @@ __device__ __forceinline__ void
         }
       }
     }
-    if constexpr (TEN) { // the value: re-armed by task (0, t) after all HC
-      __syncthreads();   // (every thread's value loads have landed)
-      if (REARM && real) {
+    __syncthreads(); // (every thread's value loads and R'' stores have landed)
+    // (13.ar.36) ONE token-wide barrier, and one counter: the value's re-arm (TEN, serving build) and the R''
+    // the NX block reads both need all HC tasks of token t done reading AND done storing, so they share it. It is
+    // not inside `if constexpr (TEN)` because the NX block needs it on the exchange-region kv path too, and not
+    // inside `REARM` because it is about `out`, not about kv.
+    constexpr bool NX_SYNC = NX || (TEN && REARM);
+    if constexpr (NX_SYNC) {
+      if (real) {
         if (v == 0) {
-          cnt_add(vcnt, 1); // release: this task's value reads
+          cnt_add(vcnt, 1); // release: this task's kv reads and its R'' store
           if (i == 0) {
-            cnt_wait(vcnt, HC); // acquire: all HC tasks of token t read it
+            cnt_wait(vcnt, HC); // acquire: all HC tasks of token t
           }
         }
         __syncthreads();
-        if (i == 0) {
-#pragma unroll 1
-          for (int c8 = v; c8 < V; c8 += 256) {
-            // (FINDINGS 12.59.9) generation `set`, the one the value was READ from (line 110/134), NOT 0: re-arming 0
-            // left the generation this launch actually consumed dirty, so the census showed the key region fully
-            // re-armed (line 200 does use `set`) and the value region still holding data.
-            rearm16(at(set, HC * H + 8 * c8));
-          }
-        }
       }
-      if constexpr (NX) { // the next input (every HC task of token t stored
-                          // R'': the counter above, then the barrier)
-        static_assert(TEN && REARM, "engram_gate NX: kv a tensor, a serving build");
-        // (the dry pass too, without the store: its code then is in the
-        // instruction cache; R'' through L2 (ld.cg), not a line the dry pass
-        // left in L1)
-        if (i == 0) {
-          __shared__ float red_x[8];
-          float p[HC];
-#pragma unroll
-          for (int k = 0; k < HC; k++) {
-            p[k] = pre[(size_t)t * HC + k];
-          }
-          uint4 yb[NJ];
-          float ss = 0.f;
-#pragma unroll
-          for (int j = 0; j < NJ; j++) {
-            int const c8 = v + 256 * j;
-            if (c8 < V) {
-              float y[8];
-#pragma unroll
-              for (int e = 0; e < 8; e++) {
-                y[e] = 0.f;
-              }
-#pragma unroll
-              for (int k = 0; k < HC; k++) {
-                uint4 const r = __ldcg(reinterpret_cast<uint4 const *>(
-                    out + ((size_t)t * HC + k) * H + 8 * c8));
-                __nv_bfloat16 const *rb = reinterpret_cast<__nv_bfloat16 const *>(&r);
-#pragma unroll
-                for (int e = 0; e < 8; e++) {
-                  y[e] += p[k] * __bfloat162float(rb[e]);
-                }
-              }
-              __nv_bfloat16 *b = reinterpret_cast<__nv_bfloat16 *>(&yb[j]);
-#pragma unroll
-              for (int e = 0; e < 8; e++) {
-                b[e] = __float2bfloat16(y[e]);
-                float const r = __bfloat162float(b[e]);
-                ss += r * r;
-              }
-            }
-          }
-#pragma unroll
-          for (int o = 16; o > 0; o >>= 1) {
-            ss += __shfl_xor_sync(0xffffffffu, ss, o);
-          }
-          if (lane == 0) {
-            red_x[warp] = ss;
-          }
-          __syncthreads();
-          float tot = 0.f;
-#pragma unroll
-          for (int q = 0; q < 8; q++) {
-            tot += red_x[q];
-          }
-          float const rn = rsqrtf(tot / (float)H + norm_eps);
-#pragma unroll
-          for (int j = 0; j < NJ; j++) {
-            int const c8 = v + 256 * j;
-            if (c8 < V) {
-              uint4 const gm = gmx[j];
-              __nv_bfloat16 const *gb = reinterpret_cast<__nv_bfloat16 const *>(&gm);
-              __nv_bfloat16 const *b = reinterpret_cast<__nv_bfloat16 const *>(&yb[j]);
-              uint4 ou;
-              __nv_bfloat16 *ob = reinterpret_cast<__nv_bfloat16 *>(&ou);
-#pragma unroll
-              for (int e = 0; e < 8; e++) {
-                ob[e] = __float2bfloat16(__bfloat162float(b[e]) * rn * __bfloat162float(gb[e]));
-              }
-              if (real) {
-                *reinterpret_cast<uint4 *>(xo + (size_t)t * H + 8 * c8) = ou;
-              }
-            }
-          }
+    }
+    if constexpr (TEN) { // the value: re-armed by task (0, t) after all HC
+      if (REARM && real && i == 0) {
+#pragma unroll 1
+        for (int c8 = v; c8 < V; c8 += 256) {
+          // (FINDINGS 12.59.9) generation `set`, the one the value was READ from (line 110/134), NOT 0: re-arming 0
+          // left the generation this launch actually consumed dirty, so the census showed the key region fully
+          // re-armed (line 200 does use `set`) and the value region still holding data.
+          rearm16(at(set, HC * H + 8 * c8));
         }
       }
     } else if (REARM && real && v < VQ) { // quarter i of the value; (12.59.13) the generation it was READ from
       rearm16(at(set, HC * H + 8 * (VQ * i + v)));
+    }
+    if constexpr (NX) { // the next input (every HC task of token t stored
+                      // R'': the counter above, then the barrier)
+      // (the counter itself is checked in run_engram_gate, where the node type is in scope)
+      // (the dry pass too, without the store: its code then is in the
+      // instruction cache; R'' through L2 (ld.cg), not a line the dry pass
+      // left in L1)
+      if (i == 0) {
+        __shared__ float red_x[8];
+        float p[HC];
+#pragma unroll
+        for (int k = 0; k < HC; k++) {
+          p[k] = pre[(size_t)t * HC + k];
+        }
+        uint4 yb[NJ];
+        float ss = 0.f;
+#pragma unroll
+        for (int j = 0; j < NJ; j++) {
+          int const c8 = v + 256 * j;
+          if (c8 < V) {
+            float y[8];
+#pragma unroll
+            for (int e = 0; e < 8; e++) {
+              y[e] = 0.f;
+            }
+#pragma unroll
+            for (int k = 0; k < HC; k++) {
+              uint4 const r = __ldcg(reinterpret_cast<uint4 const *>(
+                  out + ((size_t)t * HC + k) * H + 8 * c8));
+              __nv_bfloat16 const *rb = reinterpret_cast<__nv_bfloat16 const *>(&r);
+#pragma unroll
+              for (int e = 0; e < 8; e++) {
+                y[e] += p[k] * __bfloat162float(rb[e]);
+              }
+            }
+            __nv_bfloat16 *b = reinterpret_cast<__nv_bfloat16 *>(&yb[j]);
+#pragma unroll
+            for (int e = 0; e < 8; e++) {
+              b[e] = __float2bfloat16(y[e]);
+              float const r = __bfloat162float(b[e]);
+              ss += r * r;
+            }
+          }
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+          ss += __shfl_xor_sync(0xffffffffu, ss, o);
+        }
+        if (lane == 0) {
+          red_x[warp] = ss;
+        }
+        __syncthreads();
+        float tot = 0.f;
+#pragma unroll
+        for (int q = 0; q < 8; q++) {
+          tot += red_x[q];
+        }
+        float const rn = rsqrtf(tot / (float)H + norm_eps);
+#pragma unroll
+        for (int j = 0; j < NJ; j++) {
+          int const c8 = v + 256 * j;
+          if (c8 < V) {
+            uint4 const gm = gmx[j];
+            __nv_bfloat16 const *gb = reinterpret_cast<__nv_bfloat16 const *>(&gm);
+            __nv_bfloat16 const *b = reinterpret_cast<__nv_bfloat16 const *>(&yb[j]);
+            uint4 ou;
+            __nv_bfloat16 *ob = reinterpret_cast<__nv_bfloat16 *>(&ou);
+#pragma unroll
+            for (int e = 0; e < 8; e++) {
+              ob[e] = __float2bfloat16(__bfloat162float(b[e]) * rn * __bfloat162float(gb[e]));
+            }
+            if (real) {
+              *reinterpret_cast<uint4 *>(xo + (size_t)t * H + 8 * c8) = ou;
+            }
+          }
+        }
+      }
     }
     __syncthreads();
   }
@@ -331,6 +338,10 @@ __device__ __forceinline__ void run_engram_gate(Maps const &,
                 "region");
   static_assert(!TEN || SELF::counter >= 0,
                 "engram_gate (kv a tensor): its counters, one a token");
+  // (13.ar.36) the NX block needs the same token-wide counter with kv in the exchange region: `output`'s HC rows of
+  // token t are written by that token's HC tasks, and task (0, t) reads all of them.
+  static_assert(!NX || SELF::counter >= 0,
+                "engram_gate NX: its counters, one a token");
   // (FINDINGS 12.59.5) POST::counter < 0: R' is a graph input (the hop's so, written by another kernel); the
   // launch that follows the hop on the same stream already sees it complete, so there is no counter to wait on.
   static_assert(POST::counter >= 0 || SELF::counter >= 0,
@@ -361,6 +372,10 @@ __device__ __forceinline__ void run_engram_gate(Maps const &,
   __nv_bfloat16 *xo = nullptr;
   if constexpr (TEN) {
     kvt = buf_at<unsigned char const>(g, slot_at<BUF_SLOTS, 3>());
+  }
+  // (13.ar.36) the token's counter is the same object whichever producer kv came from: the NX block needs it with
+  // kv in the exchange region too, which is why it is not inside the TEN branch.
+  if constexpr (NX || (TEN && REARM)) {
     vcnt = cnt_now(g) + SELF::counter + tk.y;
   }
   if constexpr (NX) {
