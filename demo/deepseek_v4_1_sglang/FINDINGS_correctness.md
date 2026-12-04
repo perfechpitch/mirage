@@ -10281,3 +10281,90 @@ lands on `indexer_topk` itself or on the barrier's effect on the co-resident tas
 22:03: `skyhappy`'s HAPPA training occupies all eight GPUs (100 % utilization, 62-118 GB a card, started
 58 minutes earlier). No clean window is available, so no re-measurement of 4/8 and no `wo_b` work can
 be taken without waiting for the node or clearing the co-tenant.
+
+
+### 13.am.13 `IT_CTAS > 1` is a lost-wakeup race in the rendezvous, and it is slower when it does not hang
+
+13.am.12 recorded `IT_CTAS=2` as +12 % and left 4 and 8 unmeasured because both arms died. They did not
+die of contention. Re-run on a quiet node (00:11-00:22 UTC, all eight GPUs at 0 %):
+
+| `IT_CTAS` | layers | reps | result |
+|---|---|---|---|
+| 1 | 40 | 3 | 4113.3 µs |
+| 2 | 3 | 1 | 557.0 µs against 496.8 (13.am.12) |
+| 4 | 3 | 1 | 520.8 µs -- **completes** |
+| 4 | 40 | 1 | 4418.1 µs (**+304.8 µs, +7.4 %** over `IT_CTAS=1`) |
+| 4 | 40 | 3 | **hangs** (arm C of the sweep; identical to the row above except `--reps`) |
+| 8 | 40 | 1 | **hangs** |
+
+So the same configuration completes and hangs on different runs, and 3 layers completes where 40 hangs.
+That is a race, not a resource limit.
+
+#### 13.am.13.1 The evidence that it is a device-side spin, not a slow host
+
+When the `IT_CTAS=8` run hung: all eight workers at `state=R`, 102 % CPU, GPUs at 100 %
+utilization but drawing **244 W** each -- where a real step draws on the order of 1.4 kW. Spinning SMs at
+a quarter of the power is the signature of a volatile read loop, not of arithmetic. The run log's last
+line was the one-step dump, so the hang is inside `capture_graph()`'s warm-up/sync: a kernel that never
+retires leaves `torch.cuda.synchronize()` waiting forever, and the runner's `timeout 3000s` is what
+eventually ends it (the 11:11 arm sat for its full 50 minutes).
+
+`py-spy` cannot attach to this interpreter (`Failed to find python version`, uv-managed 3.12) and the
+node has no `gdb`, so the stack itself was not captured. The state above is the evidence.
+
+#### 13.am.13.2 The race, at `tasks/indexer_topk.cuh:336`
+
+```cpp
+auto barrier = [&]() {
+    __syncthreads();
+    if (tid == 0) {
+      int const ticket = atomicAdd(&meta[2], 1);     // 339  arrive
+      if (ticket == CTAS - 1) {
+        meta[2] = 0;
+        __threadfence();
+        atomicAdd(&meta[3], 1);                      // 343  release
+      } else {
+        int const ph = meta[3];                      // 345  snapshot AFTER arriving
+        while (((volatile int *)meta)[3] == ph) {    // 346  wait for the next flip
+        }
+      }
+    }
+    __syncthreads();
+};
+```
+
+The waiter snapshots the phase at line 345, *after* it has already announced its arrival at line 339.
+A CTA that arrives (so the others no longer wait for it) and is then delayed past the release at line
+343 reads the **already-incremented** phase and waits for the *following* flip. At the last barrier of
+the task that flip never comes: the CTA spins on line 346 forever while its peers sit in the closing
+`__syncthreads()`. A middle barrier recovers -- the next barrier's release supplies the flip the waiter
+is waiting for -- which is why some runs finish and the values stay finite, but each recovery leaves the
+CTAs a phase apart, so the failure is progressive and lands on whichever barrier ends up last.
+
+Two properties of the measurements follow from this and not from anything else:
+- **Larger `CTAS` fails more often.** More participants means more chances for one waiter to be
+  descheduled across the release. `2` never hung in these runs, `4` did once in two, `8` hung.
+- **More layers fails more often.** More barriers per step, so more chances for the progressive
+  desync to reach a final barrier.
+
+The minimal fix is to snapshot before arriving:
+
+```cpp
+int const ph = meta[3];          // read before the arrival can release anyone
+int const ticket = atomicAdd(&meta[2], 1);
+if (ticket == CTAS - 1) { meta[2] = 0; __threadfence(); atomicAdd(&meta[3], 1); }
+else { while (((volatile int *)meta)[3] == ph) {} }
+```
+
+with `ph` taken on the device before the atomic and the compare still volatile. That makes the release
+observable regardless of when the waiter is scheduled. (`meta[2] = 0` at line 341 is also a plain store
+racing a later `atomicAdd`; it wants to be an atomic exchange.)
+
+#### 13.am.13.3 Not worth fixing, because the split loses anyway
+
+`IT_CTAS=4` on 40 quiet layers costs **+304.8 µs (+7.4 %)** when it runs, `IT_CTAS=2` costs +12 % on
+three, and `IT_CTAS=1` is both the fastest and the only shape with no device rendezvous in it. The knob
+trades one streaming pass over the candidates for a scratch histogram plus a cross-SM barrier, and the
+barrier loses. So the correct action is to leave `IT_CTAS` at 1, which is its default
+(`static_megakernel.py:1353`), and treat the hang as a latent defect in a path nothing uses rather than
+work to schedule around it.

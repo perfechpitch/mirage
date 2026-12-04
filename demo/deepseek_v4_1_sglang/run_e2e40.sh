@@ -12,11 +12,17 @@ export LD_LIBRARY_PATH=$ROOT/venvs/mirage/lib/python3.12/site-packages/z3/lib:${
 export PYTHONPATH=$PWD/boot
 export MIRAGE_STATIC_BUILD_CACHE=$ROOT/static_cache_hop_a MIRAGE_STATIC_JOBS=${JOBS:-4}
 export DSV41_E2E_FUSE=${FUSE:-0} DSV41_E2E_GRAPH=1 DSV41_E2E_HOP=0
-# The delivered plan: the MoE collector merged back into the MoE launch, and the previous layer's tail carrying a
-# programmatic edge into this layer's attention. Five launches a layer instead of six, measured 0.949-0.953 of the
-# six-launch plan with all 8729 dump files byte-identical (FINDINGS 13.ah.4). HOPB=1 restores the six-launch plan.
-export DSV41_MEGA_GRAPH_SLOTS=1 DSV41_MEGA_PROJECTION_SLOTS=${PROJ:-1} DSV41_MEGA_HOP_B_SPLIT=${HOPB:-0}
-export DSV41_MEGA_XLAYER_PDL=${XL:-1}
+# The baseline plan: two launches a layer, one attention launch carrying the projections and one MoE launch.
+# PROJ=0 folds wo_a/wo_b/mhc into the attention launch instead of giving them slots of their own, so the 400
+# projection tiles cover sparse_attn inside a single span; XL must then be 0 (cross-layer PDL needs slots).
+# Measured paired against the five-launch plan twice, on separate clean nodes: 0.9435 and 0.9443 of its step
+# (4113.3 vs 4359.5 us, and 4139.5 vs 4383.6 us), with all 8729 dump files byte-identical each time
+# (FINDINGS 13.am.10). PROJ=1 XL=1 restores the five-launch plan.
+# The MoE collector merged back into the MoE launch, and the previous layer's tail carrying a programmatic edge
+# into this layer's attention, are part of both plans (0.949-0.953 of six launches, FINDINGS 13.ah.4); HOPB=1
+# restores the six-launch plan.
+export DSV41_MEGA_GRAPH_SLOTS=1 DSV41_MEGA_PROJECTION_SLOTS=${PROJ:-0} DSV41_MEGA_HOP_B_SPLIT=${HOPB:-0}
+export DSV41_MEGA_XLAYER_PDL=${XL:-0}
 export DSV41_MEGA_FUSE_CHAIN=0 DSV41_SA_MEGA_DSM=0 DSV41_SA_MEGA_NATIVE_KV=1
 export DSV41_MEGA_PARITY_WIP=1 DSV41_GRAPH_PDL=${GPDL:-1}
 export DSV41_STATIC_TPB=1 DSV41_E2E_EG_ASYNC=1 STATIC_RING_STAGES_T16=${RING:-6}
