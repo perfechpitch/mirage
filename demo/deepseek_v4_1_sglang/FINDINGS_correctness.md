@@ -11020,3 +11020,14 @@ node: `start_barrier` holds a raw globaltimer, and gathering it across the 8 ran
 node's globaltimers are not on a common basis and a difference of two ranks' stamps is meaningless. The probe built on
 that assumption (`DSV41_E2E_STEP_SKEW`) was removed rather than left in. Any rank-offset measurement here has to be built
 on something the ranks exchange (a host timestamp taken around a collective), not on two GPUs' globaltimers.
+#### 13.ar.15 `XSETS=4`: 3477.5 us mean, the alternation is not the exchange region's drift tolerance
+
+`EXCHANGE_SETS` (the exchange region's generations, tolerance `EXCHANGE_SETS - 1` launches of rank drift) is a build input
+now (`-DSTATIC_EXCHANGE_SETS`, wired to `XSETS=`; `host.cuh` already derives every allocation from the constant, so the
+sizing follows). It was the cheapest candidate for the alternation, since a graph replay across a step boundary is what
+13.ar.14 points at.
+
+40 layers, twelve timed steps, otherwise the shipped defaults (`runs/e2e40_xsets4.kQqn0j`, numerics clean, all
+fingerprints `same`): fast steps 3051.8-3092.4, slow steps 3773.6-3835.5, **mean 3477.5 us** against 3443.6 at the
+shipped 3. The extra generation costs 34 us and does not touch the alternation, so the drift the slow step pays is not
+the exchange region's two-launch tolerance. `XSETS` stays unset (3).

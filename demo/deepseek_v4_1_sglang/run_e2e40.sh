@@ -47,7 +47,10 @@ else
   export DSV41_NBAR_FLAG=
   EPDL_DEFAULT=0
 fi
-export DSV41_STATIC_FLAGS="-DSTATIC_RING_STAGES_T16=${RING:-6} ${DSV41_NBAR_FLAG} ${EXTRA:-}"
+# XSETS: the exchange region's generations (core.cuh EXCHANGE_SETS, tolerance = XSETS - 1 launches of rank drift).
+# 3 is the shipped value; a CUDA graph replay across a step boundary is what the alternation points at (13.ar.14).
+export DSV41_XSETS_FLAG=${XSETS:+-DSTATIC_EXCHANGE_SETS=${XSETS}}
+export DSV41_STATIC_FLAGS="-DSTATIC_RING_STAGES_T16=${RING:-6} ${DSV41_NBAR_FLAG} ${DSV41_XSETS_FLAG} ${EXTRA:-}"
 export DSV41_E2E_TEARDOWN_S=30 DSV41_HEAD_FP8=0 DSV41_MOE_XQ_Y=1
 # SMS: the SMs left out of the attention-side plan. 0 gives the attention launch all 148 CTAs; SMS=28 restores the
 # 120-CTA plan, which a cluster-8 slot needs to stay inside the device's 15 resident clusters.

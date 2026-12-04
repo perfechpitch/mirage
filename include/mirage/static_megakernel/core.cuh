@@ -42,7 +42,14 @@ constexpr size_t EXCHANGE_SET = STATIC_EXCHANGE_SET,
 // argument as the Engram kv (12.59.8) -- and the tolerance goes from one launch of drift to two.
 // STATIC_TP_BARRIER bounds the drift to one launch by construction and so needs only two sets; a build without it (a
 // CUDA graph replay, which removes the host pacing that kept the ranks together) needs the third.
-constexpr int EXCHANGE_SETS = 3;
+#ifndef STATIC_EXCHANGE_SETS
+#define STATIC_EXCHANGE_SETS 3
+#endif
+// (13.ar.15) the tolerance is EXCHANGE_SETS - 1 launches of drift. A CUDA graph replay removes the host pacing that
+// STATIC_TP_BARRIER relied on, so the setting is a build input: a graph replay across a step boundary is what
+// 13.ar.10/13.ar.14 point at, and 4 is the cheapest thing to try against it.
+constexpr int EXCHANGE_SETS = STATIC_EXCHANGE_SETS;
+static_assert(EXCHANGE_SETS >= 2 && EXCHANGE_SETS <= 8, "STATIC_EXCHANGE_SETS: 2..8");
 constexpr size_t exchange_offset[MAX_BUFS] = STATIC_EXCHANGE_OFFSETS;
 constexpr size_t exchange_bytes[MAX_BUFS] = STATIC_EXCHANGE_BYTES;
 
