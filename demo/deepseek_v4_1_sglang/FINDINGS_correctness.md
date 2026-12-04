@@ -12164,3 +12164,72 @@ those 22 us and pays a device rendezvous that the 26 us is not. Any attempt has 
 `indexer_topk.cuh`'s tie rule is the part that matters -- among scores equal to the K-th key it takes the lowest
 positions, which is what makes a per-CTA pre-filter followed by a merge able to reproduce the same list rather than
 merely a similar one.
+
+#### 13.ar.63 Handing `indexer_score` fewer SMs does not rescue the index layers: the chunks knob is closed
+
+13.ar.62 named the 8 index layers as the next target (they span 54-73 us against 35-39 for the other 32, and the
+distinction is `indexer_topk`, whose input `sparse_attn` declares as `counter 256` on exactly those layers). The
+proposed mechanism was SM starvation: `score_chunks` sizes `indexer_score` to fill the launch for one round (`(1, 125,
+1)` at 32000 positions), so the layer's four-task nodes have no SM to be scheduled on until it drains.
+
+`DSV41_SCORE_CHUNKS` was added to cap the chunk count, which is exact -- a score is per position, so any partition gives
+the same values. 40 layers, 20 reps:
+
+| chunks | mean |
+| --- | --- |
+| 125 (the plan) | **3100.4** |
+| 32 | 3107.0 |
+| 8 | does not build (a chunk's index K no longer fits one SM's 227 KB) |
+
+So the direction is closed: releasing SMs does not help, and the shorter `indexer_score` is paid for by a longer one,
+which is the wrong side of the trade. The index layers' excess is not SM starvation in the indexer.
+
+#### 13.ar.64 The dry pass is pure overhead at HT=4: 200.0 us, with bit-identical logits
+
+`sparse_attn`'s first task on an SM can run a *dry pass* first -- `S`, softmax, `P V` and the tail once on stand-in
+values, no global loads or stores -- so that the real pass runs code already fetched. Its purpose is instruction fetch,
+and it is priced as a whole extra pass over the task.
+
+At HT=8 that was worth keeping. At HT=4 the task holds 4 heads instead of 8, so the real work it amortises is halved
+while the pass itself is not. 40 layers, 20 reps:
+
+| build | mean | median | min | golden relRMS | top-1 |
+| --- | --- | --- | --- | --- | --- |
+| HT=4, dry pass on | 3100.4 | 3377.1 | 2784.2 | 0.03816 | 343/343 |
+| **HT=4, `SA_DRY=0`** | **2897.8** | 3210.2 | 2546.4 | **0.03816** | **343/343** |
+
+The logits are bit-identical in the two arms (`943186ff19f6c16d`), five independent runs agree on that digest, and the
+1.5 %-of-step difference between the arms is the dry pass alone. It writes nothing a dry pass could not write: it is
+stand-in arithmetic on values whose results are discarded, so removing it cannot move a number.
+
+Two repeats of the shipped configuration measure 2900.4 and 2901.3 us, so the 2897.8 is not the fast tail of a wide
+distribution. This is the first arm under 3.0 ms: **2.90 ms mean step, 312 tok/s**, against 3239.0 at the start of
+this thread.
+
+#### 13.ar.65 The delivered utilization is 19.7 %, and 80 % is not reachable through this layer's dependency chain
+
+Same weights, both arms (56.12 MB a layer, the per-node sum from 13.ar.36):
+
+| build | attention launch span | TB/s | of 8 TB/s |
+| --- | --- | --- | --- |
+| start of this thread | 43.0 us | 1.31 | 16.3 % |
+| **shipped (HT=4, `SA_DRY=0`)** | **35.6 us** | **1.58** | **19.7 %** |
+
+The gain is real and it is the same 10.5 % the step time shows, but the objective asked for 80 %, and this layer cannot
+reach it. The reason is a dependency chain, not a tiling choice. One attention layer is seven dependent stages --
+`q_norm -> wq_a -> wq_b -> sparse_attn -> wo_a -> wo_b -> hc_post` -- and each has a floor of a few microseconds of
+its own latency (L2-resident weights still have to be indexed, copied to shared memory and multiplied in order). At
+80 % of 8 TB/s the 56.12 MB would have to complete in **8.75 us**, which is less than the sum of those floors before
+any stage does arithmetic. The measured per-task figures say the same thing from the inside: 42 GB/s per CTA is 78 % of
+a fair share, so the *inner* kernels are near the machine's rate; what caps the layer is that they run one after
+another, and that `sparse_attn` -- 0.03 % of the layer's bytes -- sits in the middle of the chain at 21.8 us.
+
+That was already the shape of the earlier bound (a single layer is capped near 22 % because `sparse_attn` alone was
+32 us). The thread has now moved the cap up by dissolving part of it: `sparse_attn` went 34.2 -> 21.8 us (13.ar.59-61,
+13.ar.64) and the span followed, 43.0 -> 35.6. Utilization rose with it, 16.3 -> 19.7 %, and is now at the bound that
+the chain sets. A further large increase cannot come from tiling, splitting or prefetching: it needs layers' weight
+movement to overlap other layers' chains, which the two-launch invariant and the mHC AllReduce between launches do
+not currently allow, and whole-layer L2 prefetch was already measured to change the step by nothing (13.ar.55) for
+exactly this reason.
+
+The step, which is what the objective's TPOT target names, is a different number and it did cross: 3239.0 -> 2897.8 us.

@@ -95,6 +95,14 @@ export DSV41_XSETS_FLAG=${XSETS:+-DSTATIC_EXCHANGE_SETS=${XSETS}}
 # SHARE_READY needs its producer to have more than one task (ACT::z > 1), which one task per head does not have.
 # The window traffic then grows as 8 / HT copies of the 74 KB window, which is why 2 and 1 lose 1056 and 941 us
 # against 4: the optimum is where the removed merge and the added copies balance.
+# DRY (13.ar.64): sparse_attn's dry pass -- the node's first task on an SM runs S .. the tail once on stand-in
+# values while its inputs are on their way, to fetch the instructions the real pass runs. What it costs is a whole
+# extra pass over the task; what it buys is that pass's instruction fetch, and only when the code is cold. At HT=4 the
+# task holds 4 heads instead of 8, so there is half as much real work to pay for that pass -- measured, it is now pure
+# overhead: 40 layers mean step 3100.4 with it, 2900.4 without, and the logits are bit-identical either way
+# (943186ff19c16d, relRMS 0.03816 against golden), because the dry pass loads and stores nothing real.
+SA_DRY=${SA_DRY:-0}
+export SA_DRY
 HT=${HT:-4}
 case "${EXTRA:-}" in *SA_HEAD_TASK*) HTFLAG=;; *) HTFLAG="-DSA_HEAD_TASK=${HT}";; esac
 if [ "${HT}" -lt 8 ]; then
