@@ -446,7 +446,6 @@ def build_attn_tail(ws: list, heads: int, out: str, extra_flags: list = None, de
     names = {n.graph_idx: (compiler.tname(mpk, n.outputs[0]) if n.outputs else n.name) for n in nodes}
     G = heads // 8
     wap = min(4, max(2, heads * D // 2048))
-    wbp = int(os.environ["WO_B_PARTS"]) if os.environ.get("WO_B_PARTS") else min(4, max(2, G * OL // 512))
     grids = {}
     for n in nodes:
         nm = names[n.graph_idx]
@@ -461,7 +460,8 @@ def build_attn_tail(ws: list, heads: int, out: str, extra_flags: list = None, de
         elif nm == "hc_mix":
             grids[n.graph_idx] = (1, 32, 1)
         elif nm == "wo_b_part":
-            grids[n.graph_idx] = (HID // 128, wbp, 1)
+            # The external-OQ tail uses its own tensor maps and K split.
+            grids[n.graph_idx] = (HID // 128, min(4, max(2, G * OL // 512)), 1)
         else:
             grids[n.graph_idx] = tuple(n.grid)
     p = plan_gen.round_robin_plan(mpk, grids)
