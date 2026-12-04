@@ -11209,3 +11209,36 @@ already failed, and this entry removes the parity argument for it). The `dsv41` 
 Switches added, all defaulting off or neutral: `DSV41_E2E_READ_GEN`, `DSV41_E2E_PIN_GEN` (value n fills the counter
 with n-1, so the replay runs on n), and the `PAR_ALIGN` stride knob of 13.ar.17. The default configuration and its
 3411.7 us mean (3033.5 min) are unchanged.
+#### 13.ar.21 The alternation is one flip per graph launch: the replay count separates it from the step count
+
+A step is one `cudaGraphLaunch`, so with one replay a step the step index and the replay index are the same number and
+the two periods cannot be told apart. `DSV41_E2E_EXTRA_REPLAYS=n` adds n untimed-boundary replays inside the step and
+times each one, which separates them. Both configurations below were run on the same build and default flags.
+
+With two replays a step (an even count, `runs/e2e40_par2.cWv7cO`, `REPS=8`, `EXTRA_REPLAYS=1`), every step reads
+`slow then fast`: 3668.0/2902.9, 3640.1/2903.2, 3643.2/2888.6, 3643.1/2904.6, 3667.5/2910.1, 3651.4/2917.6,
+3660.9/2909.5, 3663.2/2907.0. The step's first replay is the slow side in all eight steps, so the phase returns to the
+same side at every step boundary.
+
+With three replays a step (an odd count, `runs/e2e40_xrep.RLTgAS`, `REPS=6`, `EXTRA_REPLAYS=2`), numbering the replays
+continuously across steps (dropping step 1's first replay, which is the cold one) gives 2920.0 3594.0 | 2885.0 3600.9
+2921.0 | 3592.6 2872.6 3578.5 | 2905.1 3608.9 2902.2 | 3605.0 2905.5 3614.8 | 2894.8 3602.5 2895.2: seventeen values,
+fast and slow alternating with no exception, and the step boundaries fall in the middle of that sawtooth because an odd
+count advances the phase every step.
+
+That is the invariant: the state flips once per `cudaGraphLaunch`, and a step's reading alternates only because a
+two-replay step carries the same phase twice while a one-replay step carries the phase once. It also settles what the
+earlier probes could not have found: every switch tried before this entry changes the step boundary (its barrier, its
+drain, its generation, its layer count, its L2 contents, its exchange-set count, its PDL edges), and none of them can
+change a count that advances per launch.
+
+`gen` is not that state. 13.ar.20 pinned it to 1, 2 and 3; the replay's cost stayed with its POSITION (after a drain
+~3630, after another replay ~2900) and not with the pinned value, and a two-replay step under a pinned counter still
+read slow then fast. So the counter tracks the phase for the same reason the step index does -- both are read at the
+same place in the sequence -- and the flip lives outside the kernel state the layer owns: in the graph launch path
+itself, which is where a captured graph's own double-buffered metadata would sit. Nothing in `include/mirage` or the
+generated layer sources can be its carrier.
+
+Default configuration re-measured after the host-side changes of this section (the `par_stride` helper is exactly
+`bytes` when `DSV41_PAR_ALIGN` is unset, so the allocation is unchanged; `runs/e2e40_base_recheck.M9tUhs`,
+`REPS=10`): min 3009.3, median 3751.8, mean 3408.3 us -- the same 3408-3412 us band as before, so no regression.
