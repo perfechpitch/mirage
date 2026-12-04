@@ -12361,3 +12361,87 @@ re-converging, and the barrier build is uniform but slower. The two-peaked sampl
 Two reporting notes for anyone reading a `run.log` from this build: the last `reps` step occasionally reads 11.6 ms
 (teardown overlapping the final replay), which moves the printed mean by +440 us on its own -- drop it before comparing;
 and the sorted `step_us_all` cannot be read as a chronology.
+
+#### 13.ar.68 CORRECTION to 13.ar.65/66: an attention layer moves 34.86 MB, not 56.12, and what blocks 80 pct is
+`sparse_attn`'s span rather than the loads; with the correction the build is at 12.2 pct and the single stage to cut
+is 22.7 us wide on 10 of 148 CTAs
+
+13.ar.65/66 divided an attention layer's bytes by a 56.12 MB figure that came from adding a `(25,3,1)` node's 21.56 MB.
+That node is not in the attention launch. The bytes are the weight tensors the gemm nodes read, and the scheduler's own
+node parameters give them exactly (`[0, K, N, ...]`, fp8 = 1 B, bf16 = 2 B). Over all 40 layers:
+
+| weight MB | layers |
+| --- | --- |
+| 31.80 | 30 (the window layers) |
+| 38.00 | 4 (24, 28, 32, 36) |
+| 43.10 | 1 (20) |
+| 48.10 | 3 (2, 8, 14) |
+| 50.50 | 2 (0, 13) |
+| **34.86 mean** | 40 |
+
+The objective's baseline ("50.5 MB of weights per layer in 43 us") is the 50.5 MB rows, i.e. L0 and L13, the two heaviest
+layers. One layer's node list, L1: `gemm_tile 4096x1024` 8.00, `gemm_fp8_tile 5120x1280` 6.25, `1280x4096` 5.00,
+`1024x5120` 5.00, `gemm_tile 20480x128` 5.00, `gemm_fp8_tile 5120x512` 2.50 = 31.75 MB. L0 adds
+`gemm_fp8_tile 6144x3200` 18.75 MB, which is the extra 18.75 that makes it 50.50.
+
+So the utilisation numbers in 13.ar.65 and 13.ar.66 are superseded:
+
+| | value |
+| --- | --- |
+| bytes, 40 layers | 1394.4 MB |
+| attention span, 40 layers | 1423 us |
+| **whole-model attention utilisation** | **0.98 TB/s = 12.2 pct** |
+| mean layer | 34.86 MB in 35.58 us |
+
+**What actually blocks 80 pct is the span, not the load rate.** Utilisation is bytes over span, so making the loads
+faster cannot raise it unless the span falls. The span is `sparse_attn` + `hc_post_combine`:
+
+| case | span us | utilisation |
+| --- | --- | --- |
+| measured | 35.6 | 12.2 pct |
+| every byte inside sparse_attn + hc_post (the ceiling) | 32.6 | 13.4 pct |
+| `sparse_attn` gone, hc_post alone | 9.9 | **44.0 pct** |
+| 80 pct | 5.45 | -- |
+
+The build is at **92 pct of the ceiling its own chain allows**, and the ceiling only moves to 44 pct if `sparse_attn`
+disappears. Reaching 80 pct therefore means a span near 5.45 us, which is a roughly 4x cut of `sparse_attn` *and*
+`hc_post_combine` together -- not a load-side fix. This supersedes 13.ar.66's "80 pct is out of reach": it is reachable
+in principle, but only by cutting those two stages, and no amount of weight-movement tuning moves it.
+
+**SM occupancy over the launch, which is the same fact seen from the other side** (mean of 40 launches, a SM counted
+busy in a 2 us bucket if it holds a task for more than 5 pct of the bucket):
+
+```
+ 0- 2 us 146.7 SMs  99.1 pct
+ 2- 8 us 148.0 SMs 100.0 pct
+ 8-10 us 141.8 SMs  95.8 pct
+10-12 us 115.3 SMs  77.9 pct
+12-14 us 111.7 SMs  75.5 pct
+14-16 us  63.7 SMs  43.0 pct
+16-18 us  41.2 SMs  27.8 pct
+18-20 us  32.3 SMs  21.8 pct
+20-22 us  22.8 SMs  15.4 pct
+22-24 us  17.0 SMs  11.5 pct
+24-28 us  15.6 -> 10.7 SMs  10.5 -> 7.2 pct
+28-32 us   6.8 ->  4.7 SMs   4.6 -> 3.2 pct
+32-40 us   2.6 ->  2.0 SMs   1.8 -> 1.4 pct
+```
+
+Mean 59.2 of 148 SMs busy, 88.8 idle; 3553 SM-us idle per launch. From 12 to 24 us alone, 99.9 SMs sit idle on average
+while `sparse_attn` runs. That is what "19.7 pct of peak" (now 12.2) really is: not a bandwidth ceiling reached, but a
+machine left empty by a serial chain.
+
+**`sparse_attn`'s 22.7 us is not input waiting.** Stamps on the shipped build split it as: task start to mark 0
+(**14.02 us** on a window layer, 19.28 on a Full one), then the q wait 1.46 us (p50), then the KV wait 0.03 us (p50;
+mean 2.64, p90 14.66 on the Full layers that wait for `indexer_topk`), then core 6.50 (window) or 12.58 (Full), then
+tail 0.61. The 14.02 us is the window rows' dequantisation pass, and the kernel's own comment on that loop names its
+cost: *"4 rounds of 4 rows ... on one copy of the code (unroll 1): this code runs once, cold, and its instruction fetch
+is most of its time."* It is cold-code instruction fetch, paid once per CTA because each of the 40 layers is its own
+compiled binary, and it is paid by 10 CTAs while 138 SMs idle.
+
+That also explains why `SA_DRY=0` was the 200 us win rather than a loss: the dry pass existed to warm exactly this code,
+and at `SA_HEAD_TASK=4` each task's real work no longer amortises it.
+
+The next lever is therefore to spread `sparse_attn`'s per-row work over many more CTAs -- the window rows are shared by
+all heads and the dequantisation is per row, so a row-split needs no cross-CTA merge where a head-split did (13.ar.61).
+Getting the span to 5.45 us needs roughly 7x that stage's parallelism, i.e. on the order of 74 of the 148 SMs.
