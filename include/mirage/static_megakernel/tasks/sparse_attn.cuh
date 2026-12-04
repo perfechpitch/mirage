@@ -496,6 +496,14 @@ __device__ __forceinline__ void sa_q_parts(float const *part,
 #ifndef SA_EXTRA_DRY
 #define SA_EXTRA_DRY 0
 #endif
+// (13.ar.46) measurement only: switch off the two L2 prefetches of the KV rows, to price what they are worth.
+// SA_NO_PF_WIN is the window's W rows before the rounds wait on them, SA_NO_PF_CK the compressed rows in load_ids.
+#ifndef SA_NO_PF_WIN
+#define SA_NO_PF_WIN 0
+#endif
+#ifndef SA_NO_PF_CK
+#define SA_NO_PF_CK 0
+#endif
 #ifndef SA_DRY_PASS
 #define SA_DRY_PASS 0
 #endif
@@ -1185,12 +1193,14 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
   // the token's window (W rows, 66 KB) into L2 first: the 4 rounds below then
   // wait for L2, not HBM (L2 is emptied before each launch; the loop's
   // rounds wait one after another)
+  if (!SA_NO_PF_WIN) {
   for (int i = tid; win && i < W * 5; i += 256) {
     int const j = i % W; // line i / W of the row wr[j]
     if (j < W - lo && W - 1 - j >= key0 && W - 1 - j < key1) {
       auto const *row = V4 ? sa_v4_data(cache, wr[j]) : cache + (size_t)wr[j] * ROW;
       asm volatile("prefetch.global.L2 [%0];" ::"l"(row + 128 * (i / W)));
     }
+  }
   }
   // what waits for nothing: the RoPE pairs at p (thread i < RD / 2: pair i,
   // into fs after the barrier), the head's sink (softmax thread: head tid /
@@ -1231,7 +1241,7 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
                         id % SA_CPAGE
                   : -1;
       ids[i] = r;
-      if (r >= 0) {
+      if (!SA_NO_PF_CK && r >= 0) {
         auto const *row = V4 ? sa_v4_data(ccache, r) : ccache + (size_t)r * SA_CROW;
 #pragma unroll
         for (int k = 0; k < (V4 ? 5 : 3); k++) {

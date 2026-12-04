@@ -11930,3 +11930,39 @@ launch number, so it cannot be any per-GPU per-replay state at all. What can osc
 *coupling* -- eight ranks tied by the start barrier and the PDL dependency, which is where a convoy settles into a
 2-phase limit cycle on its own. That is the hypothesis the next measurement has to test directly, by comparing the
 eight ranks' replay times within one replay rather than only rank 0's.
+
+#### 13.ar.46 The KV L2 prefetch is what makes the fast branch: switching it off costs 356 us and removes the
+fast branch entirely, so the 2-cycle is the prefetch failing, not a separate phenomenon
+
+13.ar.43-45 treated the alternation as a separate problem from the kernels. It is not: the fast branch *is* the
+prefetch, and measuring what the prefetch is worth shows it. Two `-D` switches were added to price it
+(`SA_NO_PF_WIN` for the window's W rows before the rounds wait on them, `SA_NO_PF_CK` for the compressed rows in
+`load_ids`), each a pure measurement switch. 40 layers, position 31906, 20 reps, logits bit-identical
+(`57d70989706dc2ea...`) in every arm:
+
+| | median | p10 | p90 |
+| --- | --- | --- | --- |
+| default (both on) | **3206.7** | 2859 | 3580 |
+| window prefetch off | **3562.5** | 2875.5 | 3590.3 |
+| window and compressed off | **3572.9** | 2869.4 | 3603.0 |
+
+The window prefetch is worth **~346 of the 356 us**; the compressed rows are worth ~10.
+
+What the shape of that says is the important part. **p10 does not move** (2859 / 2875.5 / 2869.4) and neither does p90
+(3580 / 3590.3 / 3603.0). Only the median moves, and it moves all the way onto the slow branch's value. So the
+prefetch does not make the fast branch faster -- it decides whether the fast branch exists at all. With it off, every
+replay is a slow replay; with it on, roughly half are.
+
+That reframes 13.ar.43-45. The uniform loss of overlap at all 79 boundaries, the retirement spread collapsing from 25
+to 17 us, the 2-cycle surviving a pinned launch number, a cold L2, a locked clock and a full synchronise -- all of
+that is the same thing seen from different sides: on a replay where the prefetched rows do arrive early enough, each
+launch's CTAs retire over a wide window and the next launch overlaps it; when they do not, the CTAs retire together.
+The prefetch is not a victim of the alternation, it is upstream of it.
+
+Which also explains why the memory-side lookahead the section opened with is not a small addition. It is the
+mechanism that already carries 356 us, so the question is not whether to add prefetch but why an identical prefetch
+lands differently on consecutive replays -- with the same addresses, since the buffers are graph-bound and the replay
+is a graph replay. That last point is the contradiction to resolve: `SA_NO_PF_WIN` is a compile-time constant, the
+addresses it prefetches are the same every replay, and the flush that would empty L2 before the replay changes
+nothing (13.ar.45). What differs between two replays of one graph is therefore not in this task's addresses but in
+what the rest of the chain did to L2 before this task issued its prefetches.
