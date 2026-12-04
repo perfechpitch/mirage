@@ -456,6 +456,7 @@ EG_X_ON = os.environ.get("DSV41_EG_X", "0") != "0"
 # and its edges can never be programmatic because a torch kernel emits no launch_dependents. The fused kernel is
 # bit-identical to the chain (5120 of 5120 bits) and does both halves of the handshake, so its edges can convert.
 EG_PN = os.environ.get("DSV41_EG_PN", "0") != "0"
+RBIND = os.environ.get("DSV41_EG_RBIND", "0") != "0"
 EG_KV = {}       # per Engram host layer: (kv view, keep-alive, multicast address)
 GATE_K = {}      # per Engram host layer: (the standalone gate kernel, its tensors)
 # DSV41_E2E_SIG: print a bitwise fingerprint of the logits after every step (rank 0). Every step repeats the same
@@ -1583,6 +1584,13 @@ def _segment(lo: int, hi: int) -> None:
             # Without EG_X, keep R_EG.copy_ (12.59.20: bare view alone did not fix hopin1 while derive was captured).
             if EG_X_ON:
                 _SR = moe[i - 1].w["streams_eg"].view(T, HC, HID)
+            elif RBIND:
+                # (13.ar.34) DSV41_EG_RBIND: bind R' where the MoE already wrote it instead of copying it into
+                # R_EG. streams_eg is a static buffer of the producing layer, so its address is fixed for the
+                # graph -- the copy exists only because 12.59.20 could not bind the view while the derive chain
+                # was captured. With the derive now one kernel (13.ar.32) there is nothing left to alias, and
+                # this removes one memcpy node and its two synchronous edges from every Engram boundary.
+                _SR = moe[i - 1].w["streams_eg"].view(T, HC, HID)
             else:
                 R_EG.copy_(moe[i - 1].w["streams_eg"].view(T, HC, HID))
                 _SR = R_EG
@@ -2227,6 +2235,25 @@ def step():
                         log(f"    span sum {_tot:.1f} us  gaps " +
                             " ".join(f"{_launches[i + 1][0]}={_g:.0f}" for i, _g in enumerate(_gaps)))
                         log("    spans " + " ".join(f"{_n2}={_ee:.0f}" for _n2, _ee, _ in _parts))
+                    # (13.ar.34) the Engram boundary's own breakdown, from CUPTI-free wall stamps on the stream: time
+                    # moe[i-1] until the fused kernel starts, the fused kernel itself, and it until attn[i] starts.
+                    if os.environ.get("DSV41_E2E_EG_DIVIDE", "0") != "0" and RANK == 0:
+                        for _L in EG_LAYERS:
+                            if not (0 < _L < a.layers):
+                                continue
+                            _k = torch.cuda.Event(True)
+                            _k.record()
+                            torch.cuda.synchronize()
+                            _e = []
+                            for _ in range(3):
+                                _p = torch.cuda.Event(True)
+                                _p.record()
+                                eg_next_x_into(X_EG[0], moe[_L - 1], _L, dev)
+                                _q = torch.cuda.Event(True)
+                                _q.record()
+                                torch.cuda.synchronize()
+                                _e.append(_p.elapsed_time(_q) * 1e3)
+                            log(f"    eg-divide L{_L}: fused kernel alone {min(_e):.2f} us (of 3)")
                 _ga = None
                 if RANK == 0 and _gen0 is not None:
                     _ga = attn[0].sk.read_gen()
@@ -2254,6 +2281,13 @@ def step():
                 eg_next_x_into(X_EG[0], moe[i - 1], i, dev)
             _SX = X_EG
             if EG_X_ON:
+                _SR = moe[i - 1].w["streams_eg"].view(T, HC, HID)
+            elif RBIND:
+                # (13.ar.34) DSV41_EG_RBIND: bind R' where the MoE already wrote it instead of copying it into
+                # R_EG. streams_eg is a static buffer of the producing layer, so its address is fixed for the
+                # graph -- the copy exists only because 12.59.20 could not bind the view while the derive chain
+                # was captured. With the derive now one kernel (13.ar.32) there is nothing left to alias, and
+                # this removes one memcpy node and its two synchronous edges from every Engram boundary.
                 _SR = moe[i - 1].w["streams_eg"].view(T, HC, HID)
             else:
                 R_EG.copy_(moe[i - 1].w["streams_eg"].view(T, HC, HID))

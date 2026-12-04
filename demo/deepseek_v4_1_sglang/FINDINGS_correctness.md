@@ -11494,3 +11494,29 @@ What this does not do: the two `type1` nodes at each Engram boundary are still t
 graph structure -- only free of the 34 torch launches that made it cost 52 us. The next measurement is what those nodes
 are and whether the derivation can move into the attention megakernel itself (which would remove the launch, not just
 shrink it).
+
+#### 13.ar.33 What the fused kernel leaves on the table: the boundary is 42 us, the kernel's own work is 15
+
+With `EGPN=1` the two Engram boundaries stop being 67 and 65 us and become **42 and 43 us** in a fast replay (50 and 52
+in a slow one), from the same absolute-stamp gaps as 13.ar.30 (`runs/e2e40_gappn.Mxw9Vg`; a plain boundary is 12-13).
+That is the 45-50 us a step the end-to-end mean shows (3245.4 and 3256.3 against 3301.4).
+
+The fused kernel on its own is 14.66 us median / 13.02 min back to back on an idle stream, and 9.44 us a launch in
+throughput. So a 42 us boundary is roughly 13 us of "a plain boundary" plus 15 us of kernel plus ~14 us that is neither:
+the kernel's launch, and the wait for the store it reads to land.
+
+Two things this rules out. The 2 memcpy nodes at each boundary are not worth removing: `DSV41_EG_RBIND=1` binds R''
+where the MoE wrote it instead of copying it into R_EG, which takes the graph from 85 edges to 83, `skip_mine` from 8 to
+4 and `skip_prog` from 77 to 79 -- **bit-identical logits** (`57d70989706dc2ea`, argmax 343, sum +342429.875000) -- and
+the mean does not move (3250.8 against 3245.4/3256.3, inside the noise of a two-peaked sample). Converting those two
+edges releases no new overlap because the fused kernel's prologue already absorbs the wait: edges are not the binding
+constraint here, and no further edge conversion will be.
+
+And the timing of the kernel from inside the step is not a measurement of the kernel: `DSV41_E2E_EG_DIVIDE=1` calls
+`eg_next_x_into` on its own after a synchronize, which reads buffers no megakernel has just written, and reports 43-53 us
+for a kernel whose self-contained time is 14.7. That number is a measurement of the read, not of the work, and should not
+be quoted as the kernel's cost.
+
+So the remaining ~29 us a boundary is launch plus dependency latency, not arithmetic. Removing it means not launching:
+the derivation as a task inside the attention megakernel that consumes it, which drops the launch and its two edges
+entirely instead of making them cheaper. That is the next thing to build.
