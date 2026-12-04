@@ -11242,3 +11242,29 @@ generated layer sources can be its carrier.
 Default configuration re-measured after the host-side changes of this section (the `par_stride` helper is exactly
 `bytes` when `DSV41_PAR_ALIGN` is unset, so the allocation is unchanged; `runs/e2e40_base_recheck.M9tUhs`,
 `REPS=10`): min 3009.3, median 3751.8, mean 3408.3 us -- the same 3408-3412 us band as before, so no regression.
+#### 13.ar.22 Clocks are not the carrier, and neither is the step boundary's drain
+
+The slow step runs every kernel ~25% slower (13.ar.18: attention +434 us, MoE +312 us, the host-side gap +9 us and flat)
+and the penalty scales with the work (175 us at 10 layers, 730 us at 40), which is the signature of a throughput
+difference rather than of a stall. Two measurements remove the two obvious throughput suspects.
+
+Clocks. `-lgc 2032,2032` pins the SM clock in hardware; the card then holds 1905 MHz under load. Under that pin the
+steps still alternate: `runs/e2e40_nopdl.vyln6e` reads 3262.9 3914.8 3183.1 3885.4 3173.5 3901.5 3181.9 3892.0 --
+same two peaks, same 1:1 order. Reading NVML at the end of every step instead of sampling from outside
+(`DSV41_E2E_CLOCKS`, `runs/e2e40_clkstep.zExL5k`) gives the same answer per step: sm 1905, mem 3996, 247 W on all ten,
+fast and slow alike, while the step times read 3065.8 to 4388.9. A clock sampled from outside aliases against a step
+that alternates at ~147 Hz, which is why this is read at the step; the reading is constant either way. Frequency,
+memory clock and power are excluded.
+
+The drain. PDL is already on in the measured configuration (`GPDL=1`, `EPDL=2`), so overlapping the next launch's
+prologue with the current one's drain is the shipped state and not something left to try, and `GPDL=0 EPDL=0`
+(13.ar.18) removes those edges entirely with the alternation intact. The decisive fact is the back-to-back replays of
+13.ar.19/13.ar.21: two `replay()` calls with no host synchronize, no memset, no drain of any kind between them still
+alternate (~3600 then ~2900), and an odd number of replays a step moves the phase while an even number does not. So the
+step boundary's drain cannot be the carrier -- the flip happens with no boundary at all, once per graph launch.
+
+Both results are consistent with 13.ar.21's invariant and with each other: the state flips once per `cudaGraphLaunch`,
+it is invisible to SM clock, memory clock, power, and the number of launches a step contains is what decides whether a
+step's readings alternate. Whatever it is lives in the graph launch path, outside `include/mirage`, the generated
+layers and the buffers they own -- `gen` was pinned (13.ar.20) and the two half-buffers were made congruent
+(13.ar.17) with no effect.

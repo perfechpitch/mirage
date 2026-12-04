@@ -420,6 +420,7 @@ HOP_SYNC = os.environ.get("DSV41_E2E_HOP_SYNC", "0") != "0"   # diagnosis: synch
 HOP_RESET = os.environ.get("DSV41_E2E_HOP_RESET", "0") != "0"
 HOP_ATTN = os.environ.get("DSV41_E2E_HOP_ATTN", "1") != "0"   # 0: keep the attention's static post (only the MoE hops)
 HOP_PTR = os.environ.get("DSV41_E2E_HOP_PTR", "0") != "0"     # diagnosis: print hop input/output pointers + ring state
+_NVB = None   # (13.ar.22) the NVML handle for DSV41_E2E_CLOCKS
 STEP_BAR = os.environ.get("DSV41_E2E_STEP_BAR", "0") != "0"   # diagnosis: a cross-rank barrier at the step boundary
 CUTS = [int(v) for v in os.environ.get("DSV41_E2E_CUTS", "").split(",") if v.strip()]   # diagnosis: explicit segment cuts
 DERIVE_MODE = os.environ.get("DSV41_E2E_DERIVE", "full")   # diagnosis: "full" (capture the chain) or "copy" (12.59.21)
@@ -3064,6 +3065,21 @@ for _ in range(a.reps):
     if os.environ.get("DSV41_E2E_KVGEN", "0") == "2":   # per step: exactly one generation per step, under the same sync
         _kv_census(f"step {_ + 1}")
     evs.append(start.elapsed_time(end) * 1e3)
+    # (13.ar.22) DSV41_E2E_CLOCKS: the SM and memory clock and the power draw right after the step, next to its time.
+    # The slow steps run every kernel ~25% slower (13.ar.18), with the host-side gap unchanged, and the penalty scales
+    # with the layer count (175 us at 10, 730 at 40) -- the signature of a throughput difference and not of a stall,
+    # so the clock is read at the step instead of sampled from outside (a 3.4 ms step alternating at ~147 Hz aliases
+    # against any sampler slower than the step).
+    if os.environ.get("DSV41_E2E_CLOCKS", "0") != "0" and RANK == 0:
+        if _NVB is None:
+            import pynvml as _nv
+            _nv.nvmlInit()
+            _NVB = (_nv, _nv.nvmlDeviceGetHandleByIndex(0))
+        _nv, _h = _NVB
+        _sm = _nv.nvmlDeviceGetClockInfo(_h, _nv.NVML_CLOCK_SM)
+        _mem = _nv.nvmlDeviceGetClockInfo(_h, _nv.NVML_CLOCK_MEM)
+        _pw = _nv.nvmlDeviceGetPowerUsage(_h) / 1000.0
+        log(f"  clk {_ + 1}: sm {_sm} mem {_mem} pwr {_pw:.0f} W  step {evs[-1]:.1f} us")
     if os.environ.get("DSV41_E2E_STEPS", "0") != "0" and RANK == 0:
         log(f"  step {_ + 1}: {evs[-1]:.1f} us")
     if os.environ.get("DSV41_E2E_STEP_SPANS", "0") != "0" and RANK == 0 and not FUSE:
