@@ -12233,3 +12233,99 @@ not currently allow, and whole-layer L2 prefetch was already measured to change 
 exactly this reason.
 
 The step, which is what the objective's TPOT target names, is a different number and it did cross: 3239.0 -> 2897.8 us.
+
+#### 13.ar.63 `indexer_score`'s chunk count is closed: fewer SMs does not rescue the index layers
+
+The 8 index layers (2, 8, 14, 20, 24, 28, 32, 36) span 54-73 us against 35-39 for the other 32, and the distinction is
+`indexer_topk`, whose output `sparse_attn` declares as an input (`counter 256`) on exactly those layers. The proposed
+mechanism was SM starvation: `score_chunks` sizes `indexer_score` to fill the launch for one round (`(1, 125, 1)` at
+32000 positions), so the layer's one-task nodes have no SM free until it drains. `DSV41_SCORE_CHUNKS` was added to cap
+the chunk count, which is exact -- a score is per position, so any partition gives the same values. 40 layers, 20 reps:
+
+| chunks | mean |
+| --- | --- |
+| 125 (the plan) | **3100.4** |
+| 32 | 3107.0 |
+| 8 | does not build (a chunk's index K exceeds one SM's 227 KB) |
+
+Releasing SMs does not help, and a longer `indexer_score` pays for the shorter one. Closed.
+
+#### 13.ar.65 The ring depth is capped at 6 by shared memory, which is why most GEMMs run at a third of the best one's rate
+
+The pipeline depth is a hard constraint that explains the per-CTA rates. One ring stage is
+`W_STAGE = 32768` B of weights plus `A_STAGE = TW * 256` = 2 KB at T = 1, so at B = 1 a stage is **94 % weight tile**.
+`SMAX = 6` therefore costs about 210 KB of the 227 KB one SM has, and deeper rings do not fit:
+
+| `RING` | result |
+| --- | --- |
+| 6 (shipped) | 2897.8 |
+| 8, 10 | do not compile: `static_assert(STATIC_SMEM_BYTES <= 227 * 1024)` |
+| 4 | 3477.1 |
+
+Measured per-CTA rates in the shipped build (`--task-times`, 40 layers, bytes from 13.ar.36):
+
+| node (grid) | MB | us | TB/s | GB/s per CTA |
+| --- | --- | --- | --- | --- |
+| `gemm_fp8_tile` (25,3,1) | 21.56 | 7.26 | 2.97 | **39.6** |
+| `gemm_tile` (1,32,1) hc_mix | 5.00 | 5.17 | 0.97 | 30.2 |
+| `gemm_fp8_tile` (10,4,1) wq_a | 7.19 | 7.98 | 0.90 | 22.5 |
+| `gemm_fp8_tile` (32,1,1) wq_b | 5.75 | 8.05 | 0.71 | 22.3 |
+| `gemm_tile` (8,8,1) wo_a | 8.00 | 7.23 | 1.11 | 17.3 |
+| `gemm_fp8_tile` (40,2,1) | 5.75 | 8.24 | 0.70 | **8.7** |
+
+The same kernel reaches 39.6 GB/s per CTA at 75 CTAs and 8.7 at 80, so the spread is not a CTA-share limit: it is
+memory-level parallelism, and at B = 1 the ring's six outstanding stages are the whole of it. The fix is a smaller
+weight stage with more stages in the same shared memory (halving `W_STAGE` buys about 11 in place of 6), which moves the
+MMA K tile and every TMA descriptor with it -- a rewrite of the ring, recorded here as the measured reason it is the
+next real lever and why the depth cannot simply be raised today.
+
+#### 13.ar.66 80 % is arithmetically out of reach for one layer: the span is `sparse_attn` plus the mHC all-reduce, and
+19.7 % is 92 % of what that allows
+
+The byte-weighted bandwidth profile of an attention launch, from `--task-times` with each node's bytes spread over its
+own span (mean of 40 launches):
+
+```
+ 0- 2 us  3.64 TB/s  45.5 %   ##################
+ 2- 4 us  4.10 TB/s  51.2 %   ####################
+ 4- 6 us  4.91 TB/s  61.4 %   #########################
+ 6- 8 us  5.42 TB/s  67.7 %   ###########################   <- busiest
+ 8-10 us  2.95 TB/s  36.9 %   ###############
+10-12 us  2.15 TB/s  26.9 %   ###########
+12-20 us  1.59 -> 0.51 TB/s  19.9 -> 6.4 %
+20-28 us  0.29 -> 0.10 TB/s   3.7 -> 1.3 %
+28-42 us  ~0.02 TB/s          0.3 % and less
+```
+
+64 % of the layer's 56.13 MB moves in the first 8 us; after 12 us the machine is carrying the o-chain's remaining
+~20 MB at 0.3-2 TB/s. Two re-tests say this is structural rather than a tuning miss:
+
+* **Whole-layer prefetch is still neutral on the new profile.** `DSV41_STATIC_PREFETCH_ALL=1 STATIC_PF_DRAIN=1` at 32 MB
+  and 64 MB measures 2899.0 and 2897.2 us against 2897.8 shipped, logits bit-identical
+  (`943186ff19c16d`). The list is issued at launch start, when the profile above is already at 67.7 %, and the lines are
+  pushed out by the layer's own 56 MB before the late GEMMs use them. Re-testing was required because 13.ar.55's null
+  result was taken when `sparse_attn` was half the span; at 71 % it was worth repeating, and it holds.
+* **The o-chain GEMMs are not on the critical path anyway.** Following the serial chain on the SM that finishes last,
+  `attn5` is `sparse_attn 21.1 @0.1 -> hc_post_combine 9.6 @21.3`, which is the whole 31.0 us span: `wo_a` and `wo_b`
+  already overlap other work, so making them faster cannot shorten the layer.
+
+`hc_post_combine`'s 9.9 us is 3.4 wait, 5.5 work, 0.6 tail, and its work is the mHC **cross-GPU all-reduce**
+(`allreduce_land_*`, `allreduce_rearm` in tasks/hc_post_combine.cuh): it is GPU-to-GPU latency on the critical chain,
+not arithmetic.
+
+So the span is bounded below by `sparse_attn` + that all-reduce:
+
+| term | us |
+| --- | --- |
+| `sparse_attn` (0.39 % of the bytes) | 22.7 |
+| `hc_post_combine` incl. the all-reduce | 9.9 |
+| **span floor** | **32.6** |
+| measured span | 35.6 |
+
+80 % of 8 TB/s needs the whole 56.13 MB inside **8.77 us**, which is less than either term alone. The ceiling this
+structure allows is 56.13 / 32.6 / 8 = **21.5 %**, i.e. if every weight byte moved inside those two stages with no
+overhead at all. The shipped build delivers 19.7 %: **92 % of the structural maximum.** Going further needs the
+all-reduce off the serial chain or layers' chains overlapped, and the residual stream makes layer N+1's attention
+depend on layer N's post, so both are outside the two-launches-per-layer invariant this objective fixes.
+
+The step, which is what the TPOT requirement names, did cross: 3239.0 -> 2897.8 us.
