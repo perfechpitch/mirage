@@ -11375,18 +11375,25 @@ must not be started early. The graph edges are already as programmatic as this g
 Of the 30 us difference only ~10 us is inside the launches and ~21 us is the gaps between them. At 40 layers that gap
 cost is what the overlap hides and what reappears as the ~9 us a launch of the task phase, which is consistent with
 13.ar.27 and points the next experiment at the launch boundary rather than at either kernel's arithmetic.
-#### 13.ar.29 L2 weight prefetch is neutral here, because the window it was built to fill does not exist
+#### 13.ar.29 The L2 weight prefetch is compiled in and runs, and is neutral -- because its wait window is 1.2 us
 
-`DSV41_STATIC_PREFETCH_MB` was never measured on DSV41. It pulls a layer's first GEMMs' weights into L2 with the CTAs
-that are still waiting in the prologue, and its stated premise is that the prologue "sits at the TP start barrier for
-~18 us". Under the serving build that premise is false: 13.ar.25 measures `entry -> start_barrier` at 1.2 us in slow
-and fast replays alike. There is no idle window to prefetch into.
+`DSV41_STATIC_PREFETCH_MB` had never been measured on DSV41. It is real: at 64 MB the generated kernels carry
+`#define STATIC_L2_PREFETCH 6` (attention, six weight tensors) and `5` (MoE), so `l2_prefetch_weights` found and listed
+them. (The first run looked as though it had not: the run printed no prefetch line at all. That was a missing print,
+not a missing prefetch -- `_PF["bytes"]` was accumulated and never reported. `dsv41_static_layer.py` now prints the
+listed megabytes once, so an empty prefetch and a neutral one no longer look alike.)
 
-Measured at 64 MB (`runs/e2e40_pf64.ih9Qfa`, 40 layers, position 31906, 10 steps, `NOSYNC=1`): mean 3301.9 us, min
-2898.1, median 3638.2 -- against the default's mean 3301.4, min 2920.6, median 3624.2 (`e2e40_hashnosync.F4eMmo`). The
-difference is inside the run-to-run noise of this machine. The post-loop logits stay bit-identical
-(sha256 57d70989706dc2ea, argmax 343), which is what a pure cache hint should do.
+Timing, 40 layers, position 31906, 10 steps, `NOSYNC=1` (`runs/e2e40_pf64.ih9Qfa`): mean 3301.9 us, min 2898.1,
+median 3638.2, against the default's mean 3301.4, min 2920.6, median 3624.2 (`e2e40_hashnosync.F4eMmo`). Neutral, and
+the post-loop logits stay bit-identical (sha256 57d70989706dc2ea, argmax 343), as a cache hint should.
 
-So the knob is neutral rather than harmful, and it stays off (0, the default). Any prefetch aimed at the prologue is
-aiming at 1.2 us; 13.ar.27/13.ar.28 put the recoverable time at the launch boundary and in the overlap between
-launches, which is a different place.
+The mechanism is the window, not the budget. `kernel_begin` copies the batches inside
+`while ((int)(cnt_ld(g.arrive) - gen * gridDim.x) < 0)` -- it prefetches only while it is still waiting for the other
+SMs to arrive at the start barrier. 13.ar.25 measures that window at 1.2 us. Enabling the prefetch does not lengthen
+it: `runs/e2e40_pfspan.R3QlwS` (64 MB, `DSV41_E2E_REPLAY_SPAN=1`) reads `entry->barrier` 1.0-1.3 us across replays,
+against 1.2 us with the prefetch off, and the alternation is unchanged (3616.9 / 2888.3 / 3594.2 / 2880.4 / 3613.0 /
+2892.0). A prologue that does not grow while copying megabytes means it copied almost nothing: the loop finds the
+barrier already passed and leaves without claiming a batch.
+
+So the knob is neutral rather than harmful and stays off (0). Any prefetch aimed at the prologue is aiming at 1.2 us;
+13.ar.27/13.ar.28 put the recoverable time at the launch boundary and in the overlap between launches.

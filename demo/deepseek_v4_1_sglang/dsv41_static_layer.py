@@ -157,6 +157,13 @@ def _install_l2_prefetch(mb: float) -> None:
         except Exception:      # (a graph with neither core: nothing to stop at)
             n = 0
         _PF["bytes"] += n
+        # (13.ar.29) report it: the list is what STATIC_L2_PREFETCH compiles into the layer, and without this line a run
+        # that prefetched nothing and a run that prefetched and gained nothing look the same in the log.
+        if n and not _PF.get("reported"):
+            _PF["reported"] = True
+            import sys as _sys
+            print(f"[pf] L2 prefetch on: {n / 2 ** 20:.1f} MB listed for the first layer "
+                  f"({len(getattr(self, '_prefetch', []))} ranges)", file=_sys.stderr, flush=True)
         return orig(self, *a, **k)
 
     _smk.StaticMegakernel.compile_static = compile_static
