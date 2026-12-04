@@ -2200,8 +2200,18 @@ def step():
                         _nm2, _ee, _eb = _parts[0]
                         log(f"    span entry->bar {_eb:.1f} us  bar->end {_ee - _eb:.1f} us  entry->end {_ee:.1f} us")
                     else:
-                        log(f"    span sum {_tot:.1f} us  " +
-                            " ".join(f"{_n2}={_ee:.0f}" for _n2, _ee, _ in _parts))
+                        # (13.ar.30) the gap in front of each launch: previous end -> this entry, from the absolute
+                        # stamps. A boundary with the Engram torch chain between the two megakernels (EG_LAYERS: the
+                        # chain sits after moe[L-1] and before attn[L]) shows it as a gap, a plain boundary does not.
+                        _abs = []
+                        for _nm2, _sk2 in _launches:
+                            _ld = _sk2.layout()
+                            _st = _H2(_sk2)._array(0, "stamps", _np2.int64).reshape(_ld["num_sms"], _ld["num_stamps"])
+                            _abs.append((int(_st[:, _ld["stamp_start"]].min()), int(_st[:, _ld["stamp_end"]].max())))
+                        _gaps = [(_abs[i][0] - _abs[i - 1][1]) / 1e3 for i in range(1, len(_abs))]
+                        log(f"    span sum {_tot:.1f} us  gaps " +
+                            " ".join(f"{_launches[i + 1][0]}={_g:.0f}" for i, _g in enumerate(_gaps)))
+                        log("    spans " + " ".join(f"{_n2}={_ee:.0f}" for _n2, _ee, _ in _parts))
                 _ga = None
                 if RANK == 0 and _gen0 is not None:
                     _ga = attn[0].sk.read_gen()

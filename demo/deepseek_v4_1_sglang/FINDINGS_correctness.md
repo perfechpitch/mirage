@@ -11397,3 +11397,64 @@ barrier already passed and leaves without claiming a batch.
 
 So the knob is neutral rather than harmful and stays off (0). Any prefetch aimed at the prologue is aiming at 1.2 us;
 13.ar.27/13.ar.28 put the recoverable time at the launch boundary and in the overlap between launches.
+#### 13.ar.30 The 34 non-megakernel edges are the Engram norm chain: ~52 us a boundary, ~105 us a step
+
+`GRAPH_PDL=2` prints every graph node with its symbol. The 40-layer step's graph has 114 nodes: 80 megakernels and 34
+other kernels. The others are not scattered -- they form one contiguous chain between `moe[k]` and `attn[k+1]`, and
+`EG_LAYERS` is `[1, 14]`, i.e. two such boundaries a step:
+
+```
+0: layer_kernel (attn0)      copy, mul, reduce Sum, bf16 copy, copy,
+1: layer_kernel (moe0)       mul, reduce Mean, add, rsqrt, mul, mul,
+2..17: 16 torch kernels      bf16 copy                    <- the chain
+18: layer_kernel (attn1)     (then the same again at layer 14)
+```
+
+It is `_apply_pre_into` (`e2e_decode.py`), the Engram layer's pre-combine plus RMSNorm: `y = sum_hc(R_hc * pre_hc)`, a
+bf16 round trip, then `y * rsqrt(mean(y^2) + eps) * gamma`, written as 14-17 separate torch launches over a tensor of
+`HC * HID` elements -- about 28K, since T is 1.
+
+What it costs, from the absolute `STAMP_START`/`STAMP_END` of every launch (`DSV41_E2E_REPLAY_SPAN=2`, gap = this
+launch's entry minus the previous launch's end, `runs/e2e40_gaps.DVgKav`):
+
+| boundary | gap, fast replay | gap, slow replay |
+|---|---|---|
+| a plain one (a2..a13, a15..a39) | 12-13 us | 14-15 us |
+| the Engram one at a0 -> a1 | **67 us** | **72 us** |
+| the Engram one at a13 -> a14 | **65 us** | **72 us** |
+
+So the chain is ~52-55 us more than a plain boundary, twice a step: **~105 us**. It is pure serialisation -- attn[k+1]
+cannot start until the whole chain has finished and the chain cannot start until moe[k] has -- and its cost is the same
+in fast and slow replays, so it is not part of the alternation. It is the largest single overhead located so far.
+
+#### 13.ar.31 That chain can be fused, and the fused version already exists -- but the device path computes different math
+
+The chain's arithmetic is already in the kernel. `tasks/hc_pre.cuh` computes `pre = sigmoid(z[0:HC]) + hc_eps`, then
+`x = RMSNorm(sum_i pre_i R_i) gamma`, described as SGLang's `mhc_pre_big_fuse_with_norm` -- the same sum, the same bf16
+round, the same `rsqrt(mean + eps)`, in one task. `tasks/engram_gate.cuh`'s `NX` block does the same thing inline for
+the next attention's input. So the fusion is not a kernel to write; it is a binding to use.
+
+`DSV41_EG_X=1` uses it (`runs/e2e40_egx.tsx8W5`), and the graph is the proof: **79 edges, 80 nodes, `skip_mine=0
+skip_prog=79`** -- every torch node gone, every edge programmatic, where the chain's edges used to be synchronous. The
+step gets faster: mean **3243.7 us** against 3301.4 for the same configuration without it (min 2850.8, median 3560.3).
+
+It cannot be used as it stands, because it does not compute the same thing. Against the golden logits of the same row
+and position:
+
+| path | relRMS against golden | argmax |
+|---|---|---|
+| the host chain (the shipped path) | **0.0407** | 343 |
+| `DSV41_EG_X=1` | **0.1907** | 343 |
+
+4.7x the error of the validated path, and `EG_X` against the host path is 0.1984 -- a different result, not a rounding
+difference. The top-1 token survives (343 either way), which is why only relRMS separates them. The two are supposed to
+agree: both read a `pre` the kernel's own `hc_coef` task wrote (`pre = sigmoid(z[:HC]) + eps`), both round the weighted
+sum to bf16 before the sum of squares, and `engram_gate.cuh`'s loop covers all H. The difference is in the `R''` the two
+read or in how the gate's tasks accumulate it (`engram_gate.cuh` NX reads `out`, the per-task `R''` store, while the host
+path reads the finished `streams_eg`); that is where the next measurement goes.
+
+What this settles: the target is real and it is worth ~58 us measured (and more, since it also removes two sync
+boundaries from the graph), and PDL cannot get there on its own -- a torch kernel does not emit
+`griddepcontrol.launch_dependents`, so converting those edges would let the next launch start while the chain is still
+writing what it reads. Fusing them into the one kernel that already exists is the way in, and the remaining work is
+numerical, not structural.
