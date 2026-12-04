@@ -2061,7 +2061,10 @@ HOPIN = {}       # per layer, the hop's x (the TP partial it publishes)
 
 def step():
     _STEP_NO[0] += 1
-    STEP_GEN.add_(1)   # (12.59.6) every rank the same value: the 3-generation kv reads gen % 3
+    # (13.ar.18) DIAGNOSIS: DSV41_E2E_STEP_GEN_PIN keeps the generation constant, so the step's device state no
+    # longer advances; the question it answers is whether the step alternation is carried by the generation at all.
+    if os.environ.get("DSV41_E2E_STEP_GEN_PIN", "0") == "0":
+        STEP_GEN.add_(1)   # (12.59.6) every rank the same value: the 3-generation kv reads gen % 3
     if STEP_GEN_OFF is not None:   # (12.59.10) the gate's index, deliberately off: the sentinel's negative control
         STEP_GEN_OFF.copy_(STEP_GEN).add_(GATE_GEN_OFF)
     """One decode step: the layers' launches in order (the last MoE's kernel also runs the head), as 3 graph replays
@@ -2098,6 +2101,11 @@ def step():
         HOP._mailbox.view(torch.int16).fill_(-32768)
         if HOP_SYNC:                         # diagnosis: is the re-arm ordered before the replay?
             torch.cuda.synchronize(dev)
+    # (13.ar.18) DIAGNOSIS: DSV41_E2E_HEAD_SYNC drains the step's one host-side op (the generation bump) before the
+    # graph is launched, so the replay's head (reset_gen) cannot race a kernel still in flight from the host stream.
+    # The question it answers is whether the step alternation comes from the step boundary's ordering.
+    if os.environ.get("DSV41_E2E_HEAD_SYNC", "0") != "0":
+        torch.cuda.synchronize(dev)
     if _G:
         for k, (lo, hi) in enumerate(_SEGS):
             if lo:

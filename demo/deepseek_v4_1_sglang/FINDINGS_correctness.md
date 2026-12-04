@@ -11092,3 +11092,41 @@ practice — the same kernel runs ~9.6 us a launch faster on one of them — and
 left in a set" from "the address the set lives at" is a build where the step's parity no longer decides the set. That is
 the next probe; it needs the reset target and the set count moved together, which the host code already derives from
 `par_bytes` and the counters' `NCNT`.
+#### 13.ar.18 The alternation is locked to the step index, not to the wall clock, and survives every software lever tested
+
+The step alternates between ~3025 and ~3790 us at 40 layers. This entry records what that is NOT. Every probe below was
+measured on the serving default (`NBAR=1`, `EPDL=2`, `SIGOFF=1`) with `DSV41_E2E_STEPS=1` and `REPS=8`, and every one of
+them left the 1:1 alternation intact.
+
+Inside the step both kernels are slower, not just the one that stalls. From `DSV41_E2E_STEP_SPANS=1`
+(`runs/e2e40_curve.drvRim`), a fast step against its slow neighbour is attention 1631.5 -> 2071.6 us (+27%), MoE
+973.6 -> 1300.1 us (+34%), and the gap between the kernels 543.4 -> 552.4 us (+9 us, flat). The spans are device
+`globaltimer` differences inside each launch on one GPU, so the step is not a stall that one launch pays for and the
+next inherits: the whole step runs slower, while the host-side gap does not move at all.
+
+| probe | what it removes | result |
+|---|---|---|
+| `FLUSH=300` (13.ar.17) | the previous step's reads still in L2 | unchanged (3017 / 3733) |
+| `XSETS=4` (13.ar.15) | the exchange region running out of generations | unchanged, 34 us slower |
+| `DSV41_E2E_STEP_BAR=1` | the 8 ranks drifting out of phase at the boundary | unchanged (min 3025.3, p90 3791.6) |
+| SM clock, sampled at 50 ms through a whole run | DVFS | 623 samples, all 2032 MHz |
+| power draw, same samples | an energy/power cap | 244 W median, 247 W p90, limit 1100 W; `clocks_throttle_reasons.active` 0 |
+| `DSV41_E2E_STEP_GEN_PIN=1` (new) | the per-step generation (`STEP_GEN`) the KV and Engram rings read | unchanged (min 3014.0, p90 3827.9) |
+| `DSV41_E2E_HEAD_SYNC=1` (new) | the replay's head racing the step's one host-side op | unchanged (min 3053.9, p90 3787.6) |
+| `LAYERS=10`, `REPS=12` | the alternation being a fixed wall-clock cycle | still 1:1 (815 / 990 us; a 0.9 ms step, not a 3.4 ms one), so it is locked to the step index |
+
+Correction to 13.ar.17's reading of the two-set selection. `dbuf_par` is not a per-step value: in the `NBAR` build
+`gen = g.gen_sm[L.sm_id]` and each SM increments it once per launch (`core.cuh`), so with two launches a layer attention
+takes one parity and the MoE the other, and both keep it from step to step -- the generated attention kernel does not
+reference `dbuf_par` at all, and the MoE uses it only for the `z_q` map pair. Whether the graph's `reset_gen` leaves the
+launch number where it was or not, the parity of that pair does not alternate a step, so the two sets are the same two
+sets in every step and cannot be what differs between them.
+
+What is left is a period-2 state that is a function of the step's work rather than of elapsed time (the 10-layer probe),
+invisible to the SM clock, the memory clock and the power meter (all constant), and unaffected by draining the step
+boundary on either side. The next probe is the programmatic handoff itself: `GPDL=0` (and `EPDL=0`) drop the
+graph-level and layer-level PDL edges, which are the only mechanism that couples one launch to the next inside the
+replay, and a build without them asks whether the alternation is carried by the handoff chain or present without it.
+
+Two diagnosis switches were added for this, both defaulting off: `DSV41_E2E_STEP_GEN_PIN` (keep `STEP_GEN` constant)
+and `DSV41_E2E_HEAD_SYNC` (drain the step's host op before the replay).
