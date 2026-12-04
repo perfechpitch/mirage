@@ -124,7 +124,9 @@ static_assert(!AR_TWOSHOT || (T == 64 && GPUS == 4),
 #ifndef STATIC_NO_START_BARRIER
 #error "STATIC_X_FLAG (H1) is a serving mode: it needs STATIC_NO_START_BARRIER"
 #endif
-constexpr int XFLAG_N = 32; // the post's tasks (hc_post_combine: 4 parts x T)
+// the post's tasks: hc_post_combine runs 4 parts of the hidden per token, so the word count
+// follows the graph's token count. 32 is the T=8 value this was developed on.
+constexpr int XFLAG_N = 4 * T;
 // static_host_rebind (host.cuh): "@xflag_out" this kernel's post words
 // ([XFLAG_N] uint32, zeroed, owned by the caller), "@xflag_in" the kernel
 // before's (0: the classic wait at the start). G starts zeroed (GpuState())

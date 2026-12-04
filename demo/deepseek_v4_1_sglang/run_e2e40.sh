@@ -29,7 +29,13 @@ export DSV41_MEGA_XLAYER_PDL=${XL:-0}
 export DSV41_MEGA_FUSE_CHAIN=0 DSV41_SA_MEGA_DSM=0 DSV41_SA_MEGA_NATIVE_KV=${NKV:-1}
 export DSV41_MEGA_PARITY_WIP=1 DSV41_GRAPH_PDL=${GPDL:-1}
 export DSV41_STATIC_TPB=1 DSV41_E2E_EG_ASYNC=1 STATIC_RING_STAGES_T16=${RING:-6}
-export DSV41_STATIC_FLAGS="-DSTATIC_RING_STAGES_T16=${RING:-6} ${EXTRA:-}"
+# NBAR (STATIC_NO_START_BARRIER, the serving build): the cross-GPU start barrier is gone; each buffer the start would
+# reset has two sets and launch n uses set n % 2, with only a programmatic (PDL) edge between the launches. Measured
+# 40 layers, position 31906: mean step 3525.3 us (min 3159.2), against 3920.8 us with the barrier, and every x_out and
+# the logits bit-identical to the barrier build (FINDINGS 13.ar.10). The step it gives up is spent on the next one, so
+# the mean is the rate and the median is one of the two peaks. NBAR=0 restores the start barrier.
+if [ "${NBAR:-1}" != "0" ]; then export DSV41_NBAR_FLAG=-DSTATIC_NO_START_BARRIER; else export DSV41_NBAR_FLAG=; fi
+export DSV41_STATIC_FLAGS="-DSTATIC_RING_STAGES_T16=${RING:-6} ${DSV41_NBAR_FLAG} ${EXTRA:-}"
 export DSV41_E2E_TEARDOWN_S=30 DSV41_HEAD_FP8=0 DSV41_MOE_XQ_Y=1
 # SMS: the SMs left out of the attention-side plan. 0 gives the attention launch all 148 CTAs; SMS=28 restores the
 # 120-CTA plan, which a cluster-8 slot needs to stay inside the device's 15 resident clusters.
@@ -54,7 +60,7 @@ OUT=$(mktemp -d "$ROOT/runs/e2e40_${TAG:-a}.XXXXXX")
 printf 'e2e40%s: %s\n' "${TAG:-a}" "$OUT"
 timeout -k 30s 3000s "$VENV/torchrun" --nnodes=1 --nproc_per_node=8 --rdzv-backend=c10d --rdzv-endpoint=localhost:0 \
   e2e_decode.py ${SPANS:+--spans} ${E2E_ARGS:-} --checkpoint "$ROOT/models/DeepSeek-V4.1-Flash-1017" --row 0 --pos 31906 --layers ${LAYERS:-40} \
-  --inputs-dir /tmp/dec_ref2 --reps ${REPS:-1} --warmup ${WARMUP:-0} --pdl 0 --flush-l2-mb 0 --out "$OUT" --dump "$OUT/dump" \
+  --inputs-dir /tmp/dec_ref2 --reps ${REPS:-1} --warmup ${WARMUP:-0} --pdl ${EPDL:-0} --flush-l2-mb 0 --out "$OUT" --dump "$OUT/dump" \
   > "$OUT/run.log" 2>&1
 rc=$?
 printf 'rc=%d\n' "$rc"

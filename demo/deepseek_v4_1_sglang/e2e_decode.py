@@ -3003,6 +3003,18 @@ for _ in range(a.reps):
     if os.environ.get("DSV41_E2E_KVGEN", "0") == "2":   # per step: exactly one generation per step, under the same sync
         _kv_census(f"step {_ + 1}")
     evs.append(start.elapsed_time(end) * 1e3)
+    if os.environ.get("DSV41_E2E_STEPS", "0") != "0" and RANK == 0:
+        log(f"  step {_ + 1}: {evs[-1]:.1f} us")
+    if os.environ.get("DSV41_E2E_STEP_SPANS", "0") != "0" and RANK == 0 and not FUSE:
+        from mirage.mpk.static_harness import Harness as _H
+        _as = sum(_H(attn[_i].sk).span_us() for _i in range(a.layers))
+        _ms = sum(_H(moe[_i].sk).span_us() for _i in range(a.layers))
+        log(f"  step {_ + 1} spans: attn {_as:.1f} moe {_ms:.1f} sum {_as + _ms:.1f} "
+            f"gap {evs[-1] - _as - _ms:.1f} us")
+        json.dump({"step": _ + 1, "step_us": evs[-1],
+                   "attn": [_H(attn[_i].sk).span_us() for _i in range(a.layers)],
+                   "moe": [_H(moe[_i].sk).span_us() for _i in range(a.layers)]},
+                  open(os.path.join(a.out, "step_spans_%d.json" % (_ + 1)), "w"))
     if HOSTT and RANK == 0:
         at, mo = _HW.get("attn", 0.0) * 1e6, _HW.get("moe", 0.0) * 1e6
         fu = _HW.get("fused", 0.0) * 1e6            # (--fuse-sublayers: one launch a layer, attn and moe above are 0)
@@ -3050,8 +3062,11 @@ if _prof is not None:
         print("[e2e] top 25 by cumulative time:", flush=True)
         st.sort_stats("cumulative")
         st.print_stats(25)
+_mean = sum(evs) / len(evs)
 log(f"{a.layers} layers at position {pos}: median step {med:.1f} us = {med / 1000:.2f} ms "
     f"(min {evs[0]:.1f}, p10 {evs[len(evs) // 10]:.1f}, p90 {evs[9 * len(evs) // 10]:.1f}); {1e6 / med:.0f} tok/s")
+log(f"  mean step {_mean:.1f} us = {_mean / 1000:.2f} ms ({1e6 / _mean:.0f} tok/s): the throughput number when the steps "
+    f"alternate; the median of a two-peaked sample is one peak, not the rate")
 if os.environ.get("DSV41_E2E_KVGEN", "0") != "0":
     _kv_census("end")
 if RANK == 0:

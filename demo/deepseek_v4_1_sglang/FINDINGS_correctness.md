@@ -10890,3 +10890,52 @@ Numerics: final logits relative RMS 0.04075, scale 1.011806, top-1 343/343 again
 #### 13.ar.9 `STATIC_SWIGLU_FINE=1`: 4233.0 us, 292 us slower
 
 One output tile per W2 queue entry (`n4 = 0`, `t1 = n2`) so no CTA claims a two-tile entry. 40 layers, five timed steps, otherwise the shipped defaults: **4233.0 us median / 4223.8 min** (`runs/e2e40_fine148.ROhTuJ/run.log`, exit 0) against 3940.5 us for the same defaults without the flag. The arm is 292.5 us slower, which reproduces the direction recorded at `STATIC_SWIGLU_FINE` in 12.62.51 (+40 us against that era's 3.664 ms plan): doubling the claim count costs more than the shorter tail saves. The flag stays off.
+
+#### 13.ar.10 `STATIC_NO_START_BARRIER` is the whole of the 13.ar.8 headroom: 3525.3 us mean, and the step alternates
+
+The 700 us that H1/X-flag appeared to bring belongs to `STATIC_NO_START_BARRIER`, not to the flag. Four arms, each 40
+layers at position 31906 with `run_e2e40.sh` otherwise unchanged, ten or twelve timed steps with the ordered print
+(`DSV41_E2E_STEPS=1`), and each step's own attention and MoE span sums (`DSV41_E2E_STEP_SPANS=1`):
+
+| arm | flags | fast steps | slow steps | mean | median |
+| --- | --- | --- | --- | --- | --- |
+| start barrier (13.ar.8 baseline) | none | 3920 flat | 3920 flat | 3920.8 | 3920.8 |
+| no start barrier | `-DSTATIC_NO_START_BARRIER` | 3159-3255 | 3849-3976 | **3525.3** | 3849.1 |
+| + H1 flag on the MoE | `+DSV41_X_FLAG=1` | 3176-3233 | 3876-3944 | 3543.6 | 3882.2 |
+| + H1 flag on both | `+DSV41_X_FLAG=1 DSV41_X_FLAG_ATTN=1` | 3193-3290 | 3894-3941 | 3560.4 | 3893.5 |
+
+Three findings:
+
+1. **The H1 flag is a loss, not a gain.** Adding it to either side costs 18-35 us a step and does not remove the
+   alternation. Stage A was therefore measured against a build that already had the barrier removed, and the
+   3940.5 -> 3269.7 us "x-flag" reading (`runs/e2e40_xflag3.E1CHy6`) is that build's fast step, with the median of a
+   two-peaked sample standing in for the rate. Its dumps are bit-identical to the barrier build's, so the flag's only
+   effect on the numbers is the barrier.
+2. **The alternation comes from the barrier's absence and nothing else.** The ordered print on the barrier build gives
+   twelve steps in 3909.7-4001.6 us; without it the same build alternates 3159.2 / 3975.7. A cross-rank host barrier at
+   the step boundary (`DSV41_E2E_STEP_BAR=1`) leaves the alternation unchanged (3538.0 us mean), so rank drift between
+   steps is not its cause.
+3. **It is uniform across the layers, not a tail.** Per-layer dumps (`step_spans_N.json`, `runs/e2e40_nbar_layers.ti7Vu1`)
+   show all 40 attention launches moving 36 -> 46 us and all 40 MoE launches 25 -> 31 us on the slow step.
+
+Per-step spans put the difference inside the kernels rather than in the gaps: the inter-launch gap is flat (579-611 us
+on both parities, against ~590 us with the barrier), while the kernel sums are 2642 us on the fast step (attn 1592 +
+moe 1050) and 3352 us on the slow one (attn 2053 + moe 1299). The slow step matches the barrier build's 2044 + 1304.
+
+Numerics: the no-barrier arm's 80 `x_out` files and `logits.bin` are bit-identical to the barrier arm
+(`runs/e2e40_nbar_only.287s2Y/dump` against `runs/e2e40_baseline148.qKnEyj/dump`) and all ten replay fingerprints read
+`same`. `NBAR=1` is the runner default now; `NBAR=0` restores the start barrier.
+
+#### 13.ar.11 PDL trigger levels: 1 races (numerics drift), 2 costs 77 us
+
+`STATIC_PDL_TRIGGER` defaults to 2 in `config.cuh`, while `run_e2e40.sh` was passing `--pdl 0`; both other levels were
+untested until now.
+
+- **`EPDL=1`** (`launch_dependents` at the kernel's first instruction): fast steps 2617-2628 us, slow ones 3514-3565 us,
+  mean 3086.0 us -- and from step 10 on `sig step: drift` with 157 tensors differing (`moe0.streams_out`, `attn1.x_out`,
+  `attn1.streams_out`, `moe1.x_out`). The trigger fires before the producer has stored anything, so the PDL edge is not a
+  data edge. Unusable as it stands.
+- **`EPDL=2`** (trigger after `residual_add`): numerics clean, all ten fingerprints `same`, 3997.2 us median and
+  4001.7 us mean -- 77 us slower than `--pdl 0` (3920.8), with the same flat per-step shape.
+
+Both stay off (`--pdl 0`).
