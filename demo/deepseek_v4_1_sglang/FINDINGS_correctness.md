@@ -11130,3 +11130,43 @@ replay, and a build without them asks whether the alternation is carried by the 
 
 Two diagnosis switches were added for this, both defaulting off: `DSV41_E2E_STEP_GEN_PIN` (keep `STEP_GEN` constant)
 and `DSV41_E2E_HEAD_SYNC` (drain the step's host op before the replay).
+#### 13.ar.19 The alternation is per graph launch, not per step
+
+A step here is exactly one `cudaGraphLaunch` (`if _G:` -> `_G[k].replay()`), so a step-index period and a launch-count
+period are indistinguishable from the step timings alone. `DSV41_E2E_EXTRA_REPLAYS=n` replays the captured graph n more
+times inside the step, each replay timed on its own, with no step boundary and no host op between them
+(`runs/e2e40_xrep.RLTgAS`, `REPS=6`, `EXTRA_REPLAYS=2`, 3 replays a step):
+
+| step | replay 1 | replay 2 | replay 3 | step total |
+|---|---|---|---|---|
+| 1 | 4266.0 (cold) | 2920.0 | 3594.0 | 9779.5 |
+| 2 | 2885.0 | 3600.9 | 2921.0 | 10337.5 |
+| 3 | 3592.6 | 2872.6 | 3578.5 | 9697.6 |
+| 4 | 2905.1 | 3608.9 | 2902.2 | 10386.8 |
+| 5 | 3605.0 | 2905.5 | 3614.8 | 9649.5 |
+| 6 | 2894.8 | 3602.5 | 2895.2 | 10362.8 |
+
+Numbering the replays continuously across the six steps, odd replays are ~3590-3615 us and even ones ~2873-2921 us, with
+no exception. The alternation is a property of the replay counter and runs straight through the step boundary. That is
+the whole reason the earlier probes failed: `STEP_BAR` (13.ar.18), `HEAD_SYNC`, `STEP_GEN_PIN` and the `LAYERS=10` step
+all change the step boundary, and none of them touches the replay counter, so none of them could matter. The two
+replays inside one step also answer the pipelining question: back-to-back replays with no host synchronization between
+them run at 2873-2921 us, against 3021-3053 us for the fast replay of a normal step, so ~150 us of the step is the
+host-side drain and event work around it and not the graph.
+
+What can carry a period-2 state over consecutive replays. `gen` advances once per launch and nothing resets it
+(`GRAPH_RESET` is off by default, and 13.ar.17's `reset_gen` note says why: it deadlocks), so the parity of the replay
+counter can only be visible if a replay advances `gen` by an ODD number. The step's spans account for 40 attention and
+40 MoE launches, 80, which is even -- so the extra launch is the head, which runs inside the last MoE's kernel and
+therefore sits in the ~543 us the spans do not cover. `dbuf_par = gen & 1` then flips once a replay, and flips the set
+every two-set buffer uses (`reset_next_set` resets `par ^ 1`, so the reset lands on the set the next replay reads), and
+the two sets are not equal -- which is exactly what `host.cuh`'s own header warns about ("the buffers' addresses decide
+where they fall in L2 ... a different order makes the layer slower"). Attention is +434 us in a slow step and MoE
++312 us (13.ar.18), i.e. both kernels pay it on their own buffers, not one inheriting the other's stall. Note this
+supersedes 13.ar.17's claim that the parity cannot matter: that argument assumed a step was one launch per layer, which
+is true, and missed that a step's launch count is odd.
+
+The next probe is the one this predicts: make the per-replay `gen` delta even, or make the two halves of a two-set
+buffer identical in alignment (`par_bytes` rounded up to a large power of two, so set 1 has the same address modulo the
+L2 set stride as set 0). Either should collapse the two peaks into one; the alignment variant is the one that keeps the
+double buffering intact.

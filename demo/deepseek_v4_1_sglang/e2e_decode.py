@@ -2107,6 +2107,13 @@ def step():
     if os.environ.get("DSV41_E2E_HEAD_SYNC", "0") != "0":
         torch.cuda.synchronize(dev)
     if _G:
+        # (13.ar.19) DIAGNOSIS: a step is exactly one cudaGraphLaunch, so a step-index period and a launch-count
+        # period are the same thing here. DSV41_E2E_EXTRA_REPLAYS replays the graph again with each replay timed
+        # separately: a pair that differs is a property of the launch sequence, not of the step boundary.
+        _xf = os.environ.get("DSV41_E2E_EXTRA_REPLAYS", "0") != "0"
+        _fe0, _fe1 = torch.cuda.Event(True), torch.cuda.Event(True)
+        if _xf:
+            _fe0.record()
         for k, (lo, hi) in enumerate(_SEGS):
             if lo:
                 # The break itself: a host synchronize is what a captured graph cannot contain, and it is the
@@ -2123,6 +2130,22 @@ def step():
                     R_EG.copy_(moe[lo - 1].w["streams_eg"].view(T, HC, HID))
                 _refresh_entry(lo)       # (12.62.68) the non-Engram cut's stable pair, from this segment's result
             _G[k].replay()
+        if _xf:
+            _fe1.record()
+            torch.cuda.synchronize(dev)
+            for _r in range(int(os.environ.get("DSV41_E2E_EXTRA_REPLAYS", "0"))):
+                _pe0, _pe1 = torch.cuda.Event(True), torch.cuda.Event(True)
+                _pe0.record()
+                for k in range(len(_G)):
+                    _G[k].replay()
+                _pe1.record()
+                torch.cuda.synchronize(dev)
+                if RANK == 0:
+                    _first = _fe0.elapsed_time(_fe1) * 1e3 if _r == 0 else None
+                    _msg = f"  extra replay {_r + 1}: {_pe0.elapsed_time(_pe1) * 1e3:.1f} us"
+                    if _first is not None:
+                        _msg = f"  step replay: {_first:.1f} us" + _msg
+                    log(_msg)
         return
     _SX, _SR = _seg_entry(0)
     for i in range(a.layers):
