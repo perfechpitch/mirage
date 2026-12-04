@@ -11851,3 +11851,44 @@ stating because it inverts the usual instinct: at B=1 the 41 idle CTAs of 13.ar.
 while the rest run to 17.9, and *that* spread is a large part of the 40-50 us windows fast replays exploit. Anything
 that balances the MoE more evenly narrows the spread and can cost overlap -- which is consistent with refusing the
 work-queue family in 13.ar.41-42 on measurement rather than on principle.
+
+#### 13.ar.44 The overlap is each launch's CTA retirement spread, and the 2-cycle starts inside the first
+attention launch: attn0 lands in 0.1 us on both branches and still retires over 29 us on one and 13 on the next
+
+13.ar.43 established that the slow replay loses overlap uniformly at all 79 boundaries. The probe now also records,
+per launch, the spread of `STAMP_END` across the 148 SMs (retirement) and of `STAMP_START` (landing). With one CTA
+per SM, a launch's CTA can land only once the CTA on that SM has retired, so the previous launch's retirement spread
+is the window the next one's landing can use. `runs/e2e40_sp46.HyFtmY`, 40 layers, 6 extra replays, logits
+bit-identical.
+
+| | landing spread (p50 / mean) | retirement spread (p50 / mean) | boundary overlap (mean) |
+| --- | --- | --- | --- |
+| fast replay | 26.2 / 23.4 us | 28.4 / 25.3 us | -21.8 us |
+| slow replay | 11.1 / 15.5 us | 15.5 / 17.5 us | -13.9 us |
+
+So the overlap is the retirement spread, not a coincidence of it: 21.8 us of overlap against a 25.3 us mean spread on
+fast, 13.9 against 17.5 on slow. Fast replays are staggered and slow replays are in lockstep.
+
+The head of the chain localises where that comes from. `attn0` is the replay's first launch, so nothing precedes it
+inside the interval and its landing spread is the dispatch rate itself:
+
+| | a0 land | a0 ret | m0 land | m0 ret | a1 land | a1 ret |
+| --- | --- | --- | --- | --- | --- | --- |
+| fast | **0.1** | 29.1 | 27.6 | 21.8 | 20.9 | 32.4 |
+| slow | **0.2** | 13.1 | 10.5 | 30.4 | 30.0 | 11.7 |
+
+Two things follow.
+
+**The 2-cycle is generated inside `attn0`.** On both branches its 148 CTAs land within 0.1-0.2 us of each other on an
+otherwise idle GPU, so the launch is identical; its retirement still differs by 16 us. Everything before `attn0` is
+therefore eliminated as the source -- the state that alternates is one `attn0` reads or produces itself, not something
+the previous replay left in the SMs.
+
+**The alternation then propagates down the chain by construction, `land(i) = ret(i-1)`.** Every number in the table
+shows it: 29.1 -> 27.6, 21.8 -> 20.9, 13.1 -> 10.5, 30.4 -> 30.0, 11.7 -> 8.7. So no later launch has to be told what
+branch it is on; it inherits the spread from the one before, and the question of why the whole replay is slow reduces
+to the single launch at its head.
+
+That also explains why the phase looks inverted between the two kinds of kernel. The retirement spreads alternate
+along the chain within one replay as well (slow: a0 13.1, m0 30.4, a1 11.7, m1 21.6), so "attention is staggered in
+fast replays" (13.ar.37) is a consequence of where `attn0` started the oscillation, not a property of attention.

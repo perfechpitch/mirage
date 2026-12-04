@@ -2240,11 +2240,21 @@ def step():
                         # (13.ar.30) the gap in front of each launch: previous end -> this entry, from the absolute
                         # stamps. A boundary with the Engram torch chain between the two megakernels (EG_LAYERS: the
                         # chain sits after moe[L-1] and before attn[L]) shows it as a gap, a plain boundary does not.
-                        _abs = []
+                        _abs, _ret, _str, _ends_by = [], [], [], {}
                         for _nm2, _sk2 in _launches:
                             _ld = _sk2.layout()
                             _st = _H2(_sk2)._array(0, "stamps", _np2.int64).reshape(_ld["num_sms"], _ld["num_stamps"])
                             _abs.append((int(_st[:, _ld["stamp_start"]].min()), int(_st[:, _ld["stamp_end"]].max())))
+                            # (13.ar.44) how far apart in time this launch's CTAs retire: with one CTA per SM the
+                            # next launch's CTA can only land once the CTA on that SM has retired, so this window
+                            # bounds the overlap the boundary in front of this launch can get. Also the same spread
+                            # on first instruction, which is the window CTAs land in.
+                            _ret.append((int(_st[:, _ld["stamp_end"]].max()) - int(_st[:, _ld["stamp_end"]].min())) / 1e3)
+                            # (13.ar.45) the head launch's whole retirement distribution, which the spread alone cannot
+                            # describe: a smooth ramp and two groups of equal size have the same max - min.
+                            if _nm2 in ("a0", "m0"):
+                                _ends_by[_nm2] = _st[:, _ld["stamp_end"]].astype(_np2.int64)
+                            _str.append((int(_st[:, _ld["stamp_start"]].max()) - int(_st[:, _ld["stamp_start"]].min())) / 1e3)
                         # (13.ar.43) A boundary gap only means anything between launches that actually ran next to
                         # each other, so order by the absolute entry stamp rather than by the node's position in the
                         # list (which is 40 attention nodes then 40 MoE nodes, so a1 - a0 spans a whole m0 and the
@@ -2265,6 +2275,28 @@ def step():
                             f"p50 {_gq(0.5):.1f} p90 {_gq(0.9):.1f} max {_gs[-1]:.1f} us"
                             f"  ({sum(1 for _g in _gs if _g >= 0)} of {len(_gs)} boundaries do not overlap)")
                         log("    spans " + " ".join(f"{_n2}={_ee:.0f}" for _n2, _ee in zip(_names2, _span2)))
+                        _rr = [_ret[_i] for _i in _ord]
+                        _ss = [_str[_i] for _i in _ord]
+                        _rq = lambda _v, _p: sorted(_v)[min(len(_v) - 1, int(_p * len(_v)))]
+                        log(f"    retirement spread: p10 {_rq(_rr, .1):.1f} p50 {_rq(_rr, .5):.1f} "
+                            f"p90 {_rq(_rr, .9):.1f} mean {sum(_rr) / len(_rr):.1f} us"
+                            f"  | landing spread p50 {_rq(_ss, .5):.1f} mean {sum(_ss) / len(_ss):.1f} us")
+                        # (13.ar.44) the head of the chain: attn0 has no predecessor, so its landing spread is the
+                        # dispatch rate itself rather than what the previous kernel left behind. If the alternation
+                        # is already visible there, it is a per-replay global state; if not, it is generated inside
+                        # the chain.
+                        log("    head " + " ".join(
+                            f"{_names2[_i]}:land={_ss[_i]:.1f}/ret={_rr[_i]:.1f}"
+                            for _i in range(min(4, len(_names2)))))
+                        for _hn in ("a0", "m0"):
+                            _ev = _ends_by.get(_hn)
+                            if _ev is None:
+                                continue
+                            _d = (_ev - _ev.min()) / 1e3
+                            _nb = 16
+                            _w = max(float(_d.max()) / _nb, 0.5)
+                            _cnt = [int(((_d >= _i * _w) & (_d < (_i + 1) * _w)).sum()) for _i in range(_nb)]
+                            log(f"    {_hn} retire hist (2us~{_w:.1f}us buckets): " + " ".join(str(_c) for _c in _cnt))
                     # (13.ar.34) the Engram boundary's own breakdown, from CUPTI-free wall stamps on the stream: time
                     # moe[i-1] until the fused kernel starts, the fused kernel itself, and it until attn[i] starts.
                     if os.environ.get("DSV41_E2E_EG_DIVIDE", "0") != "0" and RANK == 0:
