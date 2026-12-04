@@ -1421,7 +1421,11 @@ def _sublayer(i: int) -> None:
                     t.view(torch.uint8).fill_(0xAB)
                     log(f"attn L{i}: {tn} tagged 0xAB")
     _t0 = time.perf_counter() if (HOSTT and not _CAP) else 0.0
-    ai.run(xx, p, R, emb=(EG_EMB.get(i) if not ((GATE_ON or EG_NX_INK) and EG_ON and i in EG_HOST) else None))
+    # (13.ar.35, fixed) the ATTENTION is the one that gathers the kv when the gate path is on (12.59.5), so it is the
+    # one that needs the gathered rows: the condition is the gate's, not its negation. Passing None here left the
+    # attention's gather reading a buffer nothing had written, which is what made R'' differ by 0.0069 -- the
+    # in-kernel NX block was never the problem.
+    ai.run(xx, p, R, emb=(EG_EMB.get(i) if ((GATE_ON or EG_NX_INK) and EG_ON and i in EG_HOST) else None))
     if not _CAP:
         _wait(ai, f"attn L{i}")
         _sync()                              # the ranks in lockstep before the next kernel (see _sync)

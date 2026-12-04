@@ -11520,39 +11520,43 @@ be quoted as the kernel's cost.
 So the remaining ~29 us a boundary is launch plus dependency latency, not arithmetic. Removing it means not launching:
 the derivation as a task inside the attention megakernel that consumes it, which drops the launch and its two edges
 entirely instead of making them cheaper. That is the next thing to build.
-#### 13.ar.34 The derivation moved into the MoE kernel: the launch goes, the cost comes back bigger
+#### 13.ar.35 The derivation moved into the MoE kernel: the structure is right, the attention's kv gather is not
 
 `DSV41_EG_NX_INK=1` runs the Engram derivation as a task inside the MoE that produces R''. `tasks/engram_gate.cuh`'s
-NX block already does exactly this arithmetic, the host MoE's mHC post already publishes `h_pre` (bit-identical to the
+NX block already does this arithmetic and the host MoE's mHC post already publishes `h_pre` (bit-identical to the
 `hc_coef[:HC]` the torch chain reads), so the MoE writes its own `x_out` and the next attention reads it as an ordinary
-graph input. The wiring is four sites in `e2e_decode.py` plus `-DSTATIC_REARM` in the MoE build.
+graph input: four sites in `e2e_decode.py` plus `-DSTATIC_REARM` in the MoE build.
 
 **The structure comes out exactly right.** The 40-layer graph is **80 nodes, 81 edges** -- two megakernels a layer and
-nothing else, `skip_mine=4 skip_prog=77`. 13.ar.32 had it at 82 nodes with the fused kernel between every Engram pair;
-this is the two-launch invariant held with no extra launch at all.
+nothing else (`skip_mine=4 skip_prog=77`), against 82 nodes for the one-kernel launch of 13.ar.32. That is the
+two-launch invariant held with no extra launch.
 
-**The arithmetic is right where it was checked.** Against a torch reference fed the same `streams_eg`, `h_pre` and
-gamma, the kernel's `x_out` is **relRMS 0.000000**, and the fp32-versus-bf16 gamma the kernel is handed changes nothing
-(`runs/e2e40_nxchk3.Hr77gQ`).
+**The NX block is exact.** Fed the same `streams_eg`, `h_pre` and gamma, the kernel's `x_out` is **relRMS 0.000000**
+against a torch reference, and the fp32-versus-bf16 gamma it is handed changes nothing
+(`runs/e2e40_nxchk3.Hr77gQ`, `runs/e2e40_nxfix.40LUJG`).
 
-**And it is still the wrong path, for two measured reasons.** R'' itself is off: **0.006894 against the golden dump, 7712
-of 20480 bits equal, norms 9.4543 golden against 9.4514** -- the gate's input, not the gate's output. The reason is
-structural: the NX block's `static_assert(TEN && REARM)` requires the Engram kv as a graph tensor, which only exists when
-the **attention** gathers it (`DSV41_ENGRAM=2`, 12.59.5), so the kv moves out of the MoE's own gather and the two gathers
-do not produce the same value. The logits follow: **0.051984 against golden where the one-kernel path is 0.040749**
-(0.058535 between the two).
+**What is not exact is the kv the gate reads.** The NX path's `static_assert(TEN && REARM)` requires the Engram kv as a
+graph tensor, which only exists when the **attention** gathers it (12.59.5, `DSV41_ENGRAM=2`) instead of the MoE. With
+the attention given the gathered rows it computes R'' at **norm 12.0025** where the golden dump is **9.4543** and the
+MoE's own gather lands at 9.4514 (`runs/e2e40_nxfix.40LUJG`: relRMS 0.589824, 5093 of 20480 bits). So the two gathers
+are not the same computation, and until they are, this path is not the model.
 
-And it is slower: **mean 3284.7 us** against 3256.3 for the one-kernel launch (`runs/e2e40_nxink40.YjOYDb`). Removing
-two launches worth ~29 us each should have paid ~58 us; it cost 86 instead, because the wkv GEMM and its allreduce_send
-move into the attention kernel, where they compete with the attention's own critical path instead of hiding behind the
-MoE's.
+A correction worth recording, because it cost a measurement. The first version of this wiring passed `emb=None` to the
+attention -- the gate's condition negated -- which left the attention's gather reading a buffer nothing had written and
+made R'' look *closer* to the golden (0.006894) than it is with the gather actually running. The numbers in that run
+(0.006894 for R'', 0.051984 for the logits) measured a half-wired path and are superseded by the above. The MoE and
+fused-post call sites were wired correctly; only the attention's was inverted, and the default path is unaffected
+(both conditions reduce to the original when the flag and the gate are off).
 
-So the launch is not what a boundary costs. 13.ar.33 measured a 42 us Engram boundary as 13 us of ordinary boundary plus
-15 us of kernel work plus ~14 us of launch and dependency, and assumed the launch was the removable part. This says the
-removable part was already gone: the one-kernel launch is cheaper than the in-kernel task plus the kv moved to where it
-is not hidden.
+It is also slower even in the state that did run: **mean 3284.7 us** against 3256.3 for the one-kernel launch
+(`runs/e2e40_nxink40.YjOYDb`). Removing two launches worth ~29 us each should have paid ~58; the wkv GEMM and its
+allreduce_send move into the attention kernel, where they compete with the attention's critical path instead of hiding
+behind the MoE's.
 
-The flag stays, off by default (`EG_NX_INK=0`), because the structural result is worth keeping: it is the demonstration
-that the derivation can live in the MoE and that the two-launch invariant survives it. What it is missing is a kv
-gather that stays in the MoE -- i.e. an NX block whose `static_assert` accepts the `allreduce_send` producer -- and
-that, not the wiring, is the work left.
+So the launch is not what a boundary costs, which corrects 13.ar.33's reading: that section split a 42 us Engram
+boundary into 13 us of ordinary boundary, 15 us of kernel work and ~14 us of launch plus dependency, and assumed the
+launch was the removable part. A one-kernel launch is cheaper than an in-kernel task plus the kv moved to where it is
+not hidden, so the removable part was never there.
+
+The flag stays, off by default (`EG_NX_INK=0`). What it is missing is not wiring but a kv gather that stays in the MoE
+-- an NX block whose assertion accepts the `allreduce_send` producer, so the attention does not gather at all.
