@@ -949,7 +949,14 @@ if GATE_ON and EG_ON and NO_MOE_POST and os.environ.get("DSV41_E2E_EG_HOST_NOENG
             os.environ["DSV41_GATE_REARM"] = "1"
         if GATE_GEN_OFF:   # (12.59.10) the gate reads its own counter, offset by GATE_GEN_OFF: a read-side-only drift
             _gw["step_gen"] = STEP_GEN_OFF if STEP_GEN_OFF is not None else torch.zeros(1, dtype=torch.int32, device=dev)
-        _flags = ["-DSTATIC_RESET_IN_KERNEL", "-DSTATIC_PDL_TRIGGER=%d" % int(bool(a.pdl))]
+        # (13.ar.49) PDL_TRIGGER: 0 lets the next kernel launch at this one's end, 1 at its start (every CTA the
+        # moment it enters), 2 when a CTA starts a residual_add task (CTAs without one, at their end -- core.cuh's
+        # documented default). `bool(a.pdl)` made this 1 for every --pdl 1 run, which releases all CTAs at once: the
+        # next kernel's CTAs then land together and retire together, and the boundary has no spread to overlap with.
+        # DSV41_PDL_TRIGGER selects it explicitly; unset keeps the old value.
+        _ptrg = os.environ.get("DSV41_PDL_TRIGGER")
+        _flags = ["-DSTATIC_RESET_IN_KERNEL",
+                  "-DSTATIC_PDL_TRIGGER=%d" % (int(_ptrg) if _ptrg is not None else int(bool(a.pdl)))]
         if os.environ.get("DSV41_GATE_REARM", "0") != "0":
             _flags.append("-DSTATIC_REARM")
         # (13.ar.36) _nx no longer forces -DSTATIC_REARM: the NX block carries its own token-wide counter now.
@@ -2293,6 +2300,11 @@ def step():
                             f"p50 {_gq(0.5):.1f} p90 {_gq(0.9):.1f} max {_gs[-1]:.1f} us"
                             f"  ({sum(1 for _g in _gs if _g >= 0)} of {len(_gs)} boundaries do not overlap)")
                         log("    spans " + " ".join(f"{_n2}={_ee:.0f}" for _n2, _ee in zip(_names2, _span2)))
+                        # (13.ar.48) the 80 launches' retirement spreads in execution order. Two things this can show
+                        # that the totals cannot: whether the excess alternates launch by launch, and whether it drifts
+                        # along the chain (which would point at state that accumulates) rather than being periodic.
+                        log("    retspread " + " ".join(f"{_ret[_i]:.0f}" for _i in _ord))
+                        log("    landspread " + " ".join(f"{_str[_i]:.0f}" for _i in _ord))
                         _rr = [_ret[_i] for _i in _ord]
                         _ss = [_str[_i] for _i in _ord]
                         _rq = lambda _v, _p: sorted(_v)[min(len(_v) - 1, int(_p * len(_v)))]

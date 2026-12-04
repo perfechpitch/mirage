@@ -12003,3 +12003,38 @@ One measurement caveat, recorded because it affects how the next run must be set
 count from that point in the process. The two dumps above are therefore not guaranteed to be one of each, and the
 43.0 / 52.6 spans are the honest labels rather than any assumption about which replay they were. Selecting a branch
 for a dump needs the branch confirmed by its own span, not assumed from a replay count.
+
+#### 13.ar.48 The 80 launches alternate wide/narrow within one replay and the branch swaps which kind is wide;
+`PDL_TRIGGER` (1 = release at CTA entry) is what makes a fast branch possible at all, and 2 costs 356 us
+
+13.ar.43/44 measured the spans in aggregate. Dumping all 80 launches' retirement spreads in execution order shows
+their shape, and it is not a 2-cycle over the replay: **within one replay consecutive launches alternate wide/narrow**,
+one period per layer, and the branch swaps which kind gets the wide one.
+
+```
+fast: 27 23 | 32 17 | 35 15 | 35 15 | 35 16 | 31 16 | 35 15 | ...   (odd ~31-35, even ~15-17)
+slow: 12 30 | 12 22 | 15 22 | 13 22 | 13 22 | 13 21 | 13 22 | ...   (odd ~12-15, even ~21-23)
+```
+
+Odd entries are attention and even are MoE. So attention is the wide one on a fast replay (33 us) and the narrow one on
+a slow replay (13 us); MoE is the mirror image. This is the same fact as 13.ar.47's per-kind spans (57.0 / 73.6 for
+attention) seen per launch, and it explains why every single-GPU state was irrelevant: the pattern is in the chain's
+own structure, one layer at a time.
+
+The mechanism is in `core.cuh`. With `STATIC_NO_START_BARRIER` each CTA, at `kernel_begin`, does
+`griddepcontrol.launch_dependents` when `PDL_TRIGGER == 1` -- it releases the next kernel at entry, so every CTA
+releases immediately and the next kernel's CTAs land together. `kernel_end`'s `x_grid_wait` is then each CTA's own
+`griddepcontrol.wait` before it exits, and that wait is what the retirement spread measures. The knob has three values
+(config.cuh): 0 at the kernel's end, 1 at its start, **2 when a CTA starts a `residual_add` task, CTAs without one at
+their end -- which config.cuh documents as the default**. e2e_decode.py passed `int(bool(a.pdl))`, so every `--pdl 1`
+run measured so far used **1**, never 2.
+
+Forcing **2** makes it worse, not better: `DSV41_PDL_TRIGGER=2`, 40 layers, 20 reps, logits bit-identical
+(`57d70989706dc2ea...`) -> median **3562.4** (min 2852.9, p10 2868.8, p90 3599.4) against the 3206.7 default. The fast
+branch survives (p10 2868.8, unmoved) and the slow branch's value becomes the median, so releasing later removes the
+replays that were fast. Releasing at entry is the better of the two, and it is what the current default does.
+
+So PDL_TRIGGER is not the lever that fixes half the replays: 1 is what lets a replay be fast at all, and 2 gives up
+that half. It is recorded because the wiring was an unintended constant -- `bool()` cannot express 2 -- and because the
+negative result bounds what the trigger can be asked for: the spread has to come from when CTAs *finish*, and at
+trigger 1 they are all released at once and finish apart anyway on half the replays, which is the fact still open.
