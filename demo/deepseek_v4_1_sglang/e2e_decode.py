@@ -457,6 +457,13 @@ EG_X_ON = os.environ.get("DSV41_EG_X", "0") != "0"
 # bit-identical to the chain (5120 of 5120 bits) and does both halves of the handshake, so its edges can convert.
 EG_PN = os.environ.get("DSV41_EG_PN", "0") != "0"
 RBIND = os.environ.get("DSV41_EG_RBIND", "0") != "0"
+# (13.ar.35) DSV41_EG_NX_INK: the Engram derivation as a task INSIDE the MoE kernel. The host MoE's mHC post already
+# publishes `h_pre` (the next sublayer's coefficients -- bit-identical to the hc_coef[:HC] the torch chain reads, checked
+# at max|d| 0), and tasks/engram_gate.cuh's NX block turns R'' into the next attention's x with the same arithmetic the
+# one-kernel launch does. So the derivation needs no launch of its own: the MoE writes x_out and the next attention reads
+# it as an ordinary graph input, which is the two-launch invariant held exactly (13.ar.32 kept it at three, at ~29 us a
+# boundary for the launch and its dependency). Requires the Engram kv from the attention (GATE_ON, 12.59.5).
+EG_NX_INK = os.environ.get("DSV41_EG_NX_INK", "0") != "0"
 EG_KV = {}       # per Engram host layer: (kv view, keep-alive, multicast address)
 GATE_K = {}      # per Engram host layer: (the standalone gate kernel, its tensors)
 # DSV41_E2E_SIG: print a bitwise fingerprint of the logits after every step (rank 0). Every step repeats the same
@@ -851,7 +858,7 @@ for L in range(a.layers):
     _head = L == a.layers - 1 and a.layers == 40
     _pdl_l = bool(a.pdl)
     _egattn = None
-    if GATE_ON and EG_ON and L in EG_HOST:   # (12.59.5) this host attention gathers the next Engram layer's kv
+    if (GATE_ON or EG_NX_INK) and EG_ON and L in EG_HOST:   # (12.59.5) this host attention gathers the next Engram layer's kv
         _kvv, _kvkeep, _kvmc = Lm.engram_kv_buffer(WORLD, dev, GROUP)
         EG_KV[L] = (_kvv, _kvkeep, _kvmc)
         _egattn = (_kvv, _kvmc, L + 1)
@@ -1388,8 +1395,9 @@ def _sublayer(i: int) -> None:
                 _HW["fused"] = _HW.get("fused", 0.0) + time.perf_counter() - _t0
         R = mR
         # (norm_next) the next attention's x; an Engram host writes no x_out (EG_LAYERS follows every host with its
-        # own layer, which overwrites xx from R'' first) -- the same two lines as the two-kernel path below.
-        xx = mX if not (EG_ON and i in EG_HOST) else xx
+        # own layer, which overwrites xx from R'' first) -- the same two lines as the two-kernel path below, except
+        # with EG_NX_INK, where the kernel's own gate writes x_out (13.ar.35).
+        xx = mX if (EG_NX_INK or not (EG_ON and i in EG_HOST)) else xx
         if not _CAP and a.sync_every and (i + 1) % a.sync_every == 0 and i + 1 < a.layers:
             _sync()
         _SX, _SR = xx, R
@@ -1413,7 +1421,7 @@ def _sublayer(i: int) -> None:
                     t.view(torch.uint8).fill_(0xAB)
                     log(f"attn L{i}: {tn} tagged 0xAB")
     _t0 = time.perf_counter() if (HOSTT and not _CAP) else 0.0
-    ai.run(xx, p, R, emb=(EG_EMB.get(i) if (GATE_ON and EG_ON and i in EG_HOST) else None))
+    ai.run(xx, p, R, emb=(EG_EMB.get(i) if not ((GATE_ON or EG_NX_INK) and EG_ON and i in EG_HOST) else None))
     if not _CAP:
         _wait(ai, f"attn L{i}")
         _sync()                              # the ranks in lockstep before the next kernel (see _sync)
@@ -1473,7 +1481,7 @@ def _sublayer(i: int) -> None:
                     _wait(_tail, f"attn_tail L{i}")
                     _sync()
                 _t0 = time.perf_counter() if (HOSTT and not _CAP) else 0.0
-                mi.run(xx, R, emb=(None if (GATE_ON and EG_ON and i in EG_HOST) else EG_EMB.get(i)))
+                mi.run(xx, R, emb=(None if ((GATE_ON or EG_NX_INK) and EG_ON and i in EG_HOST) else EG_EMB.get(i)))
                 if not _CAP:
                     _wait(mi, f"moe L{i}")
                     _sync()
@@ -1499,7 +1507,7 @@ def _sublayer(i: int) -> None:
             _dst = _fm.w.get("p.wo_b_part")
             assert _dst is not None, f"L{i}: postmoe missing p.wo_b_part"
             _dst.copy_(_bf.float().view_as(_dst))
-            _emb = None if (GATE_ON and EG_ON and i in EG_HOST) else EG_EMB.get(i)
+            _emb = None if ((GATE_ON or EG_NX_INK) and EG_ON and i in EG_HOST) else EG_EMB.get(i)
             xx = _fm.run(R, emb=_emb)
             R = _fm.out_streams().view(T, HC, HID)
             if not _CAP:
@@ -1535,7 +1543,7 @@ def _sublayer(i: int) -> None:
     if i == 0 and PIN_MOE0 is not None:
         xx, R = PIN_MOE0
     _t0 = time.perf_counter() if (HOSTT and not _CAP) else 0.0
-    mi.run(xx, R, emb=(None if (GATE_ON and EG_ON and i in EG_HOST) else EG_EMB.get(i)))
+    mi.run(xx, R, emb=(None if ((GATE_ON or EG_NX_INK) and EG_ON and i in EG_HOST) else EG_EMB.get(i)))
     if not _CAP:
         _wait(mi, f"moe L{i}")
         _sync()
@@ -1553,8 +1561,9 @@ def _sublayer(i: int) -> None:
     else:
         R = mR
         # (norm_next) the next attention's x; the last layer's: the head's input. An Engram host writes no x_out --
-        # EG_LAYERS follows every host with its own layer, which overwrites xx from R'' first.
-        xx = mX if not (EG_ON and i in EG_HOST) else xx
+        # EG_LAYERS follows every host with its own layer, which overwrites xx from R'' first. With EG_NX_INK the
+        # kernel's gate does write it (13.ar.35), so the host derives nothing there.
+        xx = mX if (EG_NX_INK or not (EG_ON and i in EG_HOST)) else xx
     if not _CAP and a.sync_every and (i + 1) % a.sync_every == 0 and i + 1 < a.layers:
         _sync()
     _SX, _SR = xx, R
@@ -1569,8 +1578,8 @@ def _segment(lo: int, hi: int) -> None:
             # an Engram layer, derivation still captured" unbuildable, i.e. it left seg3 and seg1 differing by two
             # things at once instead of one.
             # (FINDINGS 12.62.37) EG_X: standalone gate NX already wrote X_EG; skip torch derive (oneseg root cause).
-            if EG_X_ON:
-                pass
+            if EG_X_ON or EG_NX_INK:
+                pass          # (13.ar.35) the in-kernel gate wrote x_out
             elif DERIVE_MODE == "copy":
                 # (FINDINGS 12.59.21) bisect: compute the derivation ONCE at capture time into a staging buffer and
                 # capture only the copy. Every step of this harness feeds the same row/position, so a staging value
@@ -1579,7 +1588,9 @@ def _segment(lo: int, hi: int) -> None:
                 X_EG[0].copy_(X_EG_STAGE[i])
             else:
                 eg_next_x_into(X_EG[0], moe[i - 1], i, dev)
-            _SX = X_EG
+            # (13.ar.35) with EG_NX_INK the kernel's own gate wrote x_out for this attention: read it where the MoE
+            # left it, and this segment derives nothing at all.
+            _SX = moe[i - 1].w["x_out"] if EG_NX_INK else X_EG
             # EG_X: bind R'' at streams_eg (gate output, fixed address) — no torch copy inside the graph.
             # Without EG_X, keep R_EG.copy_ (12.59.20: bare view alone did not fix hopin1 while derive was captured).
             if EG_X_ON:
@@ -3580,6 +3591,51 @@ if os.environ.get("DSV41_E2E_EGX_CHECK", "0") != "0":
                 f"   hc_coef vs h_pre chain {_rr4(_t1, _t2):.6f}")
             log(f"[egx] L{_L}: hc_coef[:HC] {_cf[:HC].float().tolist()}")
             log(f"[egx] L{_L}: h_pre        {_hp.tolist()}   max|d| {float((_cf[:HC].float() - _hp).abs().max()):.3e}")
+if os.environ.get("DSV41_E2E_NXINK_CHECK", "0") != "0":
+    # (13.ar.35) the in-kernel gate writes x_out itself; this compares it against the same arithmetic done on the
+    # buffers it read, so a difference is attributable to the gate's inputs (gamma's dtype, the sum order) rather than
+    # to the wiring.
+    step()
+    torch.cuda.synchronize()
+    dist.barrier()
+    if RANK == 0:
+        def _rr5(x, y):
+            x = x.float().reshape(-1)
+            y = y.float().reshape(-1)
+            return float(((x - y).pow(2).mean().sqrt() / x.pow(2).mean().sqrt()))
+        import engram_pre_norm as _pn5
+        for _L in EG_LAYERS:
+            if not (0 < _L < a.layers):
+                continue
+            _m = moe[_L - 1]
+            _R = _m.w["streams_eg"].reshape(-1)
+            _hp = _m.w["h_pre"].reshape(-1)[:HC].float().contiguous()
+            _g32 = _read(f"layers.{_L}.attn_norm.weight").float().to(dev).contiguous()
+            _got = _m.w["x_out"].reshape(-1)
+            _ref = torch.empty(HID, dtype=torch.bfloat16, device=dev)
+            _pn5.engram_pre_norm(_R, _hp, _g32, _ref, float(cfg["norm_eps"]))
+            torch.cuda.synchronize()
+            _gbf = _g32.bfloat16().float().contiguous()
+            _refbf = torch.empty(HID, dtype=torch.bfloat16, device=dev)
+            _pn5.engram_pre_norm(_R, _hp, _gbf, _refbf, float(cfg["norm_eps"]))
+            torch.cuda.synchronize()
+            log(f"[nxink] L{_L}: x_out vs ref(fp32 gamma) {_rr5(_got, _ref):.6f}"
+                f"   vs ref(bf16 gamma) {_rr5(_got, _refbf):.6f}"
+                f"   fp32-vs-bf16 gamma {_rr5(_ref, _refbf):.6f}")
+            log(f"[nxink] L{_L}: norms x_out {float(_got.float().norm()):.4f} ref {float(_ref.float().norm()):.4f}"
+                f"  R {float(_R.float().norm()):.4f}  pre {_hp.tolist()}")
+            # (13.ar.35) R'' itself: the reference chain's dump of the same layer. With GATE_ON the attention gathers
+            # the engram kv (DSV41_ENGRAM=2) instead of the MoE, so if the two gathers disagree this is where it shows.
+            import numpy as _np5
+            _f = os.path.join(PRE, "layers", "step1", f"L{_L:02d}_eg_x.f32")
+            if os.path.exists(_f):
+                _gx = torch.from_numpy(_np5.fromfile(_f, dtype=_np5.float32)).to(dev)
+                _gx = _gx.bfloat16().reshape(-1)
+                log(f"[nxink] L{_L}: dump {_gx.numel()}  R'' {_R.numel()}  x_out {_got.numel()}")
+                if _gx.numel() == _R.numel():
+                    log(f"[nxink] L{_L}: R'' vs golden {_rr5(_R, _gx):.6f}"
+                        f"  bits {(_gx.view(torch.int16) == _R.view(torch.int16)).sum().item()}/{_R.numel()}"
+                        f"  norms golden {float(_gx.float().norm()):.4f} ours {float(_R.float().norm()):.4f}")
 if a.skew:
     # Where the inter-launch gap actually goes, per GPU per launch. Every kernel stamps STAMP_START (t_start: the SM's
     # first instruction, before the TP start barrier and before the reset loop) and STAMP_END (its last task), and writes

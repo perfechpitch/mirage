@@ -1031,7 +1031,9 @@ class StaticMoE(MhcMixin):
             eg = engram_tensors(read, layer + 1, tp, rank, dev, sw)
             if engram_kv is not None:   # (DSV41_ENGRAM=2) kv from the attention kernel before: the gate only
                 eg = {"eg_qk": eg["eg_qk"], "streams_eg": eg["streams_eg"], "eg_kv": engram_kv}
-                if os.environ.get("DSV41_EG_X", "0") != "0":   # (11-20) and the Engram layer's attention input from R''
+                # (11-20) and the Engram layer's attention input from R''; (13.ar.35) DSV41_EG_NX_INK is the same
+                # in-kernel NX block, only with the host skipping its derivation rather than the gate being standalone.
+                if os.environ.get("DSV41_EG_X", "0") != "0" or os.environ.get("DSV41_EG_NX_INK", "0") != "0":
                     eg["eg_gamma"] = read(f"layers.{layer + 1}.attn_norm.weight").bfloat16().to(dev).contiguous()
             w.update(eg)
         self.head = head
@@ -1050,6 +1052,11 @@ class StaticMoE(MhcMixin):
         if os.environ.get("DSV41_STATIC_SERVING", "1") != "0":
             flags.insert(0, "-DSTATIC_RESET_IN_KERNEL")
             tpb_flag(flags, tp, pdl, "the MoE build")
+        if engram and os.environ.get("DSV41_EG_NX_INK", "0") != "0":
+            # (13.ar.35) the NX block re-arms the kv key region per column group, so it needs the serving build's
+            # re-arm (engram_gate.cuh: static_assert(TEN && REARM) on the NX path). The standalone gate sets this from
+            # DSV41_GATE_REARM; in the kernel it is this layer's own flag.
+            flags.append("-DSTATIC_REARM")
         if engram or head:   # the gate / the head's GEMM waits on the post's counter: a release (tasks/engram_gate.cuh)
             fast = "-DHCP_FAST_END" in flags
             flags = [f for f in flags if f != "-DHCP_FAST_END"]
