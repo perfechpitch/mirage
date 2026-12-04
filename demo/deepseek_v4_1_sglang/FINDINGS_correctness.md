@@ -11700,3 +11700,80 @@ is a measurement, not an argument.
 | split | 3259.1 |
 
 `runs/e2e40_pv_{warp,tile,split}.*`. Nothing to promote; the default was already the best of the three.
+
+#### 13.ar.40 Serialised, these 80 launches take 2861 us -- so the arithmetic already fits in 3.0 ms and the
+alternation is the whole remaining gap
+
+The `--task-times` probe runs one more step after the timed loop and writes every task's start and end. That step is
+isolated (it follows a synchronize), so its 80 launches run back to back -- which makes it the one measurement of this
+chain's cost with nothing overlapped and nothing stalling. Reading it in execution order (attn0, moe0, attn1, ...),
+`runs/e2e40_tt37.4WXSsm`:
+
+| | us |
+| --- | --- |
+| 40 attention spans | 1703.6 |
+| 40 MoE spans | 1040.9 |
+| 80 boundary gaps | 116.5 (mean **1.48**, min 1.28, max 1.73) |
+| **entry of attn0 -> end of moe39** | **2861.0** |
+
+Three things follow, and they reprioritise the rest of this section.
+
+**The arithmetic fits in the target.** 2861 us is under 3.0 ms with no overlap at all, so the objective does not need
+any kernel to get faster. It needs the alternation removed.
+
+**A launch boundary is 1.5 us, not 21.** 13.ar.28 measured ~21 us of gap a boundary at `LAYERS=1` and pointed the next
+experiment at the launch boundary; 13.ar.29 then aimed a prefetch at a 1.2 us prologue window. Here a boundary is
+1.48 us and the prologue is part of the span, so on this build there is nothing at the boundary to recover. (The two
+readings are not in conflict: 13.ar.28's gaps are between launches whose spans had been inflated by contention, and
+its number is a difference, not a floor.)
+
+**The fast replay is the floor, and the slow replay is floor + 730.** 1.48 us a boundary and 2744 us of span add to
+2861, and the fast replays measure 2839-2864. So the fast branch of the alternation is this chain running at its own
+cost, with PDL buying the 16 us that separates 2845 from 2861. Every microsecond that stands between the current
+3206 us mean and the objective is on the other branch.
+
+That also settles what the slow replay is. It is not "the same work overlapping less": in a slow replay both kernel
+kinds take materially longer per launch (attention 56 us against 42.6 here, MoE 57 against 26), so the spans grow
+*because* launches stall, not because they are resident longer. Reading `wall = sum - overlap` as "occupancy minus
+overlap" was the right arithmetic on the wrong quantities; the useful statement is the one above: the chain's own cost
+is 2861 and the slow branch adds ~730 of stall.
+
+What remains is therefore one question, and it is the one 13.ar.19-26 left open: what makes every other replay stall.
+Those sections eliminated the generation counter, `dbuf_par`'s parity (pinning it removed layer 0's 8 us and left the
+total alternating), SM clocks as sampled from NVML, the step boundary's drain, the L2 weight prefetch and the graph's
+PDL edges. The next measurement has to separate two shapes that this data cannot: a uniform ~18 us added to each of
+the 80 launches, or a few large stalls. Per-launch absolute stamps of a *slow* replay answer it directly, and the
+existing `DSV41_E2E_REPLAY_SPAN=2` probe already collects them -- it prints the gaps between `a` launches and between
+`m` launches rather than between consecutive launches in execution order, so it needs its ordering fixed before it can
+be read that way.
+
+#### 13.ar.41 The MoE spread is nothing-to-steal, not queue skew: 107 entries over 148 CTAs, so an atomic work
+queue has no second item to hand out
+
+13.ar.38 read the 3.7x spread in `swiglu_moe_experts` task times as an intra-CTA imbalance and asked whether a
+work-stealing queue could recover the tail. `STATIC_SWIGLU_DEBUG=1` (the queue-shape print) and
+`STATIC_SWIGLU_PHASE=2` (the per-SM stage split, every SM) on the same build settle it: `runs/e2e40_ph3.MPVYBo`,
+`runs/e2e40_ph2.Lrb8CQ`.
+
+The queue at B=1, position 31906: `n_live=3`, `MT13=9`, `OT2=40`, `n13=27`, `n2=120`, **`nentries=107`**, and
+`ncta=148`. The dispatch is `idx_lo = blockIdx * nentries / ncta`, `idx_hi = (blockIdx+1) * nentries / ncta`
+(swiglu_moe_experts.cuh, run_dynamic), so with 107 < 148 the split is arithmetic: **CTAs 0-40 get no entry at all and
+CTAs 41-147 get exactly one.** The per-SM `mma` histogram matches exactly -- 44 SMs under 4 us (the 41 idle ones plus
+noise), 104 at or above (the 107 that worked), p50 7.0 us, max 17.9 (a clean 148-distinct block reads 6.7 / 16.8).
+
+So there is no queue skew to fix and no work for an atomically-claimed queue to redistribute: after the first claim
+the queue is empty, and a CTA that steals would have to take an entry away from a CTA that has exactly one. A queue
+changes which SM runs a tile, never how many tiles one SM runs, and here that number is already at most one. 13.ar.38's
+"tail recovery of ~7 us a launch" assumed the fast CTAs were doing several entries; they are doing one.
+
+What the numbers do say is the other half of 13.ar.38, and it is about *entry cost*, not entry count. The 107 working
+CTAs are not equal: each runs exactly one entry, and an entry is either a W13 entry (`MT13=9` tiles) or a W2 entry
+(1-2 tiles). That is where 17.9 us against 7.0 comes from, and it is also why `STATIC_SWIGLU_FINE`, which cuts every
+W2 entry to one tile, does not reach the idle SMs: it yields `n13 + n2 = 27 + 120 = 147` entries, still one short of
+148, so it lands on the same one-entry-per-CTA shape with a finer W2 unit.
+
+The lever this points at is the one thing the current knobs do not do: with 41 SMs idle and the critical path being a
+single 9-tile W13 entry, split the *W13* entry -- three entries of three tiles would take `n13` from 27 to 81 and
+`nentries` past `ncta`, putting the idle SMs on the expensive kind instead of leaving them empty. That is a change to
+`n13`'s accounting in `run_dynamic` and to `entry_of`'s `idx / MT13` decode, and the tile set and per-slot order are
+untouched, so it is bit-identical by construction (as `FINE` and `COARSE` were).
