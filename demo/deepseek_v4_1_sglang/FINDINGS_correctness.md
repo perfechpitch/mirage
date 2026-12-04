@@ -11427,34 +11427,39 @@ So the chain is ~52-55 us more than a plain boundary, twice a step: **~105 us**.
 cannot start until the whole chain has finished and the chain cannot start until moe[k] has -- and its cost is the same
 in fast and slow replays, so it is not part of the alternation. It is the largest single overhead located so far.
 
-#### 13.ar.31 That chain can be fused, and the fused version already exists -- but the device path computes different math
+#### 13.ar.31 That chain's arithmetic already exists in the kernel and is bit-exact -- but the gate that runs it is
+excluded from the current base, so the 34 ops are not removed yet
 
 The chain's arithmetic is already in the kernel. `tasks/hc_pre.cuh` computes `pre = sigmoid(z[0:HC]) + hc_eps`, then
 `x = RMSNorm(sum_i pre_i R_i) gamma`, described as SGLang's `mhc_pre_big_fuse_with_norm` -- the same sum, the same bf16
 round, the same `rsqrt(mean + eps)`, in one task. `tasks/engram_gate.cuh`'s `NX` block does the same thing inline for
-the next attention's input. So the fusion is not a kernel to write; it is a binding to use.
+the next attention's input. `test_nx.py` compares that block against SGLang's `hc_combine_norm` form (which is what
+`mhc_check.py`'s `x_ref` uses) on random inputs: **relRMS 0.000000, cos 1.0000000, 5120 of 5120 bits equal**. The same
+test also shows what a second sigmoid on `pre` would cost -- relRMS 0.167947 -- which is why a `pre` question was worth
+ruling out, and `hc_coef[:HC]` against `h_pre` in an e2e step is identical at max|d| 0, so both paths read the same
+coefficients. The fusion is a binding, not a kernel to write.
 
-`DSV41_EG_X=1` uses it (`runs/e2e40_egx.tsx8W5`), and the graph is the proof: **79 edges, 80 nodes, `skip_mine=0
-skip_prog=79`** -- every torch node gone, every edge programmatic, where the chain's edges used to be synchronous. The
-step gets faster: mean **3243.7 us** against 3301.4 for the same configuration without it (min 2850.8, median 3560.3).
+`DSV41_EG_X=1` is that binding, and the graph it produces is what we want: with `GPDL=2` the 40-layer graph goes from
+114 nodes and `skip_mine=34` to **80 nodes, 79 edges, `skip_mine=0 skip_prog=79`** -- every torch node gone, every edge
+programmatic, where the chain's edges used to be synchronous.
 
-It cannot be used as it stands, because it does not compute the same thing. Against the golden logits of the same row
-and position:
+It cannot be used on this base, for two reasons, and the first one invalidated a measurement.
 
-| path | relRMS against golden | argmax |
-|---|---|---|
-| the host chain (the shipped path) | **0.0407** | 343 |
-| `DSV41_EG_X=1` | **0.1907** | 343 |
+The gate kernel is only launched in the `HOP_ON and NO_MOE_POST` branch of `_subL`, so `DSV41_EG_X=1` alone leaves
+`GATE_K` empty, the gate never runs, and `X_EG` -- the whole point of the flag -- stays **all zeros** (`[egx] L1: norms
+R 12.0025 chain1 1.4511 chain2 1.4511 X_EG 0.0000`). A 40-layer run in that state reported mean 3243.7 us and relRMS
+0.1907 against golden; both numbers are an artifact of layers 1 and 14 reading a zero input, not a cheaper path, and
+they must not be quoted as a saving. Enabling the stack the gate needs
+(`DSV41_E2E_GATE=1 DSV41_E2E_HOP=1 DSV41_NO_MOE_POST=1`) does not run either: `MEGA_FUSE_CHAIN or MEGA_GRAPH_SLOTS`
+requires `not HOP_ON and not NO_MOE_POST` and exits with "Mega decode chain requires native KV, B=1 TP8, CUDA Graph and
+in-kernel mHC".
 
-4.7x the error of the validated path, and `EG_X` against the host path is 0.1984 -- a different result, not a rounding
-difference. The top-1 token survives (343 either way), which is why only relRMS separates them. The two are supposed to
-agree: both read a `pre` the kernel's own `hc_coef` task wrote (`pre = sigmoid(z[:HC]) + eps`), both round the weighted
-sum to bf16 before the sum of squares, and `engram_gate.cuh`'s loop covers all H. The difference is in the `R''` the two
-read or in how the gate's tasks accumulate it (`engram_gate.cuh` NX reads `out`, the per-task `R''` store, while the host
-path reads the finished `streams_eg`); that is where the next measurement goes.
+So the two architectures are mutually exclusive as written: the base keeps the MoE post inside the MoE, and the gate --
+the only thing that does the derivation device-side -- lives in the base that moved the post out. Removing the chain
+therefore means either a device-side derivation that does not need the gate stack, or moving the base onto the gate
+stack; it is not a flag.
 
-What this settles: the target is real and it is worth ~58 us measured (and more, since it also removes two sync
-boundaries from the graph), and PDL cannot get there on its own -- a torch kernel does not emit
-`griddepcontrol.launch_dependents`, so converting those edges would let the next launch start while the chain is still
-writing what it reads. Fusing them into the one kernel that already exists is the way in, and the remaining work is
-numerical, not structural.
+What is settled: the target is real and measured (~52 us a boundary, ~105 us a step, 13.ar.30); PDL cannot reach it,
+because a torch kernel emits no `griddepcontrol.launch_dependents` and converting those edges would let the next launch
+start while the chain is still writing what it reads; and the arithmetic to replace the chain is already available and
+bit-exact. The open work is a one-launch replacement that fits this base.

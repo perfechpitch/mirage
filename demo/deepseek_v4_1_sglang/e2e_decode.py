@@ -3493,6 +3493,44 @@ if a.spans:
         json.dump({"spans_us": dict(zip(names, spans)), "sum_us": tot, "step_us_median": med},
                   open(os.path.join(a.out, "spans.json"), "w"), indent=1)
 
+if os.environ.get("DSV41_E2E_EGX_CHECK", "0") != "0":
+    # (13.ar.32) DIAGNOSIS: with DSV41_EG_X the gate's NX writes X_EG device-side, and the e2e run lands at relRMS 0.19
+    # against golden while the host chain is 0.041. The NX block itself is bit-exact against SGLang's hc_combine_norm
+    # (test_nx.py: 5120/5120 bits). So the difference is in what e2e hands it. This compares the gate's X_EG against the
+    # host chain run with the two candidate `pre` vectors -- hc_coef[:HC] (what the host path uses) and h_pre (what
+    # SGLang's mhc_pre publishes and what mhc_check's x_ref uses) -- and prints the two vectors.
+    step()
+    torch.cuda.synchronize()
+    dist.barrier()
+    if RANK == 0:
+        import numpy as _np4
+        def _rr4(x, y):
+            x = x.float().reshape(-1)
+            y = y.float().reshape(-1)
+            return float(((x - y).pow(2).mean().sqrt() / x.pow(2).mean().sqrt()))
+        for _L in EG_LAYERS:
+            if not (0 < _L < a.layers):
+                continue
+            _host = moe[_L - 1]
+            _c = _host.bufs[0].get("hc_coef")
+            if _c is None:
+                log(f"[egx] L{_L}: no hc_coef")
+                continue
+            _cf = _c.view(torch.float32).reshape(-1) if _c.dtype != torch.float32 else _c.reshape(-1)
+            _hp = _host.w["h_pre"].reshape(-1)[:HC].float()
+            _R = _streams_eg_row(_host)
+            _t1 = torch.empty(T, HID, dtype=torch.bfloat16, device=dev)
+            _apply_pre_into(_t1, _R, _cf[:HC], _L, "attn", dev)
+            _t2 = torch.empty(T, HID, dtype=torch.bfloat16, device=dev)
+            _apply_pre_into(_t2, _R, _hp, _L, "attn", dev)
+            _got = X_EG[0] if isinstance(X_EG, (list, tuple)) else X_EG
+            log(f"[egx] L{_L}: norms  R {float(_R.float().norm()):.4f}  chain1 {float(_t1.float().norm()):.4f}"
+                f"  chain2 {float(_t2.float().norm()):.4f}  X_EG {float(_got.float().norm()):.4f}"
+                f"  finite {bool(torch.isfinite(_got).all())}/{bool(torch.isfinite(_R).all())}")
+            log(f"[egx] L{_L}: gate vs hc_coef-chain {_rr4(_got, _t1):.6f}   gate vs h_pre-chain {_rr4(_got, _t2):.6f}"
+                f"   hc_coef vs h_pre chain {_rr4(_t1, _t2):.6f}")
+            log(f"[egx] L{_L}: hc_coef[:HC] {_cf[:HC].float().tolist()}")
+            log(f"[egx] L{_L}: h_pre        {_hp.tolist()}   max|d| {float((_cf[:HC].float() - _hp).abs().max()):.3e}")
 if a.skew:
     # Where the inter-launch gap actually goes, per GPU per launch. Every kernel stamps STAMP_START (t_start: the SM's
     # first instruction, before the TP start barrier and before the reset loop) and STAMP_END (its last task), and writes
