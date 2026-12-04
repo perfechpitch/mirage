@@ -12445,3 +12445,26 @@ and at `SA_HEAD_TASK=4` each task's real work no longer amortises it.
 The next lever is therefore to spread `sparse_attn`'s per-row work over many more CTAs -- the window rows are shared by
 all heads and the dequantisation is per row, so a row-split needs no cross-CTA merge where a head-split did (13.ar.61).
 Getting the span to 5.45 us needs roughly 7x that stage's parallelism, i.e. on the order of 74 of the 148 SMs.
+
+#### 13.ar.69 Prefetching the task's own code into L2 does not buy the cold-code cost; it costs more the more it fetches
+
+13.ar.68 put 14.02 us of a window layer's `sparse_attn` before mark 0, and the kernel's own comment on the dequant loop
+names the reason: *"this code runs once, cold, and its instruction fetch is most of its time."* With 40 layers sharing a
+handful of binaries (11 `static_cache_hop_a` .so files over the whole 2 x 40 kernels), that fetch is a re-fetch after
+eviction, paid once per CTA. The cheap test was to issue the lines from the task entry itself, before any work:
+`asm volatile("prefetch.global.L2 [%0];")` over `SA_CODE_PF` KB starting at the task function's own address, 256
+threads striding. 40 layers, 20 reps, ordered print:
+
+| `SA_CODE_PF` | mean | median | logits |
+| --- | --- | --- | --- |
+| 0 (control) | **2903.4** | 3217.5 | 343 / `943186ff19c16d` |
+| 32 | 3099.1 | 3415.8 | 343 / `943186ff19c16d` |
+| 64 | 3257.3 | 3583.1 | 343 / `943186ff19c16d` |
+
+Monotone in the prefetch size, and numerics untouched: the prefetch only costs. That closes the instruction-fetch
+reading too, and points it at L1I rather than L2 -- the demand path is L2 to L1I, and `prefetch.global.L2` fills L2 only.
+The one way to warm L1I is to execute the code, which is the dry pass, and `SA_DRY=0` (13.ar.64) already measured that
+at 200 us worse. So the 14.02 us is not recoverable by prefetching, and the remaining route to it is making the cold
+path shorter rather than warming it.
+
+Reverted; the tree is clean.
