@@ -11966,3 +11966,40 @@ is a graph replay. That last point is the contradiction to resolve: `SA_NO_PF_WI
 addresses it prefetches are the same every replay, and the flush that would empty L2 before the replay changes
 nothing (13.ar.45). What differs between two replays of one graph is therefore not in this task's addresses but in
 what the rest of the chain did to L2 before this task issued its prefetches.
+
+#### 13.ar.47 The prefetch completes on both branches in ~6.4 us, so 13.ar.46's "the prefetch fails" is the wrong
+description and the L2-eviction direction is closed by capacity
+
+13.ar.46 ended by proposing to find what evicts the prefetched lines. Two measurements close that direction.
+
+**Capacity makes eviction impossible as the mechanism.** The KV working set this task prefetches is
+`W = 128` rows of `SA_CROW = 288 B`, about **37 KB**, plus at most 512 compressed rows, about 147 KB: **~184 KB**. A
+MoE launch's live expert weights are ~5.4 MB. B300's L2 is **126.5 MB** (`L2_cache_size`, queried on the device). Nothing
+in this chain can displace 126 MB between a prefetch and its use a few microseconds later, and `--flush-l2-mb` was
+already shown in 13.ar.45 to change nothing.
+
+**And the prefetch is not even slower on the slow branch.** `--task-times` with `SA_STAMP0=0` (the window's K staged)
+and `SA_STAMP1=1` (the top-k arrived) splits every `sparse_attn` task into three pieces. Over 384 tasks, p50:
+
+| phase | fast dump | slow dump |
+| --- | --- | --- |
+| window load (prefetch consumed) | 6.56 | 6.37 |
+| wait for top-k | 13.34 | 12.67 |
+| real pass | 13.65 | 13.63 |
+| total | 34.24 | 34.14 |
+
+The window load is 6.4 us on both, so on both branches the prefetched rows arrive and are consumed in the same time.
+13.ar.46's sentence -- that the prefetch "decides whether the fast branch exists" -- is right about the effect of
+removing it and wrong about the mechanism of the alternation: what removes the fast branch is not the prefetch being
+slow on a slow replay.
+
+**What does still separate them is outside the tasks.** The same two dumps report an attention launch span of **43.0**
+us (fast) and **52.6** us (slow) while the tasks inside them total 34.2 and 34.1. So ~10 us a launch of the slow
+branch's excess sits between tasks, not in them -- which is exactly the shape 13.ar.43/44 measured: the CTAs' first
+instructions and retirements, i.e. how a launch enters and leaves the SMs, not what it computes.
+
+One measurement caveat, recorded because it affects how the next run must be set up: a single replay before the dump
+(`DSV41_TT_PREROLL=1`) measured **2884.1 us**, the fast branch, so the alternation is not reliably selected by replay
+count from that point in the process. The two dumps above are therefore not guaranteed to be one of each, and the
+43.0 / 52.6 spans are the honest labels rather than any assumption about which replay they were. Selecting a branch
+for a dump needs the branch confirmed by its own span, not assumed from a replay count.

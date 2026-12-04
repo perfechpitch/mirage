@@ -3514,6 +3514,21 @@ if os.environ.get("DSV41_E2E_DUMP_MOE0", "0") == "1":
     keys = ("pairs", "routed_rows", "sd_part")
     torch.save({k: buffers[prefix + k].detach().cpu() for k in keys},
                os.path.join(a.out, f"moe0_rank{RANK}.pt"))
+# (13.ar.47) the --task-times dump runs one step, and that step's branch decides whether the per-task table shows
+# the fast or the slow replay. The alternation is one replay long, so a fixed number of un-timed replays before the dump
+# selects the branch: DSV41_TT_PREROLL=1 runs one replay first and makes the dump slow. Measurement only.
+if a.task_times and int(os.environ.get("DSV41_TT_PREROLL", "0")):
+    for _pr in range(int(os.environ.get("DSV41_TT_PREROLL", "0"))):
+        if os.environ.get("DSV41_E2E_PIN_EACH"):
+            attn[0].sk.zero_gen_sm(torch.cuda.current_stream().cuda_stream,
+                                   int(os.environ["DSV41_E2E_PIN_EACH"]) - 1)
+        _pr0, _pr1 = torch.cuda.Event(True), torch.cuda.Event(True)
+        _pr0.record()
+        for _k in range(len(_G)):
+            _G[_k].replay()
+        _pr1.record()
+        torch.cuda.synchronize(dev)
+        log(f"  preroll {_pr + 1}: {_pr0.elapsed_time(_pr1) * 1e3:.1f} us")
 if a.task_times:
     # The span's own composition: per SM, the tasks it ran and how long each took (an entry's start to the next entry's
     # start; the last one's end is its own last warp). Needs the timing build (DSV41_STATIC_TIMING=1).
