@@ -12504,3 +12504,27 @@ then has almost nothing to do, and it is paid by 10 CTAs of 148 SMs. At 40 layer
 is to stop paying it per layer -- keeping the attention code resident across the step (fewer binaries, or a warm entry
 cheaper than the dry pass that `SA_DRY=0` already priced out) -- rather than any load-side or row-split change, both of
 which this measurement rules out.
+
+#### 13.ar.71 The window split is still a wash on the HT=4 / SA_DRY=0 build, and the mean step's noise floor is about 30 us:
+paired repeats are required, and a single A/B pair is not evidence
+
+13.ar.70's mechanism predicts the window split's work is free at the margin, so it should not matter. A single pair of
+runs suggested otherwise -- `DSV41_SA_WINDOW64=0` (NS=1) at 2902.0 us against 2928.9 for the default NS=2 -- a 27 us
+"win". Three more runs, alternating the order, show it was drift:
+
+| run | NS=1 (`WINDOW64=0`) | NS=2 (default) |
+| --- | --- | --- |
+| 1 | 2902.0 | 2928.9 |
+| 2 | 2902.3 | 2899.4 |
+| 3 | 3602.7 | 2898.8 |
+
+Discarding the two outliers (2928.9 and 3602.7, on a box whose load average was 15), the split reads 2902.3 / 2902.0
+against 2899.4 / 2898.8: **NS=2 is about 3 us faster**, and the default stands. The 27 us was the sample, not the flag.
+
+That is worth recording as a measurement rule rather than a result. The mean step over 20 reps on this machine has an
+outlier floor of at least 30 us and occasionally 700 us, which is the same order as every candidate left; a single A/B
+pair cannot settle anything at that size. The logits digests were identical in all six runs (`943186ff19c16d`, argmax
+343), so the flag moves no values either way.
+
+Current default, unchanged: `SA_HEAD_TASK=4`, `SA_DRY=0`, `DSV41_SA_WINDOW64=1`, 40 layers, mean step 2899.4 us
+(alternating 2545 / 3218).
