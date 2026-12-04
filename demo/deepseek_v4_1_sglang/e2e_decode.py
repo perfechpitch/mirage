@@ -283,6 +283,18 @@ if MEGA_FUSE_CHAIN or MEGA_GRAPH_SLOTS:
         if not 0 < sms <= sm_count or not 0 < moe_sms <= sm_count:
             raise SystemExit("Mega Graph slots require valid attention and MoE CTA budgets")
         log(f"Mega Graph slot budgets: attention={sms} CTA lists, MoE={moe_sms} CTA lists")
+    # (13.ar.61) heads per sparse_attn task, and the switches that follow from it. Four measured 3101.5 us mean step
+    # against 3239.0 for eight, and 0.03816 relative RMS against golden against 0.04075, on 40 layers. Below eight heads
+    # the window's 2-way split is unreachable, and the three options that need it are off (gemm_tile.cuh asserts
+    # SHARE_READY needs its producer to have more than one task). run_e2e40.sh sets the same values; this makes a direct
+    # e2e_decode.py invocation match it instead of silently reverting to the slower defaults.
+    _ht = 4
+    for _tok in os.environ.get("DSV41_STATIC_FLAGS", "").split():
+        if _tok.startswith("-DSA_HEAD_TASK="):
+            _ht = int(_tok.split("=", 1)[1])
+    if not any(_t.startswith("-DSA_HEAD_TASK=") for _t in os.environ.get("DSV41_STATIC_FLAGS", "").split()):
+        os.environ["DSV41_STATIC_FLAGS"] = (os.environ.get("DSV41_STATIC_FLAGS", "") + f" -DSA_HEAD_TASK={_ht}").strip()
+    _ht_small = str(int(_ht < 8))
     os.environ.update({
         "STATIC_FREE_SMS_ATTN": str(sm_count - sms),
         "DSV41_SA_LOCAL_SOFTMAX": "1",
@@ -290,15 +302,18 @@ if MEGA_FUSE_CHAIN or MEGA_GRAPH_SLOTS:
         # A 2-CTA barrier cannot share the 8-CTA wo_a launch contract.
         "DSV41_SA_WINDOW64_CLUSTER": "0",
         # Fused FlashMLA measured 4070.9 us against the 4085.4 us baseline; 0 selects the previous attention.
-        "DSV41_SA_FLASHMLA_FUSED": os.environ.get("DSV41_SA_FLASHMLA_FUSED", "1"),
+        "DSV41_SA_FLASHMLA_FUSED": os.environ.get("DSV41_SA_FLASHMLA_FUSED", _ht_small),
         "DSV41_WO_A_BF16": "1",
         "DSV41_WO_A_MX_EPILOGUE": "1",
+        # (13.ar.64) the dry pass is a whole extra pass over the task, bought to fetch instructions; at four heads it
+        # costs more than it saves (3100.4 -> 2897.8 us mean) and the logits are bit-identical either way.
+        "SA_DRY": os.environ.get("SA_DRY", "0"),
         "DSV41_WOA_INVERSE_ROPE": "1",
         "DSV41_WOA_CLUSTER": woa_cluster,
         # (13.ar.59) one task per head (SA_HEAD_TASK below 8) leaves no split share to publish, so the handoff is the
         # whole tensor: the knobs have to be settable, not forced on (gemm_tile.cuh asserts SHARE_READY needs ACT::z > 1).
-        "DSV41_WOA_SHARE_READY": os.environ.get("DSV41_WOA_SHARE_READY", "1"),
-        "DSV41_WOB_STAGE_READY": os.environ.get("DSV41_WOB_STAGE_READY", "1"),
+        "DSV41_WOA_SHARE_READY": os.environ.get("DSV41_WOA_SHARE_READY", _ht_small),
+        "DSV41_WOB_STAGE_READY": os.environ.get("DSV41_WOB_STAGE_READY", _ht_small),
         "DSV41_WO_B_WARP_MXFP8": os.environ.get("DSV41_WO_B_WARP_MXFP8", "1"),
         "DSV41_WOB_CLUSTER": wob_cluster,
         "DSV41_ATTN_HCP_CLUSTER": hcp_cluster,
