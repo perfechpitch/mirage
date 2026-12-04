@@ -87,7 +87,22 @@ fi
 # XSETS: the exchange region's generations (core.cuh EXCHANGE_SETS, tolerance = XSETS - 1 launches of rank drift).
 # 3 is the shipped value; a CUDA graph replay across a step boundary is what the alternation points at (13.ar.14).
 export DSV41_XSETS_FLAG=${XSETS:+-DSTATIC_EXCHANGE_SETS=${XSETS}}
-export DSV41_STATIC_FLAGS="-DSTATIC_RING_STAGES_T16=${RING:-6} ${DSV41_NBAR_FLAG} ${DSV41_XSETS_FLAG} ${EXTRA:-}"
+# HT (13.ar.61): heads per sparse_attn task, out of TP8's 8 local heads. Four measured mean step 3101.5 us against
+# 3239.0 for the default eight, and 0.03816 relative RMS against the SGLang golden logits against 0.04075, so it is
+# the default. The reason it wins is that a task below 8 heads makes the window's 2-way split unreachable: the merge
+# that split needs costs what the split saves (13.ar.59, NS = 1 measures the same as NS = 2), while splitting by head
+# needs no merge at all. Below 8 heads the three FlashMLA/share-ready options are off -- gemm_tile.cuh asserts
+# SHARE_READY needs its producer to have more than one task (ACT::z > 1), which one task per head does not have.
+# The window traffic then grows as 8 / HT copies of the 74 KB window, which is why 2 and 1 lose 1056 and 941 us
+# against 4: the optimum is where the removed merge and the added copies balance.
+HT=${HT:-4}
+case "${EXTRA:-}" in *SA_HEAD_TASK*) HTFLAG=;; *) HTFLAG="-DSA_HEAD_TASK=${HT}";; esac
+if [ "${HT}" -lt 8 ]; then
+  export DSV41_SA_FLASHMLA_FUSED=${DSV41_SA_FLASHMLA_FUSED:-0}
+  export DSV41_WOA_SHARE_READY=${DSV41_WOA_SHARE_READY:-0}
+  export DSV41_WOB_STAGE_READY=${DSV41_WOB_STAGE_READY:-0}
+fi
+export DSV41_STATIC_FLAGS="-DSTATIC_RING_STAGES_T16=${RING:-6} ${HTFLAG} ${DSV41_NBAR_FLAG} ${DSV41_XSETS_FLAG} ${EXTRA:-}"
 export DSV41_E2E_TEARDOWN_S=30 DSV41_HEAD_FP8=0 DSV41_MOE_XQ_Y=1
 # SMS: the SMs left out of the attention-side plan. 0 gives the attention launch all 148 CTAs; SMS=28 restores the
 # 120-CTA plan, which a cluster-8 slot needs to stay inside the device's 15 resident clusters.

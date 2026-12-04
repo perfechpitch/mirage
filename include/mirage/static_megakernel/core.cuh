@@ -783,6 +783,19 @@ __device__ __forceinline__ void kernel_begin(G const &g, KernelLocals &L) {
         }
       }
     } // acquire: every SM of this launch has arrived (wrap-safe)
+#ifdef STATIC_PF_DRAIN
+    // (13.ar.55) drain the rest after the barrier. STATIC_NO_START_BARRIER removes the CROSS-GPU barrier, not this
+    // per-GPU arrive: every SM of a launch is here within a few microseconds, so the wait above leaves nearly the
+    // whole list unclaimed and the prefetch does nothing. What is left is issued here by all the SMs at once, as
+    // they leave the barrier. Each instruction is a 64 KB fire-and-forget cp.async.bulk.prefetch.L2, so the cost is
+    // the issue time (a handful of instructions per CTA), and the lines land while the launch's first GEMMs run.
+    while (more) {
+      more = pf_batch(g.pf, b);
+      if (more) {
+        b = atomicAdd(ctr, 1ull);
+      }
+    }
+#endif
     if (sm_id == 0) {
       g.pf.ctr[(gen & 1u) ^ 1u] = 0ull;
     }

@@ -1089,6 +1089,10 @@ class StaticMegakernel(PersistentKernel):
         if stage_ready:
             extra.append(5)
             counters += splits  # aggregate completion followed by one counter per output share
+        # (13.ar.59) the share-ready machinery publishes and polls one share per split task; with a single task per
+        # head (SA_HEAD_TASK below 8, splits 1) there is no share to publish, so it is off rather than an error. The
+        # arithmetic is unchanged: it only removes the partial/ready handshake between CTAs.
+        raw_share_ready = raw_share_ready and splits > 1
         if raw_share_ready:
             assert splits > 1 and (flashmla or (extra[3:] == [2] if ctensors else splits == 2))
             counters += splits

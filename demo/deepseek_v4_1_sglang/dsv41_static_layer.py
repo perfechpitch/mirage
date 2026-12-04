@@ -153,7 +153,14 @@ def _install_l2_prefetch(mb: float) -> None:
 
     def compile_static(self, *a, **k):
         try:
-            n = self.l2_prefetch_weights(_PF["mb"], stop_at=("sparse_attn", "swiglu_moe_experts"))
+            # (13.ar.53) DSV41_STATIC_PREFETCH_ALL: cover the whole layer, not only the GEMMs before the core.
+            # At B=1 an attention layer is 50.5 MB of weights against M=8 of arithmetic, and B300's L2 is 126.5 MB,
+            # so the entire layer fits in L2. prefetching only up to sparse_attn (the original stop_at) stages ~7.5 MB
+            # and leaves the 43 MB behind the core -- the part that is actually read slowly -- go straight to HBM.
+            # The reason the original cut it there is that in-flight prefetch takes bandwidth from the previous
+            # kernel's tail; at B=1 that tail is idle, which is what this trades on.
+            _stop = () if os.environ.get("DSV41_STATIC_PREFETCH_ALL") else ("sparse_attn", "swiglu_moe_experts")
+            n = self.l2_prefetch_weights(_PF["mb"], stop_at=_stop)
         except Exception:      # (a graph with neither core: nothing to stop at)
             n = 0
         _PF["bytes"] += n

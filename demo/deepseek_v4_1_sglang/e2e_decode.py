@@ -295,8 +295,10 @@ if MEGA_FUSE_CHAIN or MEGA_GRAPH_SLOTS:
         "DSV41_WO_A_MX_EPILOGUE": "1",
         "DSV41_WOA_INVERSE_ROPE": "1",
         "DSV41_WOA_CLUSTER": woa_cluster,
-        "DSV41_WOA_SHARE_READY": "1",
-        "DSV41_WOB_STAGE_READY": "1",
+        # (13.ar.59) one task per head (SA_HEAD_TASK below 8) leaves no split share to publish, so the handoff is the
+        # whole tensor: the knobs have to be settable, not forced on (gemm_tile.cuh asserts SHARE_READY needs ACT::z > 1).
+        "DSV41_WOA_SHARE_READY": os.environ.get("DSV41_WOA_SHARE_READY", "1"),
+        "DSV41_WOB_STAGE_READY": os.environ.get("DSV41_WOB_STAGE_READY", "1"),
         "DSV41_WO_B_WARP_MXFP8": os.environ.get("DSV41_WO_B_WARP_MXFP8", "1"),
         "DSV41_WOB_CLUSTER": wob_cluster,
         "DSV41_ATTN_HCP_CLUSTER": hcp_cluster,

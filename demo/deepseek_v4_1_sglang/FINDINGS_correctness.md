@@ -12038,3 +12038,102 @@ So PDL_TRIGGER is not the lever that fixes half the replays: 1 is what lets a re
 that half. It is recorded because the wiring was an unintended constant -- `bool()` cannot express 2 -- and because the
 negative result bounds what the trigger can be asked for: the spread has to come from when CTAs *finish*, and at
 trigger 1 they are all released at once and finish apart anyway on half the replays, which is the fact still open.
+
+#### 13.ar.59 The window split is a saddle, not a lever: NS=1 costs the same as NS=2, and why
+
+`DSV41_SA_WINDOW64=1` splits the token's window across two 64-key CTAs and merges the partials through global
+memory (data-as-flag: stores into 0xFF, readers poll). Turning it off leaves one CTA with the whole 128-key window and
+no merge at all. 40 layers, REPS 20, mean step:
+
+| build | mean |
+| --- | --- |
+| `DSV41_SA_WINDOW64=1` (default) | 3239.0 |
+| `DSV41_SA_WINDOW64=0` (NS = 1, no merge) | **3240.1** |
+
+Identical to 1.1 us. Measured separately from the per-task stage stamps (`SA_STAMP0 = 1` inputs ready, `SA_STAMP1 = 5`
+O staged), a `sparse_attn` task is:
+
+| segment | NC = 0 (2 CTAs) | NC = 512 (10 CTAs) |
+| --- | --- | --- |
+| wait for inputs | 6.7 | 6.6 |
+| QK + softmax + PV | 13.7 | 13.3 |
+| tail (partial store, peer poll, epilogue) | 11.7 | 13.7 |
+| total | 32.2 | 34.3 |
+
+Halving the keys per CTA saves 13.7 us of compute and adds 11.7 us of merge: a wash to a tenth of a microsecond. That
+is the design reason `DSV41_SA_COMPRESSED64` lost 650 us with nine CTAs instead of five (12.62.116): the merge cost
+grows with the split count at very close to the rate the split saves compute. **The split count is a saddle; NS = 1, 2
+and 4 are not a way to make this node faster.**
+
+Both CTAs of a split run concurrently on different SMs (sm 0 and 1, windows 0.1 .. 32.4 both), so this is not a
+scheduling artifact: one CTA genuinely takes ~32 us for 64 keys x 8 heads x D 512.
+
+#### 13.ar.60 The node is at 1% of the SM's MMA rate because M = 1 uses a 16-row tile -- the low-batch waste is the
+mechanism, and the clean response is one head per CTA
+
+`sparse_attn` builds its MMA on a 16-row tile; at T = 1 fifteen of the sixteen rows are padding, and one task holds all
+8 local heads (`HL = min(H, 16, SA_HEAD_TASK)`, `G = H / HL`). So the node's whole 32 us is one CTA's serial work with
+1/8 of the machine's heads and 1/16 of the tile used.
+
+The heads are independent -- a head's S, softmax and P V involve no other head (tasks/sparse_attn.cuh) -- so
+`SA_HEAD_TASK` can split them with no merge and no change to the arithmetic. Two things blocked it:
+
+* `DSV41_SA_FLASHMLA_FUSED=1` asserts `HL == 8`.
+* With `HL < 8` the split/merge branches are both skipped and `splits` stays 1, so `raw_share_ready`'s
+  `assert splits > 1` fired, and wo_a's `SHARE_READY` needs its producer's `ACT::z > 1` (gemm_tile.cuh:400).
+
+Three contained changes make the configuration reachable, and each is a guard rather than a behaviour change:
+`raw_share_ready = raw_share_ready and splits > 1` in static_megakernel.py (the share handshake publishes one share
+per split task; with one task per head there is no share), and `DSV41_WOA_SHARE_READY` / `DSV41_WOB_STAGE_READY`
+reading their environment instead of being forced to "1" in e2e_decode.py. With `DSV41_SA_FLASHMLA_FUSED=0` and
+`-DSA_HEAD_TASK=k` the node becomes grid `(1, H/k, splits)`; at k = 1 that is **(1, 8, 1): eight CTAs, one head each,
+no merge**, which is the shape the M = 1 case wants even though each CTA then carries the full 128-key window.
+
+The cost that has to be measured, not assumed: each of the 8 CTAs reads the whole window (74 KB) instead of a 64-key
+half, so the node's KV traffic goes up 8x while its per-CTA work falls 8x. The 40-layer mean is the only evidence that
+decides it; a 2-layer reading is not (13.ar.55).
+
+#### 13.ar.61 `SA_HEAD_TASK=4` with the native attention path is 137.5 us faster and 0.0026 closer to golden than the
+FlashMLA default -- the first change in this thread that moves the 40-layer mean
+
+`DSV41_SA_FLASHMLA_FUSED=0 DSV41_WOA_SHARE_READY=0 DSV41_WOB_STAGE_READY=0 EXTRA='-DSA_HEAD_TASK=k'`, 40 layers,
+position 31906, REPS 20:
+
+| head-task | grid of `sparse_attn` | CTAs | **mean** | median | min |
+| --- | --- | --- | --- | --- | --- |
+| k = 8 (the default, window split 2) | (1,1,2) | 2 | 3239.0 | 3570.7 | 2855.0 |
+| **k = 4** | **(1,2,1)** | **2** | **3101.5** | 3377.1 | 2771.0 |
+| k = 2 | (1,4,1) | 4 | 4295.7 | 4516.7 | 4035.6 |
+| k = 1 | (1,8,1) | 8 | 4180.1 | 4431.0 | 3871.6 |
+
+The shape of the curve is the cost model, not noise. Per CTA a task carries `HL = k` heads and the whole 128-key
+window (no window split at k < 8, since that branch needs `HL == 8`), so its work is `k x 128` head-keys while the
+node's KV traffic is `(8/k)` copies of the 74 KB window:
+
+| k | head-keys per CTA | window copies | relative KV bytes |
+| --- | --- | --- | --- |
+| 8 | 8 x 64 = 512 | 2 (split by keys) | 1.0 |
+| 4 | 4 x 128 = 512 | 2 | 2.0 |
+| 2 | 2 x 128 = 256 | 4 | 4.0 |
+| 1 | 1 x 128 = 128 | 8 | 8.0 |
+
+k = 4 keeps the per-CTA work of the default and drops the partial-store/poll merge that the 2-way window split needs
+(11.7 us of the 32.2, 13.ar.59), paying 2x the window traffic instead: net -3.4 us a layer. k = 2 and k = 1 halve and
+eighth the per-CTA work but multiply the traffic 4x and 8x, and lose 1056 and 941 us. **The window bytes, not the MMA,
+set the floor once the merge is gone** -- which is the opposite of the default's balance, and the reason the optimum
+sits at k = 4 rather than at 1.
+
+Numerics, `cmp_logits_final.py` against the SGLang golden step:
+
+| build | relRMS | scale | argmax |
+| --- | --- | --- | --- |
+| FlashMLA default (k = 8) | 0.04075 | 1.011806 | **343/343** |
+| **k = 4, native path** | **0.03816** | 0.994483 | **343/343** |
+
+So this is not a speed-at-precision trade: the top-1 token is unchanged and the relative RMS against golden improves,
+to below the recorded pre-FlashMLA baseline of 0.03972 and the FlashMLA figure of 0.03926. The cross-configuration
+number is 0.0406 (k = 4 vs the FlashMLA run), which is the size of the path change, not an error: comparing each
+against golden is the measurement that counts and both sit in the same 0.038-0.041 band the project has been accepting.
+
+`SA_HEAD_TASK` is bit-exact by construction for the heads it keeps, so the residual difference comes from the native
+(non-FlashMLA) attention path, not from the head split.

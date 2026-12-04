@@ -22,6 +22,12 @@
 
 namespace static_mk {
 
+// (13.ar.50) measurement only: the bf16 tile GEMM's weight L2 policy. 0 (default) EVICT_FIRST, 1 EVICT_LAST,
+// 2 the normal policy. See the call site for why this node is the one worth asking about.
+#ifndef STATIC_BF16_W_HINT
+#define STATIC_BF16_W_HINT 0
+#endif
+
 // ---------------- 1. PTX helpers ----------------
 __device__ __forceinline__ uint32_t su32(void const *p) {
   return (uint32_t)__cvta_generic_to_shared(p);
@@ -889,7 +895,15 @@ __device__ __forceinline__ void
     uint32_t const full = rt.full0 + 8 * st, dst = base + st * FSTAGE;
     if (j.kind == 0) {
       mbar_expect(full, ROWS * 256 + A_STAGE);
-      tma3(j.wmap, full, dst, 0, j.row0, (j.k0 + s) * 2, EVICT_FIRST);
+      // (13.ar.50) BF16_WEIGHT_HINT: the bf16 tile GEMM is the node whose per-task time doubles on a slow replay
+      // (13.ar.49: 7.0 -> 23.8 us on the same tasks, the same start times and the same count). Its weights are
+      // marked EVICT_FIRST, so a weight line is dropped after one use and every read pays HBM again. Leaving them
+      // resident costs L2 against everything else but is the only difference between the two branches that this
+      // node can feel, so it is worth measuring rather than assuming.
+      // STATIC_BF16_W_HINT: 0 EVICT_FIRST (default), 1 EVICT_LAST, 2 the normal policy
+      tma3(j.wmap, full, dst, 0, j.row0, (j.k0 + s) * 2,
+           STATIC_BF16_W_HINT == 1 ? EVICT_LAST
+                                   : (STATIC_BF16_W_HINT == 2 ? 0ull : EVICT_FIRST));
     } else {
       int const na = (j.natoms - 2 * s < 2) ? j.natoms - 2 * s : 2;
       mbar_expect(full, na * (PIECE_BYTES + (WSF ? SF_CHUNK : 0) + TW * 128));
