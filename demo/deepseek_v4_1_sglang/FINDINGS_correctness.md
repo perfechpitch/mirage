@@ -11031,3 +11031,37 @@ sizing follows). It was the cheapest candidate for the alternation, since a grap
 fingerprints `same`, 80 `x_out` and `logits.bin` bit-identical to `runs/e2e40_baseline148.qKnEyj/dump`): fast steps
 3051.8-3092.4, slow steps 3773.6-3835.5, **mean 3477.5 us** against 3443.6 at the shipped 3. The extra generation costs 34 us and does not touch the alternation, so the drift the slow step pays is not
 the exchange region's two-launch tolerance. `XSETS` stays unset (3).
+#### 13.ar.16 The slow step is uniform per launch, and `SIGOFF` never worked (-48 us)
+
+Two separate results, both from the per-launch curve (`DSV41_E2E_STEP_CURVE=1`, which prints every launch's own span
+for the step, `runs/e2e40_curve.drvRim`).
+
+**The shape kills the drift hypotheses.** Fast step 2605 us over 80 launches, slow step 3372 us: +767 us, mean +9.58 us a
+launch, median +8.06. And the penalty does not grow with the layer index — layer 0 already pays it (attention 37 -> 45 us,
+MoE 30 -> 39 us), the first ten launches average +9.5 us, the middle +11.2 us, the last ten +10.5 us. A constant
+per-launch charge that starts at the first launch means the whole step runs with it, not that it accumulates across
+layers. That rules out rank drift growing inside a step, and it matches why the cross-rank step barrier never changed
+anything: there is no growing offset for it to remove.
+
+What is true of a whole step at once is the double-buffer parity: each layer is one kernel instance launched once a step,
+so that instance's launch number advances by exactly 1 a step and `dbuf_par = gen & 1` is constant across all 80 launches
+of a step, flipping between steps. Every launch of the slow step reads the buffer set whose reset happened a step
+earlier, every launch of the fast step reads the other. The design is symmetric (each set is reset one launch before its
+use), so this names the state that differs without yet explaining the asymmetry — `EXCHANGE_SETS` is not it (13.ar.15),
+and neither is the fingerprint below.
+
+**`SIGOFF` was a no-op, and turning the fingerprint off properly is worth 48 us.** `run_e2e40.sh` exported
+`DSV41_E2E_SIG=${SIGOFF:+0}${SIGOFF:-1}`, which always produces two characters ("01" with `SIGOFF=1`, "00" with
+`SIGOFF=0`), while `e2e_decode.py` only tests the value against `"0"`. Neither setting turned it off, so every timed
+step ran `_sig()`'s 378 tensor sums between the intervals. With the test corrected and the fingerprint off:
+
+| | fingerprint on | fingerprint off |
+| --- | --- | --- |
+| fast steps | 3045.5-3071.3 | 3021.1-3048.9 |
+| slow steps | 3780.4-3806.0 | 3736.9-3768.3 |
+| mean | 3443.6 | **3403.1** |
+
+Both parities improve, and the alternation is untouched, so the fingerprint was overhead and not the cause. Numerics:
+`runs/e2e40_nosig2.eLUl6S/dump` has all 80 `x_out` and `logits.bin` bit-identical to `runs/e2e40_baseline148.qKnEyj/dump`,
+argmax 343, finite. `SIGOFF` now defaults to off (`SIGOFF=0` restores the per-step fingerprint); the run's dump comparison
+against the golden step is the gate every run carries anyway.

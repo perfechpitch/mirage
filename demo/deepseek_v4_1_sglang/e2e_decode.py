@@ -3036,6 +3036,16 @@ for _ in range(a.reps):
             _sk[_tag] = (_e / 1e3, _b / 1e3)
         log(f"  step {_ + 1} segs: attn prologue {_sk['attn'][0]:.1f} work {_sk['attn'][1]:.1f} | "
             f"moe prologue {_sk['moe'][0]:.1f} work {_sk['moe'][1]:.1f} us")
+    if os.environ.get("DSV41_E2E_STEP_CURVE", "0") != "0" and RANK == 0 and not FUSE:
+        # (13.ar.16) is the slow step's 700 us injected at the step boundary, or accumulated layer by layer?
+        # Print every launch's own span for this step, so the two shapes separate: a boundary offset makes layer 0
+        # already slow and the rest follow; accumulation makes the early layers fast and the late ones slow by a
+        # growing amount. Per-launch spans are within one GPU, so no cross-rank timer basis is involved.
+        from mirage.mpk.static_harness import Harness as _HC
+        _curve = [(_HC(attn[_i].sk).span_us(), _HC(moe[_i].sk).span_us()) for _i in range(a.layers)]
+        log("  step %d curve: " % (_ + 1) + " ".join("%.0f/%.0f" % (av, mv) for av, mv in _curve))
+        json.dump({"step": _ + 1, "step_us": evs[-1], "curve": _curve},
+                  open(os.path.join(a.out, "step_curve_%d.json" % (_ + 1)), "w"))
     if HOSTT and RANK == 0:
         at, mo = _HW.get("attn", 0.0) * 1e6, _HW.get("moe", 0.0) * 1e6
         fu = _HW.get("fused", 0.0) * 1e6            # (--fuse-sublayers: one launch a layer, attn and moe above are 0)
