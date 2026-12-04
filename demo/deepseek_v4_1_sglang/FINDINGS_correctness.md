@@ -10996,3 +10996,27 @@ fires at the last task and lands on the same bytes.
 
 Default: `run_e2e40.sh` now sets `EPDL_DEFAULT=2` when `NBAR=1` and 0 otherwise, and `--pdl ${EPDL:-$EPDL_DEFAULT}`.
 `EPDL=` overrides either way, and `NBAR=0 EPDL=0` is the 13.ar.8 barrier baseline.
+#### 13.ar.14 The alternation is per step, not per launch: an odd layer count alternates the same way
+
+13.ar.10 showed the alternation but not what it locks onto. Two candidate periods: the launch index inside a step (the
+buffer-set parity `gen & 1`, and `EXCHANGE_SETS = 3`'s `gen % 3`), or the step boundary itself. Changing the layer count
+changes the launch count per step, so it separates them.
+
+| layers | launches a step | fast steps | slow steps | mean |
+| --- | --- | --- | --- | --- |
+| 40 | 80 | 3045.5-3071.3 | 3780.4-3806.0 | 3443.6 |
+| 39 | 78 | 2987.7-3018.0 | 3677.9-3740.1 | 3354.8 |
+
+Both counts are even, so an odd/even launch count is not what was tested — parity of the *number* of launches stays the
+same and only the total changes. The alternation survives it unchanged, with the 39-layer fast step at **2987.7 us**,
+below 3.0 ms. What does differ is the per-step baseline (40 layers adds 25 us of fast step and 78 us of mean), as
+expected for one more layer.
+
+So the period is the step, and the cost is about 700 us every other step (717 us at 40 layers, 691 us at 39). Removing
+it would put the shipped default at the fast step's number.
+
+The obvious next measurement is the cross-rank offset itself, and the existing way to get it does not work on this
+node: `start_barrier` holds a raw globaltimer, and gathering it across the 8 ranks gives a spread of ~5.3e6 us, so this
+node's globaltimers are not on a common basis and a difference of two ranks' stamps is meaningless. The probe built on
+that assumption (`DSV41_E2E_STEP_SKEW`) was removed rather than left in. Any rank-offset measurement here has to be built
+on something the ranks exchange (a host timestamp taken around a collective), not on two GPUs' globaltimers.
