@@ -12558,3 +12558,34 @@ This corrects an idea that looked promising on inspection (that the window prefe
 bounds the entry-cost work: of the 12.8-14 us, 4 is a recovered latency term and 10 is prologue latency at launch start.
 It does not, by itself, produce a change. It is recorded because the next attempt at that 10 us should not start by
 re-testing the prefetch.
+
+#### 13.ar.73 Prefetching sparse_attn's own small inputs: inconclusive, not negative -- the list did not change in either arm,
+so the two arms were probably the same build
+
+13.ar.72 left ~10 us of `sparse_attn`'s entry as prologue latency on `pos[t]`, `sink`, `freqs` and the `wrows` row-index
+list -- about 700 B, read as dependent loads while the machine is at 45-68 pct of bandwidth. `sparse_attn` starts at
+0.1 us, among the first tasks of the launch, so no task can stage those lines for it. The one earlier moment is the
+existing L2 prefetch list, which is issued by the CTAs that are up before the start barrier (PDL, during the previous
+kernel's tail). The change was to have `l2_prefetch_weights` (`python/mirage/mpk/static_megakernel.py`) append the
+`sparse_attn` node's graph inputs first, under `DSV41_PF_SA_INPUTS`, since the list stops at `sparse_attn`
+(`stop_at=("sparse_attn", "swiglu_moe_experts")`) and never reaches them.
+
+The A/B, paired and alternating, 40 layers, 20 reps, both arms at `DSV41_STATIC_PREFETCH_MB=0.05` (small enough that
+only sub-50 KB tensors fit, i.e. the weight scales):
+
+| `DSV41_PF_SA_INPUTS` | mean step | reported list |
+| --- | --- | --- |
+| 0 | 2900.3, 2901.1 | 2 ranges |
+| 1 | 2899.0, 2948.1 | 2 ranges |
+
+**Both arms reported the same 2 ranges**, so the appended inputs most likely never made it into the list and the two arms
+were the same build; the 2899.0 against 2900.3 is then noise, and the 2948.1 is the usual outlier (13.ar.71). A follow-up
+attempt to print the ranges with their byte counts reported `n = 0` for the flag-on arm and did not print at all, which is
+inconsistent with the 2 ranges above and is not explained here.
+
+So this is recorded as inconclusive. Two instrumented facts did come out of it, which are worth keeping: the host rejects
+a prefetch range whose byte count is not a multiple of 16 (`static_host: pf.0: expected t:<a given tensor> <bytes, a
+multiple of 16>`), which `pos[t]`'s 4 B is not; and `DSV41_SA_NO_PF_WIN` is not a wired env var -- the switch is the
+compile define `-DSA_NO_PF_WIN=1`, and setting the env var alone silently does nothing (13.ar.72).
+
+Reverted; the tree is clean at 296e440c.
