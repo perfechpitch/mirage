@@ -11028,6 +11028,6 @@ sizing follows). It was the cheapest candidate for the alternation, since a grap
 13.ar.14 points at.
 
 40 layers, twelve timed steps, otherwise the shipped defaults (`runs/e2e40_xsets4.kQqn0j`, numerics clean, all
-fingerprints `same`): fast steps 3051.8-3092.4, slow steps 3773.6-3835.5, **mean 3477.5 us** against 3443.6 at the
-shipped 3. The extra generation costs 34 us and does not touch the alternation, so the drift the slow step pays is not
+fingerprints `same`, 80 `x_out` and `logits.bin` bit-identical to `runs/e2e40_baseline148.qKnEyj/dump`): fast steps
+3051.8-3092.4, slow steps 3773.6-3835.5, **mean 3477.5 us** against 3443.6 at the shipped 3. The extra generation costs 34 us and does not touch the alternation, so the drift the slow step pays is not
 the exchange region's two-launch tolerance. `XSETS` stays unset (3).
