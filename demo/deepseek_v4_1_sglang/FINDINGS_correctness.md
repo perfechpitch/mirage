@@ -10939,3 +10939,60 @@ untested until now.
   4001.7 us mean -- 77 us slower than `--pdl 0` (3920.8), with the same flat per-step shape.
 
 Both stay off (`--pdl 0`).
+#### 13.ar.12 The prologue is 1 us a launch, so PDL has almost nothing to overlap
+
+`DSV41_E2E_STEP_SPANS=1` now also prints, per step, the two halves of every launch read from that launch's own stamps:
+entry-to-`start_barrier` is the prologue (the reset loop for the other buffer set, plus the wait on a start-barrier
+build: `stamp_start`'s minimum across SMs to the last SM's write of `start_barrier`), and `start_barrier`-to-`stamp_end`
+is the task phase. Both are differences inside one launch on one GPU, so globaltimers need no cross-rank basis.
+
+Eight steps, 40 layers, the shipped defaults (`NBAR=1`), `runs/e2e40_nbar_segs.vwLGge`:
+
+| | fast step | slow step |
+| --- | --- | --- |
+| attention prologue (40 launches) | 39.8-41.1 us | 39.7-41.9 us |
+| attention tasks | 1590.4-1595.3 us | 2047.0-2053.6 us |
+| MoE prologue (40 launches) | 46.5-47.3 us | 44.5-45.4 us |
+| MoE tasks | 1055.1-1061.4 us | 1299.9-1311.8 us |
+| inter-launch gap | 572.4-603.2 us | 565.7-610.0 us |
+
+The prologue is 1.0 us a launch (attention) and 1.15 us a launch (MoE) on both parities, and the 460 us that separates
+the two parities is entirely inside the task phase. That closes the question 13.ar.10 left open: the fast step is not
+the barrier's wait being skipped, because the barrier's wait is a microsecond. What the barrier costs is the way the
+tasks then read their peers' exchange regions; what its absence costs is the alternation.
+
+It also settles the PDL question for this build. A programmatic launch only pays when the dependent kernel has work it
+can do before `griddepcontrol.wait`, and here that work is 1 us a launch -- at most 80 us a step if every launch
+boundary were hidden, against the 572-610 us the boundaries cost. The room is therefore in the number of boundaries,
+not in when the trigger fires. `STATIC_PDL_TRIGGER` 1 and 2 are both compiled in this build (`-DSTATIC_RESET_IN_KERNEL`
+stays in the flags under `NBAR=1`, so `residual_add`'s trigger still exists) and both were measured: 1 drifts the
+numerics from step 10 (13.ar.11), 2 is slower, and neither is close to the 80 us ceiling the prologue sets.
+#### 13.ar.13 `--pdl 2` without the start barrier: 3443.6 us mean, the fast step now 3063.5 us
+
+`STATIC_PDL_TRIGGER=2` fires `launch_dependents` from the MoE's `residual_add` task; on the barrier build it was 77 us
+SLOWER (13.ar.11), and that was the only build it had been measured on. `-DSTATIC_RESET_IN_KERNEL` stays in the layer's
+flags under `NBAR=1` (`dsv41_static_layer.py`), so the `residual_add` trigger still exists in the no-barrier build and
+the two mechanisms compose: the barrier's absence removes a collective every launch (13.ar.10), and the early trigger
+lets the next kernel's prologue run during the current one's drain (13.ar.12).
+
+40 layers, position 31906, twelve timed steps, `run_e2e40.sh` defaults (`runs/e2e40_pdl2_default.IhdpdS`, exit 0):
+
+| | no barrier, `--pdl 0` | no barrier, `--pdl 2` |
+| --- | --- | --- |
+| fast steps | 3152.1-3184.4 | **3045.5-3071.3** |
+| slow steps | 3843.3-3871.9 | 3780.4-3806.0 |
+| mean step | 3522.2 | **3443.6** |
+| median step | 3843.3 | 3783.8 |
+| min | 3152.1 | 3063.5 |
+
+Both parities improve (about 107 us on the fast one, 63 us on the slow one), so the flag is worth its 78.6 us on the mean
+rather than trading one peak for the other. Reproduced twice: 3451.7 us mean on the first run
+(`runs/e2e40_pdl2_nbar.N7cYjZ`) and 3443.6 us here.
+
+Numerics: every one of the 80 `x_out` files and `logits.bin` are bit-identical to the 13.ar.8 barrier baseline
+(`runs/e2e40_baseline148.qKnEyj/dump`), argmax 343, logits finite, and all twelve replay fingerprints read `same`. This
+is the level 1 arm's opposite: level 1 fires before the producer has stored anything and drifts from step 10, level 2
+fires at the last task and lands on the same bytes.
+
+Default: `run_e2e40.sh` now sets `EPDL_DEFAULT=2` when `NBAR=1` and 0 otherwise, and `--pdl ${EPDL:-$EPDL_DEFAULT}`.
+`EPDL=` overrides either way, and `NBAR=0 EPDL=0` is the 13.ar.8 barrier baseline.

@@ -28,6 +28,7 @@ import sys
 import time
 
 import torch
+import numpy as _np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.environ.get("DSV41_STATIC_ROOT", os.path.abspath(os.path.join(HERE, "..", "..")))
@@ -3015,6 +3016,26 @@ for _ in range(a.reps):
                    "attn": [_H(attn[_i].sk).span_us() for _i in range(a.layers)],
                    "moe": [_H(moe[_i].sk).span_us() for _i in range(a.layers)]},
                   open(os.path.join(a.out, "step_spans_%d.json" % (_ + 1)), "w"))
+        # (13.ar.12) the same step split by launch segment: entry -> barrier is the prologue (the reset loop for the
+        # OTHER buffer set, and, on a start-barrier build, the wait for the last rank); barrier -> end is the tasks.
+        # start_barrier is one word written by every SM, so it holds the LAST SM's prologue end; stamp_start's min is
+        # the FIRST SM's entry. Both terms are differences inside one launch on one GPU, so no cross-rank basis.
+        _sk = {}
+        for _tag, _sks in (("attn", [attn[_i].sk for _i in range(a.layers)]),
+                           ("moe", [moe[_i].sk for _i in range(a.layers)])):
+            _e, _b, _n = 0, 0, 0
+            for _sk1 in _sks:
+                _d = _sk1.layout()
+                _st = _H(_sk1)._array(0, "stamps", _np.int64).reshape(_d["num_sms"], _d["num_stamps"])
+                _e0 = int(_st[:, _d["stamp_start"]].min())
+                _b0 = int(_H(_sk1)._array(0, "start_barrier", _np.int64)[0])
+                _e1 = int(_st[:, _d["stamp_end"]].max())
+                _e += _b0 - _e0
+                _b += _e1 - _b0
+                _n += 1
+            _sk[_tag] = (_e / 1e3, _b / 1e3)
+        log(f"  step {_ + 1} segs: attn prologue {_sk['attn'][0]:.1f} work {_sk['attn'][1]:.1f} | "
+            f"moe prologue {_sk['moe'][0]:.1f} work {_sk['moe'][1]:.1f} us")
     if HOSTT and RANK == 0:
         at, mo = _HW.get("attn", 0.0) * 1e6, _HW.get("moe", 0.0) * 1e6
         fu = _HW.get("fused", 0.0) * 1e6            # (--fuse-sublayers: one launch a layer, attn and moe above are 0)
