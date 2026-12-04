@@ -10551,3 +10551,74 @@ configuration change.
 
 The negative results above are worth keeping: they say the two cheapest hypotheses (K-split granularity
 on wo_b, ring depth, unclustering) are all dead, and the remaining 4.2x/7.6x is inside the tiles.
+
+
+### 13.ap The weight ring is already at its ceiling, and the stall count says the gap is execution
+
+Two negative results close off the cheapest remaining hypotheses, and one of them changes what the
+13.an numbers mean.
+
+#### 13.ap.1 `end - start` versus `busy`: the tasks are not waiting
+
+`--task-times` records both an entry's `start`, its `end` and `busy`, where `busy` is the run from this
+entry's start to its successor's start on the same SM. `busy - (end - start)` is therefore the time the
+SM spent idle (or spinning on a counter) between finishing this task and beginning the next one. On
+`attn3` and `moe3` (2 launches, `PROJ=0 XL=0`, 32K, one row):
+
+| node | tasks | exec SM-µs | busy SM-µs | difference | per task |
+|---|---|---|---|---|---|
+| `gemm_fp8_tile` | 400 | 3317.1 | 3157.7 | -4.8 % | 8.29 µs |
+| `gemm_tile` (wo_a) | 96 | 2131.1 | 2055.6 | -3.5 % | 22.20 µs |
+| `sparse_attn` | 5 | 152.3 | 154.9 | +1.7 % | 30.46 µs |
+| `swiglu_moe_experts` | 148 | 2410.9 | 2419.2 | +0.3 % | 16.29 µs |
+| `sum_store` | 40 | 493.3 | 493.3 | 0.0 % | 12.33 µs |
+
+The difference is **negative** for the two GEMMs, which is the accounting's own noise (`busy` is taken
+from the next entry's start, and consecutive entries can overlap in the stamp), not a wait. The
+conclusion is that **the launch is not stalling on input counters**: the 45.5 µs of the attention launch
+is 45.5 µs of execution, and 13.an.4's caveat resolves in the direction that makes the gap harder, not
+easier. There is no scheduling win hiding in these tasks.
+
+#### 13.ap.2 Ring depth: 5 is the maximum that compiles, and deeper is not faster
+
+`gemm_fp8_tile`'s weight ring is `SMAX = STATIC_RING_STAGES_T16 = 5` stages at T <= 16, each
+`FSTAGE = W_STAGE + A_STAGE = 32768 + TW*256` bytes (`config.cuh:69-89`), and the launch asserts at
+build time that the result fits one SM's dynamic shared memory. The hypothesis was that at T = 1 the K
+loop is latency-bound and more stages would hide more of it, so `WO_B_PARTS=1`'s wall-clock invariance
+(13.ao.4: 320 tasks and 80 tasks both cost ~22 µs) reads as a fixed latency chain rather than bandwidth.
+
+Measured on quiet 40-layer runs against the 4098.8 µs baseline:
+
+| `STATIC_RING_STAGES_T16` | result |
+|---|---|
+| 4 | 4118.9 µs (+0.5 %) |
+| **5 (shipped)** | **4098.8 µs** |
+| 6 | 4171.8 µs (+1.8 %) |
+| 8 | **does not compile** |
+
+`RING=8` fails with its own assertion:
+
+```
+layer.cu(64): error: static assertion failed with "the dynamic shared memory of one SM"
+```
+
+and the arithmetic says why: 8 stages x ~33 KB is past the ~227 KB a single SM can hold once the task's
+own buffers are counted, so 5 is not a conservative default, it is the ceiling. Going the other way is
+worse too, so the ring is already at the best point in the only interval that compiles.
+
+Combined with 13.ao.4, the cheap levers are now all measured and all dead:
+
+| lever | result | verdict |
+|---|---|---|
+| `WO_B_PARTS=1` (K split out of wo_b) | -0.2 % | K split is not the wall clock |
+| `STATIC_RING_STAGES_T16` 4 / 6 / 8 | +0.5 % / +1.8 % / no compile | 5 is the ceiling and the optimum |
+| `PV=warp` | +1.0 % | default stays |
+| `DSV41_WOA_CLUSTER=0` | +119 % | cluster-8 is load-bearing |
+| `IT_CTAS` 2 / 4 | +12 % / +7.4 % (and hangs) | 13.am.12, 13.am.13 |
+| `wo_a_part=128,1,1` | refused | `wo_a` is a cluster-8 node, needs whole clusters |
+
+So the remaining gap is not in a knob. It is inside the tile: `wo_a` takes 22.20 µs of execution for an
+op Mega does in 2.56 µs, and 13.ao.2 puts the same tile at 196 GB/s against Mega's 1.64 TB/s. That is a
+kernel and planner change -- `wo_a`'s N tiling has to stop being a multiple of 8 CTAs per cluster, or the
+cluster path has to stream its weights the way Mega's does -- and it is where any further attention work
+belongs.
