@@ -427,7 +427,7 @@ _XFLAG = {}   # an attention layer's x_out address -> its 32 flag words' address
 def _bind_xflag_out(layer):
     """H1: this attention layer's post words (zeroed, owned by the layer) and its x_out's entry in _XFLAG."""
     w = layer.w
-    w["xflag"] = torch.zeros(32, dtype=torch.int32, device=w["x_out"].device)
+    w["xflag"] = torch.zeros(max(32, 4 * T), dtype=torch.int32, device=w["x_out"].device)
     if XFLAG_BIND:
         layer._rb("@xflag_out", w["xflag"].data_ptr())
         _XFLAG[w["x_out"].data_ptr()] = w["xflag"].data_ptr()
