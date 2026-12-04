@@ -10,6 +10,9 @@ VENV=$ROOT/venvs/sglang/bin
 export PATH=$VENV:/usr/local/cuda-13.5/bin:$PATH
 export LD_LIBRARY_PATH=$ROOT/venvs/mirage/lib/python3.12/site-packages/z3/lib:${LD_LIBRARY_PATH:-}
 export PYTHONPATH=$PWD/boot
+if [[ ${DSV41_SA_FLASHMLA_PDL:-0} == 1 ]]; then
+  export PYTHONPATH="$PYTHONPATH:$PWD/../../third_party/sgl_nvidia_mega"
+fi
 export MIRAGE_STATIC_BUILD_CACHE=$ROOT/static_cache_hop_a MIRAGE_STATIC_JOBS=${JOBS:-4}
 export DSV41_E2E_FUSE=${FUSE:-0} DSV41_E2E_GRAPH=1 DSV41_E2E_HOP=0
 # The baseline plan: two launches a layer, one attention launch carrying the projections and one MoE launch.
@@ -21,9 +24,9 @@ export DSV41_E2E_FUSE=${FUSE:-0} DSV41_E2E_GRAPH=1 DSV41_E2E_HOP=0
 # The MoE collector merged back into the MoE launch, and the previous layer's tail carrying a programmatic edge
 # into this layer's attention, are part of both plans (0.949-0.953 of six launches, FINDINGS 13.ah.4); HOPB=1
 # restores the six-launch plan.
-export DSV41_MEGA_GRAPH_SLOTS=1 DSV41_MEGA_PROJECTION_SLOTS=${PROJ:-0} DSV41_MEGA_HOP_B_SPLIT=${HOPB:-0}
+export DSV41_MEGA_GRAPH_SLOTS=${GSLOTS:-1} DSV41_MEGA_PROJECTION_SLOTS=${PROJ:-0} DSV41_MEGA_HOP_B_SPLIT=${HOPB:-0}
 export DSV41_MEGA_XLAYER_PDL=${XL:-0}
-export DSV41_MEGA_FUSE_CHAIN=0 DSV41_SA_MEGA_DSM=0 DSV41_SA_MEGA_NATIVE_KV=1
+export DSV41_MEGA_FUSE_CHAIN=0 DSV41_SA_MEGA_DSM=0 DSV41_SA_MEGA_NATIVE_KV=${NKV:-1}
 export DSV41_MEGA_PARITY_WIP=1 DSV41_GRAPH_PDL=${GPDL:-1}
 export DSV41_STATIC_TPB=1 DSV41_E2E_EG_ASYNC=1 STATIC_RING_STAGES_T16=${RING:-6}
 export DSV41_STATIC_FLAGS="-DSTATIC_RING_STAGES_T16=${RING:-6} ${EXTRA:-}"
@@ -50,5 +53,7 @@ timeout -k 30s 3000s "$VENV/torchrun" --nnodes=1 --nproc_per_node=8 --rdzv-backe
   e2e_decode.py ${SPANS:+--spans} ${E2E_ARGS:-} --checkpoint "$ROOT/models/DeepSeek-V4.1-Flash-1017" --row 0 --pos 31906 --layers ${LAYERS:-40} \
   --inputs-dir /tmp/dec_ref2 --reps ${REPS:-1} --warmup ${WARMUP:-0} --pdl 0 --flush-l2-mb 0 --out "$OUT" --dump "$OUT/dump" \
   > "$OUT/run.log" 2>&1
-printf 'rc=%d\n' $?
+rc=$?
+printf 'rc=%d\n' "$rc"
 grep -hE "decode token|median step|validation|requires|Traceback|SystemExit|dumped|sig|finite" "$OUT/run.log" | tail -8
+exit "$rc"

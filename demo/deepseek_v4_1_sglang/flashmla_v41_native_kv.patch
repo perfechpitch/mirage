@@ -1,0 +1,761 @@
+diff --git a/csrc/api/api.cpp b/csrc/api/api.cpp
+index 69efb2f..567d56b 100644
+--- a/csrc/api/api.cpp
++++ b/csrc/api/api.cpp
+@@ -1,7 +1,7 @@
+ #include <torch/csrc/stable/library.h>
+ 
+ STABLE_TORCH_LIBRARY(flash_mla, m) {
+-    m.def("sparse_decode_fwd(Tensor q, Tensor kv, Tensor indices, Tensor? topk_length, Tensor? attn_sink, Tensor(a!)? tile_scheduler_metadata, Tensor(b!)? num_splits, Tensor? extra_kv, Tensor? extra_indices, Tensor? extra_topk_length, int d_v, float sm_scale, bool enable_batch_invariant=False) -> (Tensor, Tensor, Tensor(a)?, Tensor(b)?)");
++    m.def("sparse_decode_fwd(Tensor q, Tensor kv, Tensor indices, Tensor? topk_length, Tensor? attn_sink, Tensor(a!)? tile_scheduler_metadata, Tensor(b!)? num_splits, Tensor? extra_kv, Tensor? extra_indices, Tensor? extra_topk_length, int d_v, float sm_scale, bool enable_batch_invariant=False, Tensor(c!)? out=None) -> (Tensor(c), Tensor, Tensor(a)?, Tensor(b)?)");
+     m.def("sparse_prefill_fwd(Tensor q, Tensor kv, Tensor indices, float sm_scale, int d_v, Tensor? attn_sink, Tensor? topk_length) -> Tensor[]");
+ #ifdef FLASH_MLA_IS_BUILD_ON_CUDA
+     m.def("dense_prefill_fwd(Tensor workspace_buffer, Tensor q, Tensor k, Tensor v, Tensor cumulative_seqlen_q, Tensor cumulative_seqlen_kv, Tensor(a!) o, Tensor(b!) lse, int mask_mode_code, float softmax_scale, int max_seqlen_q, int max_seqlen_kv, bool is_varlen) -> ()");
+diff --git a/csrc/api/sparse_decode.cpp b/csrc/api/sparse_decode.cpp
+index 09bb03b..0454417 100644
+--- a/csrc/api/sparse_decode.cpp
++++ b/csrc/api/sparse_decode.cpp
+@@ -45,6 +45,7 @@ public:
+ #include "cuda_kernels/sm100/decode/sparse/head64/kernel.h"
+ #include "cuda_kernels/sm100/prefill/sparse/fwd_for_small_topk/head128/phase1.h"
+ #include "cuda_kernels/smxx/decode/get_decoding_sched_meta/get_decoding_sched_meta.h"
++#include <cstdlib>
+ #include "cuda_kernels/smxx/decode/combine/combine.h"
+ 
+ class SparseDecode_Sm100_Head64_Impl : public SparseDecodeImplBase {
+@@ -57,7 +58,8 @@ class SparseDecode_Sm100_Head64_Impl : public SparseDecodeImplBase {
+         SparseDecodeFeatures::BATCH_INVARIANT
+     )
+     using SupportedKVFormats = KVFormatPairs<KVFormatPair<ModelType::V41>,
+-                                             KVFormatPair<ModelType::V41, ModelType::V41_FP4>>;
++                                             KVFormatPair<ModelType::V41, ModelType::V41_FP4>,
++                                             KVFormatPair<ModelType::MIRAGE_NATIVE>>;
+ 
+ public:
+     SparseDecodeImplMeta get_meta(int h_q, int s_q) override {
+@@ -73,9 +75,14 @@ protected:
+     void run_(const SparseAttnDecodeParams &params, const std::vector<FeatureT> &required_features) override {
+         dispatch_kv_formats(SupportedKVFormats{}, params.model_type, params.extra_model_type, [&]<ModelType MODEL_TYPE, ModelType EXTRA_MODEL_TYPE>() {
+             DISPATCH_BOOLEAN_FLAG(params.enable_split_kv, ENABLE_SPLIT_KV, ([&]() {
+-                STD_TORCH_CHECK(params.h_q == 64, "Unsupported h_q: ", params.h_q);
+-                using sm100::decode::sparse::head64::Config;
+-                sm100::decode::sparse::head64::run_flash_splitkv_mla_fp8_sparse_kernel<Config{MODEL_TYPE, EXTRA_MODEL_TYPE, ENABLE_SPLIT_KV}>(params);
++                STD_TORCH_CHECK((params.h_q == 8 || params.h_q == 64), "Unsupported h_q: ", params.h_q);
++                using namespace sm100::decode::sparse::head64;
++                if constexpr (MODEL_TYPE == ModelType::MIRAGE_NATIVE && EXTRA_MODEL_TYPE == ModelType::MIRAGE_NATIVE) {
++                    const char* compact = std::getenv("FLASH_MLA_NATIVE_COMPACT_CTA");
++                    if (compact && compact[0] == '1' && compact[1] == '\0')
++                        return run_flash_splitkv_mla_fp8_sparse_kernel<Config{MODEL_TYPE, EXTRA_MODEL_TYPE, ENABLE_SPLIT_KV, true}>(params);
++                }
++                run_flash_splitkv_mla_fp8_sparse_kernel<Config{MODEL_TYPE, EXTRA_MODEL_TYPE, ENABLE_SPLIT_KV}>(params);
+             }));
+         });
+     }
+@@ -187,7 +194,8 @@ sparse_decode_fwd(
+     const std::optional<Tensor> &extra_topk_length,
+     int64_t d_v,
+     double sm_scale_fp64,   // Use double since Torch's stable API only accepts double instead of float
+-    bool enable_batch_invariant
++    bool enable_batch_invariant,
++    const std::optional<Tensor> &out_opt
+ ) {
+     const float sm_scale = static_cast<float>(sm_scale_fp64);
+ #ifdef FLASH_MLA_IS_BUILD_ON_CUDA
+@@ -288,8 +296,21 @@ sparse_decode_fwd(
+     // Check shape
+     KU_CHECK_SHAPE(q, b, s_q, h_q, d_qk);
+     // The formats of `kv` and `extra_kv`
+-    ModelType model_type = detect_kv_cache_format_for_headdim_512(kv.size(3));
+-    ModelType extra_model_type = have_extra_kcache ? detect_kv_cache_format_for_headdim_512(extra_kv->size(3)) : model_type;
++    auto decode_format = [](int64_t bytes) {
++#ifdef FLASH_MLA_IS_BUILD_ON_CUDA
++        if (bytes == 584) return ModelType::MIRAGE_NATIVE;
++#endif
++        return detect_kv_cache_format_for_headdim_512(bytes);
++    };
++    ModelType model_type = decode_format(kv.size(3));
++    ModelType extra_model_type = have_extra_kcache ? decode_format(extra_kv->size(3)) : model_type;
++    if (model_type == ModelType::MIRAGE_NATIVE || extra_model_type == ModelType::MIRAGE_NATIVE) {
++        STD_TORCH_CHECK(h_q == 8 && model_type == extra_model_type && page_block_size == 128 &&
++                        (!have_extra_kcache || extra_page_block_size == 128),
++                        "native KV requires H=8 and 128-token pages in both caches");
++        KU_CHECK_CONTIGUOUS(kv);
++        KU_CHECK_CONTIGUOUS(extra_kv);
++    }
+     STD_TORCH_CHECK(model_type != ModelType::V41_FP4, "The fp4 KV cache is only supported as extra_kv");
+     STD_TORCH_CHECK(is_valid_kv_format_pair(model_type, extra_model_type), "invalid kv format pair, ", get_dynamic_enum_name(model_type), " and ", get_dynamic_enum_name(extra_model_type));
+     KU_CHECK_SHAPE(kv, num_blocks, page_block_size, h_kv, kv_cache_bytes_per_token(model_type));
+@@ -305,11 +326,23 @@ sparse_decode_fwd(
+     KU_CHECK_SHAPE(extra_topk_length, b);
+ 
+     torch::stable::accelerator::DeviceGuard device_guard(q.get_device_index());
+-    Tensor out = torch::stable::new_empty(q, {b, s_q, h_q, d_v});
++    if (out_opt.has_value()) {
++        KU_CHECK_DEVICE(out_opt);
++        KU_CHECK_DTYPE(out_opt, ScalarType::BFloat16);
++        KU_CHECK_SHAPE(out_opt, b, s_q, h_q, d_v);
++        KU_CHECK_CONTIGUOUS(out_opt.value());
++        STD_TORCH_CHECK(out_opt->get_device() == q.get_device(), "out must be on the query device");
++    }
++    Tensor out = out_opt.has_value() ? *out_opt : torch::stable::new_empty(q, {b, s_q, h_q, d_v});
+     Tensor lse = torch::stable::new_empty(q, {b, s_q, h_q}, ScalarType::Float);
+ 
++#ifdef FLASH_MLA_IS_BUILD_ON_CUDA
++    const bool use_head64_kernel = h_q == 8 || h_q == 64;
++#else
++    const bool use_head64_kernel = h_q == 64;
++#endif
+     std::vector<SparseDecodeFeatures> features;
+-    if (h_q == 64) {
++    if (use_head64_kernel) {
+         features.push_back(SparseDecodeFeatures::HEAD_64);
+     } else if (h_q == 128) {
+         features.push_back(SparseDecodeFeatures::HEAD_128);
+@@ -334,7 +367,7 @@ sparse_decode_fwd(
+ 
+     SparseDecodeImplBase* impl;
+ #ifdef FLASH_MLA_IS_BUILD_ON_CUDA
+-    if (h_q == 64) {
++    if (use_head64_kernel) {
+         impl = new SparseDecode_Sm100_Head64_Impl();
+     } else {
+         impl = new SparseDecode_Sm100_Head128_Impl();
+diff --git a/csrc/cuda_kernels/kv_cache_format.h b/csrc/cuda_kernels/kv_cache_format.h
+index e730426..df5b3a2 100644
+--- a/csrc/cuda_kernels/kv_cache_format.h
++++ b/csrc/cuda_kernels/kv_cache_format.h
+@@ -7,15 +7,16 @@
+ template<ModelType MT>
+ struct KVCacheFormat {
+     static constexpr ModelType MODEL_TYPE = MT;
++    static constexpr bool IS_NATIVE = MT == ModelType::MIRAGE_NATIVE;
+     static constexpr bool IS_FP4 = MT == ModelType::V41_FP4;
+     static constexpr int D_QK = 512;
+     static constexpr int D_ROPE = 64;
+     static constexpr int D_NOPE = D_QK - D_ROPE;
+     static constexpr int D_FP4 = IS_FP4 ? D_QK : 0;    // Dimensions stored as fp4 e2m1
+     static constexpr int D_FP8 = IS_FP4 ? 0 : D_QK;    // Dimensions stored as fp8 e4m3, needing dequant
+-    static constexpr int QUANT_TILE_SIZE = IS_FP4 ? 16 : 32;                            // Dimensions sharing one scale
+-    static constexpr int NUM_SCALES_EACH_TOKEN = D_QK / QUANT_TILE_SIZE;                // 16 (V41) / 32 (fp4)
+-    static constexpr int QUANT_BYTES = D_FP4 / 2 + D_FP8;                               // The quantized (fp4 / fp8) data of a token
++    static constexpr int QUANT_TILE_SIZE = IS_NATIVE ? 64 : IS_FP4 ? 16 : 32;                            // Dimensions sharing one scale
++    static constexpr int NUM_SCALES_EACH_TOKEN = IS_NATIVE ? 8 : D_QK / QUANT_TILE_SIZE;                // 16 (V41) / 32 (fp4)
++    static constexpr int QUANT_BYTES = IS_NATIVE ? 576 : D_FP4 / 2 + D_FP8;                               // The quantized (fp4 / fp8) data of a token
+     static constexpr int BYTES_PER_TOKEN = QUANT_BYTES + NUM_SCALES_EACH_TOKEN;   // 528 / 288
+ };
+ 
+@@ -38,6 +39,7 @@ struct KVCachePart : F {
+ constexpr int kv_cache_bytes_per_token(ModelType mt) {
+     switch (mt) {
+         case ModelType::V41: return KVCacheFormat<ModelType::V41>::BYTES_PER_TOKEN;
++        case ModelType::MIRAGE_NATIVE: return KVCacheFormat<ModelType::MIRAGE_NATIVE>::BYTES_PER_TOKEN;
+         case ModelType::V41_FP4: return KVCacheFormat<ModelType::V41_FP4>::BYTES_PER_TOKEN;
+     }
+     return 0;
+diff --git a/csrc/cuda_kernels/sm100/decode/sparse/head64/config.h b/csrc/cuda_kernels/sm100/decode/sparse/head64/config.h
+index 2fee588..ced467c 100644
+--- a/csrc/cuda_kernels/sm100/decode/sparse/head64/config.h
++++ b/csrc/cuda_kernels/sm100/decode/sparse/head64/config.h
+@@ -60,7 +60,11 @@ static_assert(RAW_TOKEN_SMEM_STRIDE<OrigKVFormat> >= OrigKVFormat::BYTES_PER_TOK
+ static_assert(4 * RAW_TOKEN_SMEM_STRIDE<OrigKVFormat> % 128 == 0 && 4 * RAW_TOKEN_SMEM_STRIDE<ExtraKVFormat> % 128 == 0);
+ static constexpr int RAW_BLOCK_SMEM_BYTES = B_TOPK * std::max(RAW_TOKEN_SMEM_STRIDE<OrigKVFormat>, RAW_TOKEN_SMEM_STRIDE<ExtraKVFormat>);
+ template<typename F> using Dequantizer = KVBlockDequantizer<F, D_FP8, B_TOPK, RAW_TOKEN_SMEM_STRIDE<F>, RAW_TOKEN_SMEM_STRIDE<F>>;
+-static constexpr int NUM_THREADS = 128*3;  // 128 exp (wg0) + 1/32 utcmma + 1/32 raw KV producer + 32 index+valid_mask producer (wg1, its warp 6 is idle) + 128 dequant (wg2)
++static constexpr bool COMPACT_CTA = CONFIG.COMPACT_CTA;
++static constexpr int NUM_THREADS = COMPACT_CTA ? 256 : 384;
++static constexpr int DEQUANT_THREADS = COMPACT_CTA ? 32 : 128;
++static_assert(!COMPACT_CTA || (CONFIG.MODEL_TYPE == ModelType::MIRAGE_NATIVE &&
++                               CONFIG.EXTRA_MODEL_TYPE == ModelType::MIRAGE_NATIVE));
+ static constexpr float MAX_INIT_VAL = -1e30f;  // To avoid (-inf) - (-inf) = NaN
+ 
+ template<
+@@ -152,7 +156,7 @@ struct SharedMemoryPlan {
+                 alignas(1024) bf16 quant_part[B_TOPK*D_FP8];   // Quantized-origin (fp8 / fp4) part, dequantized to bf16
+             } dequant[NUM_BUFS];
+             static_assert(sizeof(dequant) >= sizeof(bf16) * (MMA_M*D_Q)); // So that Q does not cover raw_quant
+-            array_aligned<uint8_t, RAW_BLOCK_SMEM_BYTES, 128> raw_quant[NUM_BUFS];  // Interleaved raw data and scales, RAW_TOKEN_SMEM_STRIDE<F> bytes per row
++            array_aligned<uint8_t, RAW_BLOCK_SMEM_BYTES, 128> raw_quant[CONFIG.SINGLE_RAW_TILE ? 1 : NUM_BUFS];  // Interleaved raw data and scales, RAW_TOKEN_SMEM_STRIDE<F> bytes per row
+         } kv;
+     } u;
+     union {
+@@ -180,9 +184,10 @@ using TiledMMA_O = decltype(make_tiled_mma(
+     SM100_MMA_F16BF16_WS_SS_NOELECT<bf16, bf16, float, MMA_M, PV_GEMM_N, UMMA::Major::K, UMMA::Major::MN>{}
+ ));
+ 
+-template<typename TmaParam>
++template<typename TmaParam, bool OwnTmem = true, bool DirectQ = false, bool FixedTile = false>
+ static __device__ void
+-flash_fwd_splitkv_mla_fp8_sparse_kernel_devfunc(const SparseAttnDecodeParams &params, const TmaParam &tma_params);
++flash_fwd_splitkv_mla_fp8_sparse_kernel_devfunc(const SparseAttnDecodeParams &params, const TmaParam &tma_params,
++    int s_q_idx, int partition_idx, SharedMemoryPlan &plan);
+ 
+ static void run(const SparseAttnDecodeParams &params);
+ 
+diff --git a/csrc/cuda_kernels/sm100/decode/sparse/head64/instantiations/v41_h64.cu b/csrc/cuda_kernels/sm100/decode/sparse/head64/instantiations/v41_h64.cu
+index 81a6b78..99a52b2 100644
+--- a/csrc/cuda_kernels/sm100/decode/sparse/head64/instantiations/v41_h64.cu
++++ b/csrc/cuda_kernels/sm100/decode/sparse/head64/instantiations/v41_h64.cu
+@@ -5,4 +5,10 @@ namespace sm100::decode::sparse::head64 {
+ template
+ void run_flash_splitkv_mla_fp8_sparse_kernel<Config{ModelType::V41, ModelType::V41, true}>(const SparseAttnDecodeParams &params);
+ 
++template
++void run_flash_splitkv_mla_fp8_sparse_kernel<Config{ModelType::MIRAGE_NATIVE, ModelType::MIRAGE_NATIVE, true}>(const SparseAttnDecodeParams &params);
++
++template
++void run_flash_splitkv_mla_fp8_sparse_kernel<Config{ModelType::MIRAGE_NATIVE, ModelType::MIRAGE_NATIVE, true, true}>(const SparseAttnDecodeParams &params);
++
+ }
+diff --git a/csrc/cuda_kernels/sm100/decode/sparse/head64/instantiations/v41_h64_no_split.cu b/csrc/cuda_kernels/sm100/decode/sparse/head64/instantiations/v41_h64_no_split.cu
+index 3c46019..f62d2bd 100644
+--- a/csrc/cuda_kernels/sm100/decode/sparse/head64/instantiations/v41_h64_no_split.cu
++++ b/csrc/cuda_kernels/sm100/decode/sparse/head64/instantiations/v41_h64_no_split.cu
+@@ -5,4 +5,10 @@ namespace sm100::decode::sparse::head64 {
+ template
+ void run_flash_splitkv_mla_fp8_sparse_kernel<Config{ModelType::V41, ModelType::V41, false}>(const SparseAttnDecodeParams &params);
+ 
++template
++void run_flash_splitkv_mla_fp8_sparse_kernel<Config{ModelType::MIRAGE_NATIVE, ModelType::MIRAGE_NATIVE, false}>(const SparseAttnDecodeParams &params);
++
++template
++void run_flash_splitkv_mla_fp8_sparse_kernel<Config{ModelType::MIRAGE_NATIVE, ModelType::MIRAGE_NATIVE, false, true}>(const SparseAttnDecodeParams &params);
++
+ }
+diff --git a/csrc/cuda_kernels/sm100/decode/sparse/head64/kernel.cuh b/csrc/cuda_kernels/sm100/decode/sparse/head64/kernel.cuh
+index cb9c781..ea15df1 100644
+--- a/csrc/cuda_kernels/sm100/decode/sparse/head64/kernel.cuh
++++ b/csrc/cuda_kernels/sm100/decode/sparse/head64/kernel.cuh
+@@ -39,25 +39,25 @@ I/O: See SparseAttnDecodeParams in csrc/params.h
+ namespace sm100::decode::sparse::head64 {
+ 
+ template<Config CONFIG>
+-template<typename TmaParam>
++template<typename TmaParam, bool OwnTmem, bool DirectQ, bool FixedTile>
+ __device__ void
+ KernelTemplate<CONFIG>
+-::flash_fwd_splitkv_mla_fp8_sparse_kernel_devfunc(const SparseAttnDecodeParams &params, const TmaParam &tma_params) {
++::flash_fwd_splitkv_mla_fp8_sparse_kernel_devfunc(const SparseAttnDecodeParams &params, const TmaParam &tma_params,
++    int s_q_idx, int partition_idx, SharedMemoryPlan &plan) {
+ #if defined(KERUTILS_ENABLE_SM100A)
+-    const int s_q_idx = blockIdx.x;
+-    const int partition_idx = blockIdx.y;
+     const int warpgroup_idx = cutlass::canonical_warp_group_idx();
+     const int idx_in_warpgroup = threadIdx.x % 128;
+     const int warp_idx = cutlass::canonical_warp_idx_sync();
+     const int lane_idx = threadIdx.x % 32;
++    static_assert(!FixedTile || (COMPACT_CTA && ENABLE_SPLITKV && DirectQ && !OwnTmem));
++    static_assert(!CONFIG.SINGLE_RAW_TILE || FixedTile);
+ 
+-    extern __shared__ char wksp_buf[];
+-    SharedMemoryPlan &plan = *reinterpret_cast<SharedMemoryPlan*>(wksp_buf);
++    constexpr int ActiveDequantThreads = FixedTile ? 64 : DEQUANT_THREADS;
+ 
+     if (warp_idx == 0 && elect_one_sync()) {
+-        cute::prefetch_tma_descriptor(tma_params.tma_Q_SW128.get_tma_descriptor());
+-        cute::prefetch_tma_descriptor(tma_params.tma_O.get_tma_descriptor());
+-        cute::prefetch_tma_descriptor(&tma_params.tensor_map_kv_quant_part);
++        if constexpr (!DirectQ) cute::prefetch_tma_descriptor(tma_params.tma_Q_SW128.get_tma_descriptor());
++        if constexpr (!FixedTile) cute::prefetch_tma_descriptor(tma_params.tma_O.get_tma_descriptor());
++        if constexpr (!OrigKVFormat::IS_NATIVE) cute::prefetch_tma_descriptor(&tma_params.tensor_map_kv_quant_part);
+     }
+ 
+     if (warp_idx == 0) {
+@@ -66,9 +66,9 @@ KernelTemplate<CONFIG>
+             plan.bar_q_tma.init(1);
+             plan.bar_q_utccp.init(1);
+             for (int i = 0; i < NUM_BUFS; ++i) {
+-                plan.bar_quant_part_dequant_ready[i].init(128); 
++                plan.bar_quant_part_dequant_ready[i].init(ActiveDequantThreads);
+                 plan.bar_raw_ready[i].init(1);
+-                plan.bar_raw_free[i].init(128);
++                plan.bar_raw_free[i].init(ActiveDequantThreads);
+                 plan.bar_qk_done[i].init(1);
+                 plan.bar_so_ready[i].init(128);
+                 plan.bar_sv_done[i].init(1);
+@@ -80,9 +80,24 @@ KernelTemplate<CONFIG>
+             }
+             cutlass::arch::fence_barrier_init();
+         }
+-        cute::TMEM::Allocator1Sm().allocate(512, plan.tmem_start_addr.data());
+-        KU_TRAP_ONLY_DEVICE_ASSERT(plan.tmem_start_addr.data()[0] == 0);
+-        cute::TMEM::Allocator1Sm().release_allocation_lock();
++        if constexpr (OwnTmem) {
++            cute::TMEM::Allocator1Sm().allocate(512, plan.tmem_start_addr.data());
++            KU_TRAP_ONLY_DEVICE_ASSERT(plan.tmem_start_addr.data()[0] == 0);
++            cute::TMEM::Allocator1Sm().release_allocation_lock();
++        }
++    }
++    if constexpr (DirectQ) {
++        // The caller supplies contiguous-in-D BF16 Q; only live heads are
++        // loaded, and the remainder of the MMA tile is explicitly zeroed.
++        const auto *q = static_cast<const bf16 *>(params.q) + s_q_idx * params.stride_q_s_q;
++        const auto layout = cute::as_position_independent_swizzle_layout(SmemLayoutQ_SW128{});
++        for (int v = threadIdx.x; v < MMA_M * D_Q / 8; v += NUM_THREADS) {
++            const int h = v / (D_Q / 8), d = (v % (D_Q / 8)) * 8;
++            uint4 value{};
++            if (h < params.h_q) value = *reinterpret_cast<const uint4 *>(q + h * params.stride_q_h_q + d);
++            *reinterpret_cast<uint4 *>(plan.u.qo.q.data() + layout(h, d)) = value;
++        }
++        cutlass::arch::fence_view_async_shared();
+     }
+     __syncthreads();
+ 
+@@ -98,7 +113,10 @@ KernelTemplate<CONFIG>
+         // NOTE Putting the following code outside the warpgroup specialization switch results in register spilling.
+         // [[maybe_unused]] int begin_req_idx, end_req_idx, sched_begin_block_idx, sched_end_block_idx, begin_n_split_idx, is_first_req_splitted, is_last_req_splitted;
+         DecodingSchedMeta sched_meta;
+-        if constexpr (ENABLE_SPLITKV) {
++        if constexpr (FixedTile) {
++            // B=1, capacity-based partitioning. Negative indices mask padding.
++            sched_meta.begin_req_idx = sched_meta.end_req_idx = 0;
++        } else if constexpr (ENABLE_SPLITKV) {
+             KU_LDG_256(
+                 params.tile_scheduler_metadata_ptr + partition_idx,
+                 &sched_meta,
+@@ -124,7 +142,12 @@ KernelTemplate<CONFIG>
+             int orig_topk_padded = max(ku::ceil(topk_length, (int)B_TOPK), (int)B_TOPK);
+             int extra_topk_length = params.extra_topk_length ? __ldg(params.extra_topk_length + batch_idx) : params.extra_topk;
+             int total_topk_padded = orig_topk_padded + ku::ceil(extra_topk_length, (int)B_TOPK);    // % B_TOPK == 0
+-            if constexpr (ENABLE_SPLITKV) {
++            if constexpr (FixedTile) {
++                start_block_idx = partition_idx;
++                end_block_idx = partition_idx + 1;
++                is_split = true;
++                n_split_idx = partition_idx;
++            } else if constexpr (ENABLE_SPLITKV) {
+                 start_block_idx = batch_idx == sched_meta.begin_req_idx ? sched_meta.begin_block_idx : 0;
+                 end_block_idx = batch_idx == sched_meta.end_req_idx ? sched_meta.end_block_idx : total_topk_padded / B_TOPK;
+                 is_split = batch_idx == sched_meta.begin_req_idx ? sched_meta.is_first_req_splitted : (batch_idx == sched_meta.end_req_idx ? sched_meta.is_last_req_splitted : false);
+@@ -164,10 +187,39 @@ KernelTemplate<CONFIG>
+     };
+     RingState rs;
+ 
++    auto run_dequant = [&](const MainLoopArgs &args) {
++        // Turns the raw (fp8 / fp4) rows of each KV block into the bf16 K tile, see KVBlockDequantizer. The format of a block is
++        // that of the cache it comes from, resolved at compile time by for_each_kv_block
++        static_assert(NUM_BUFS == 2);
++        const uint8_t *raw_0 = plan.u.kv.raw_quant[0].data(), *raw_1 = plan.u.kv.raw_quant[CONFIG.SINGLE_RAW_TILE ? 0 : 1].data();
++        const uint32_t dst_0 = cute::cast_smem_ptr_to_uint(plan.u.kv.dequant[0].quant_part);
++        const uint32_t dst_1 = cute::cast_smem_ptr_to_uint(plan.u.kv.dequant[1].quant_part);
++
++            // plan.bar_last_store_done.wait(args.bar_phase_batch_rel); // No need to wait since the raw KV producer must wait
++            plan.bar_q_utccp.wait(args.bar_phase_batch_rel);
++
++            for_each_kv_block<OrigKVFormat, ExtraKVFormat>(args.start_block_idx, args.end_block_idx, args.num_orig_kv_blocks, [&]<typename F>(int, bool) {
++                plan.bar_raw_ready[rs.buf_idx].wait(rs.bar_phase);
++                plan.bar_sv_done[rs.buf_idx].wait(rs.bar_phase^1);
++                const uint8_t *raw = rs.buf_idx == 0 ? raw_0 : raw_1;
++                const int first_lane = FixedTile ? lane_idx + (warp_idx == 7 ? 32 : 0) :
++                                       COMPACT_CTA ? lane_idx : idx_in_warpgroup;
++                CUTE_UNROLL
++                for (int i = 0; i < 128 / ActiveDequantThreads; ++i) {
++                    const Dequantizer<F> dequant(first_lane + i * ActiveDequantThreads);
++                    dequant.run(raw, raw + F::QUANT_BYTES, rs.buf_idx == 0 ? dst_0 : dst_1, []{});
++                }
++                cutlass::arch::fence_view_async_shared();
++                plan.bar_quant_part_dequant_ready[rs.buf_idx].arrive();
++                plan.bar_raw_free[rs.buf_idx].arrive();
++                rs.update();
++            });
++    };
++
+     if (warpgroup_idx == 0) {
+         // Scale & Exp warpgroup
+         // The same technique (and highly similar code) as the sm100 sparse prefill head64 kernel
+-        cutlass::arch::warpgroup_reg_alloc<224>();
++        if constexpr (!COMPACT_CTA) cutlass::arch::warpgroup_reg_alloc<224>();
+ 
+         constexpr int B_EPI = 64;   // Must be equal to the size of the swizzle atom
+         Tensor sO = make_tensor(make_smem_ptr(plan.u.qo.o.o_buf.data()), SmemLayoutOBuf{});
+@@ -311,12 +363,13 @@ KernelTemplate<CONFIG>
+             rs.update();
+             ku::tcgen05_after_thread_sync();
+ 
+-            if (args.is_last_batch) {
++            if (OwnTmem && args.is_last_batch) {
+                 cudaTriggerProgrammaticLaunchCompletion();
+             }
+ 
+             static constexpr int O_FOLD = 128 / MMA_M;
+-            if (args.is_no_split) {
++            if constexpr (!FixedTile) {
++              if (args.is_no_split) {
+                 Tensor tma_gO = flat_divide(
+                     tma_params.tma_O.get_tma_tensor(tma_params.shape_O)(_, _, s_q_idx, args.batch_idx),
+                     Shape<Int<MMA_M>, Int<64>>{}
+@@ -361,7 +414,10 @@ KernelTemplate<CONFIG>
+                     }
+                 }
+                 cute::tma_store_arrive();
+-            } else {
++                return;
++              }
++            }
++            {
+                 float o_scale = li == 0.0f ? 0.0f : __fdividef(1.0f, li);   // Here we leave attn_sink to the combine kernel, otherwise attn_sink will take effect for multiple times
+                 float2 o_scale_float2 = {o_scale, o_scale};
+                 constexpr int B_EPI = 64;
+@@ -401,11 +457,14 @@ KernelTemplate<CONFIG>
+             }
+         });
+ 
+-        if (warp_idx == 0) {
+-            cute::TMEM::Allocator1Sm().free(0, 512);
++        if constexpr (OwnTmem) {
++            if (warp_idx == 0) cute::TMEM::Allocator1Sm().free(0, 512);
++        } else {
++            // Drain stores before the caller publishes task completion or reuses shared memory.
++            cute::tma_store_wait<0>();
+         }
+-    } else if (warpgroup_idx == 1) {
+-        cutlass::arch::warpgroup_reg_dealloc<72>();
++    } else if (warpgroup_idx == 1 && (!COMPACT_CTA || warp_idx != 6)) {
++        if constexpr (!COMPACT_CTA) cutlass::arch::warpgroup_reg_dealloc<72>();
+         const int warp_idx = cutlass::canonical_warp_idx_sync();    // Missing this leads to reg spilling
+ 
+         if (warp_idx == 4 && elect_one_sync()) {
+@@ -414,8 +473,8 @@ KernelTemplate<CONFIG>
+                 if (args.start_block_idx >= args.end_block_idx) {
+                     ku::trap();
+                 }
+-                // Issue Q (SW128) G->S
+-                {
++                // Issue Q (SW128) G->S, or use the CTA-populated tile.
++                if constexpr (!DirectQ) {
+                     Tensor gQ = tma_params.tma_Q_SW128.get_tma_tensor(tma_params.shape_Q_SW128)(_, _, s_q_idx, args.batch_idx);
+                     Tensor sQ = make_tensor(make_smem_ptr(plan.u.qo.q.data()), SmemLayoutQ_SW128{});
+                     ku::launch_tma_copy(
+@@ -425,9 +484,9 @@ KernelTemplate<CONFIG>
+                         plan.bar_q_tma,
+                         TMA::CacheHintSm90::EVICT_FIRST
+                     );
++                    plan.bar_q_tma.arrive_and_expect_tx(MMA_M*D_Q*sizeof(bf16));
++                    plan.bar_q_tma.wait(args.bar_phase_batch_rel);
+                 }
+-                plan.bar_q_tma.arrive_and_expect_tx(MMA_M*D_Q*sizeof(bf16));
+-                plan.bar_q_tma.wait(args.bar_phase_batch_rel);
+                 ku::tcgen05_after_thread_sync();
+                 // Issue Q (SW128) UTCCP
+                 {
+@@ -482,6 +541,7 @@ KernelTemplate<CONFIG>
+                     //
+                     // Both parts live in the same fp8 `quant_part` tile, so one dual GEMM covers all D_Q dims.
+                     plan.bar_quant_part_dequant_ready[rs.buf_idx].wait(rs.bar_phase);
++                    if constexpr (FixedTile) tma_params.template mark<1>();
+                     ku::tcgen05_after_thread_sync();
+ 
+                     Tensor tQ = tiled_mma_P.get_slice(_0{}).make_fragment_A(
+@@ -504,7 +564,7 @@ KernelTemplate<CONFIG>
+                 }
+             });
+ 
+-        } else if (warp_idx == 5 && elect_one_sync()) {
++        } else if (warp_idx == 5 && (OrigKVFormat::IS_NATIVE || elect_one_sync())) {
+             // Interleaved raw-data and scale retrieval warp
+             run_main_loop([&](const MainLoopArgs &args) {
+                 plan.bar_q_utccp.wait(args.bar_phase_batch_rel);
+@@ -512,6 +572,73 @@ KernelTemplate<CONFIG>
+                 for_each_kv_block<OrigKVFormat, ExtraKVFormat>(args.start_block_idx, args.end_block_idx, args.num_orig_kv_blocks, [&]<typename F>(int block_idx, bool is_extra_block) {
+                     plan.bar_valid_coord_ready[rs.index_buf_idx].wait(rs.index_bar_phase);
+                     plan.bar_raw_free[rs.buf_idx].wait(rs.bar_phase^1);
++                    if constexpr (F::IS_NATIVE) {
++                        const auto *kv = reinterpret_cast<const uint8_t *>(is_extra_block ? params.extra_kv : params.kv);
++                        auto *dst = plan.u.kv.raw_quant[rs.buf_idx].data();
++                        // Native pages have 128*576 data bytes, then 128*8 scale bytes.
++                        if constexpr (FixedTile) {
++                            // Native data rows are 16B aligned; scales are separate 8B words.
++                            auto &bar = plan.bar_raw_ready[rs.buf_idx];
++                            int ids[2];
++                            int count = 0;
++                            CUTE_UNROLL
++                            for (int i = 0; i < 2; ++i) {
++                                const int row = lane_idx + i * 32;
++                                const int id = ids[i] = plan.tma_coord[rs.index_buf_idx][row];
++                                count += __popc(__ballot_sync(0xffffffff, id >= 0));
++                                auto *d = dst + row * RAW_TOKEN_SMEM_STRIDE<F>;
++                                uint64_t scale = 0;
++                                if (id >= 0) {
++                                    const auto *page = kv + (uint64_t)(id / 128) * (128 * 584);
++                                    scale = *reinterpret_cast<const uint64_t *>(page + 128 * 576 + (id % 128) * 8);
++                                } else {
++                                    // Masked rows still need finite inputs for the MMA.
++                                    for (int j = 0; j < 576; j += 16)
++                                        *reinterpret_cast<uint4 *>(d + j) = uint4{};
++                                }
++                                *reinterpret_cast<uint64_t *>(d + 576) = scale;
++                            }
++                            __syncwarp();
++                            if (lane_idx == 0) bar.arrive_and_expect_tx(count * 576);
++                            __syncwarp();
++                            CUTE_UNROLL
++                            for (int i = 0; i < 2; ++i) {
++                                const int id = ids[i];
++                                if (id >= 0) {
++                                    auto const *src = kv + (uint64_t)(id / 128) * (128 * 584) + (id % 128) * 576;
++                                    auto *d = dst + (lane_idx + i * 32) * RAW_TOKEN_SMEM_STRIDE<F>;
++                                    cute::SM90_BULK_COPY_G2S::copy(src, reinterpret_cast<uint64_t *>(&bar), d, 576);
++                                }
++                            }
++                            __syncwarp();
++                            if (lane_idx == 0) plan.bar_valid_coord_free[rs.index_buf_idx].arrive();
++                        } else {
++                        // Copy full data rows in 16-byte chunks plus one 8-byte scale word.
++                        for (int chunk = lane_idx; chunk < B_TOPK * 36; chunk += 32) {
++                            const int row = chunk / 36, off = (chunk % 36) * 16;
++                            const int id = plan.tma_coord[rs.index_buf_idx][row];
++                            const unsigned token = id < 0 ? 0u : static_cast<unsigned>(id);
++                            const auto *src = kv + (uint64_t)(token / 128) * (128 * 584) + (token % 128) * 576 + off;
++                            auto *d = dst + row * RAW_TOKEN_SMEM_STRIDE<F> + off;
++                            cute::SM80_CP_ASYNC_CACHEALWAYS_ZFILL<uint4>::copy(*reinterpret_cast<const uint4 *>(src), *reinterpret_cast<uint4 *>(d), id >= 0);
++                        }
++                        for (int row = lane_idx; row < B_TOPK; row += 32) {
++                            const int id = plan.tma_coord[rs.index_buf_idx][row];
++                            const unsigned token = id < 0 ? 0u : static_cast<unsigned>(id);
++                            const auto *src = kv + (uint64_t)(token / 128) * (128 * 584) + 128 * 576 + (token % 128) * 8;
++                            auto *d = dst + row * RAW_TOKEN_SMEM_STRIDE<F> + 576;
++                            cute::SM80_CP_ASYNC_CACHEALWAYS_ZFILL<uint64_t>::copy(*reinterpret_cast<const uint64_t *>(src), *reinterpret_cast<uint64_t *>(d), id >= 0);
++                        }
++                        cute::cp_async_fence();
++                        cute::cp_async_wait<0>();
++                        __syncwarp();
++                        if (lane_idx == 0) {
++                            plan.bar_raw_ready[rs.buf_idx].arrive();
++                            plan.bar_valid_coord_free[rs.index_buf_idx].arrive();
++                        }
++                        }
++                        rs.update();
++                    } else if constexpr (!FixedTile) {
+                     const CUtensorMap *tensor_map = is_extra_block ? &tma_params.tensor_map_extra_kv_quant_part : &tma_params.tensor_map_kv_quant_part;
+                     int4 cur_indices = *(int4*)(plan.tma_coord[rs.index_buf_idx] + 0);
+                     int4 nxt_cur_indices;
+@@ -532,9 +659,12 @@ KernelTemplate<CONFIG>
+                     plan.bar_raw_ready[rs.buf_idx].arrive_and_expect_tx(B_TOPK*RAW_TOKEN_SMEM_STRIDE<F>);
+                     plan.bar_valid_coord_free[rs.index_buf_idx].arrive();
+                     rs.update();
++                    }
+                 });
+             });
+         } else if (warp_idx == 7) {
++            // Let the Q UTCCP warp run while the index producer waits for KV.
++            if constexpr (FixedTile) tma_params.wait_kv();
+             // Indices transformation warp
+             // Responsible for generating TMA coordinates and valid masks
+             static_assert(B_TOPK == 64);
+@@ -582,6 +712,16 @@ KernelTemplate<CONFIG>
+                     for (int i = 0; i < 2; ++i) {
+                         int cur_idx = i == 0 ? my_indices.x : my_indices.y;
+                         bool is_token_valid = cur_idx != -1 && (abs_pos+i < (IS_EXTRA_BLOCK?args.extra_topk_length:args.topk_length));
++                        if constexpr (OrigKVFormat::IS_NATIVE) {
++                            const int pages = IS_EXTRA_BLOCK ? params.extra_num_blocks : params.num_blocks;
++                            is_token_valid = is_token_valid && cur_idx >= 0 && (cur_idx / 128) < pages;
++                        }
++                        if constexpr (FixedTile && IS_EXTRA_BLOCK) {
++                            if (is_token_valid && tma_params.extra_pages != nullptr) {
++                                block_idx_arr[i] = tma_params.extra_pages[block_idx_arr[i]];
++                                is_token_valid = block_idx_arr[i] >= 0 && block_idx_arr[i] < params.extra_num_blocks;
++                            }
++                        }
+                         valid_mask |= is_token_valid << i;
+                         tma_coords[i] = is_token_valid ? block_idx_arr[i]*cur_tma_coords_step_per_block + idx_in_block_arr[i]*tma_coords_step_per_token : -1; // If the token is invalid because it topk position exceeds topk_length, we must manually fill tma_coords with -1 to avoid copying-in NaN.
+                     }
+@@ -615,47 +755,24 @@ KernelTemplate<CONFIG>
+                     process_one_block(block_idx, my_indices, IsExtraBlock{});
+                     if (has_next) my_indices = next_indices;
+                 }
++                // Join dequant before the common end-of-batch CTA barrier.
++                if constexpr (FixedTile) {
++                    rs = RingState{};
++                    run_dequant(args);
++                }
+             });
+         } else {
+             run_main_loop([&](const MainLoopArgs &args) {});
+         }
+     } else {
+         // Dequant warpgroup
+-        cutlass::arch::warpgroup_reg_alloc<208>();
++        if constexpr (!COMPACT_CTA) cutlass::arch::warpgroup_reg_alloc<208>();
+ 
+-        // Turns the raw (fp8 / fp4) rows of each KV block into the bf16 K tile, see KVBlockDequantizer. The format of a block is
+-        // that of the cache it comes from, resolved at compile time by for_each_kv_block
+-        static_assert(NUM_BUFS == 2);
+-        const Dequantizer<OrigKVFormat> dequant_orig(idx_in_warpgroup);
+-        const Dequantizer<ExtraKVFormat> dequant_extra(idx_in_warpgroup);   // Identical to dequant_orig unless the extra cache is fp4
+-        const uint8_t *raw_0 = plan.u.kv.raw_quant[0].data(), *raw_1 = plan.u.kv.raw_quant[1].data();
+-        const uint32_t dst_0 = cute::cast_smem_ptr_to_uint(plan.u.kv.dequant[0].quant_part);
+-        const uint32_t dst_1 = cute::cast_smem_ptr_to_uint(plan.u.kv.dequant[1].quant_part);
+-
+-        run_main_loop([&](const MainLoopArgs &args) {
+-            // plan.bar_last_store_done.wait(args.bar_phase_batch_rel); // No need to wait since the raw KV producer must wait
+-            plan.bar_q_utccp.wait(args.bar_phase_batch_rel);
+-
+-            for_each_kv_block<OrigKVFormat, ExtraKVFormat>(args.start_block_idx, args.end_block_idx, args.num_orig_kv_blocks, [&]<typename F>(int, bool) {
+-                plan.bar_raw_ready[rs.buf_idx].wait(rs.bar_phase);
+-                plan.bar_sv_done[rs.buf_idx].wait(rs.bar_phase^1);
+-                const auto *dequant = [&] {
+-                    if constexpr (std::is_same_v<F, OrigKVFormat>) return &dequant_orig; else return &dequant_extra;
+-                }();
+-                const uint8_t *raw = rs.buf_idx == 0 ? raw_0 : raw_1;
+-                dequant->run(
+-                    raw,
+-                    raw + F::QUANT_BYTES,
+-                    rs.buf_idx == 0 ? dst_0 : dst_1,
+-                    []{}
+-                );
+-                cutlass::arch::fence_view_async_shared();
+-                plan.bar_quant_part_dequant_ready[rs.buf_idx].arrive();
+-                plan.bar_raw_free[rs.buf_idx].arrive();
+-                rs.update();
+-            });
+-        });
++        run_main_loop(run_dequant);
+     }
++    // A caller-owned allocation remains live across tasks. Complete all
++    // warpgroup work before the scheduler can reuse the scratch and TMEM.
++    if constexpr (!OwnTmem) __syncthreads();
+ #else
+     if (cute::thread0()) {
+         CUTE_INVALID_CONTROL_PATH("This kernel only supports sm100 ~ sm119");
+@@ -666,7 +783,28 @@ KernelTemplate<CONFIG>
+ template<typename Kernel, typename TmaParams>
+ __global__ void __launch_bounds__(Kernel::NUM_THREADS, 1, 1)
+ flash_fwd_splitkv_mla_fp8_sparse_kernel(__grid_constant__ const SparseAttnDecodeParams params, __grid_constant__ const TmaParams tma_params) {
+-    Kernel::flash_fwd_splitkv_mla_fp8_sparse_kernel_devfunc(params, tma_params);
++    extern __shared__ __align__(1024) char wksp_buf[];
++    auto &plan = *reinterpret_cast<typename Kernel::SharedMemoryPlan *>(wksp_buf);
++    if constexpr (Kernel::COMPACT_CTA) {
++        // Exercise the same ownership contract as the static task runtime:
++        // the caller allocates TMEM using warp 1 and retains it across MLA.
++        if (threadIdx.x / 32 == 1) {
++            cute::TMEM::Allocator1Sm().allocate(512, plan.tmem_start_addr.data());
++            KU_TRAP_ONLY_DEVICE_ASSERT(plan.tmem_start_addr.data()[0] == 0);
++            cute::TMEM::Allocator1Sm().release_allocation_lock();
++        }
++        __syncthreads();
++        if (params.b == 1) {
++            Kernel::template flash_fwd_splitkv_mla_fp8_sparse_kernel_devfunc<TmaParams, false, true>(
++                params, tma_params, blockIdx.x, blockIdx.y, plan);
++        } else {
++            Kernel::template flash_fwd_splitkv_mla_fp8_sparse_kernel_devfunc<TmaParams, false>(
++                params, tma_params, blockIdx.x, blockIdx.y, plan);
++        }
++        if (threadIdx.x / 32 == 1) cute::TMEM::Allocator1Sm().free(0, 512);
++    } else {
++        Kernel::flash_fwd_splitkv_mla_fp8_sparse_kernel_devfunc(params, tma_params, blockIdx.x, blockIdx.y, plan);
++    }
+ }
+ 
+ template<Config CONFIG>
+@@ -708,14 +846,18 @@ void KernelTemplate<CONFIG>::run(const SparseAttnDecodeParams &params) {
+         SmemLayoutOBuf_TMA{}
+     );
+ 
+-    CUtensorMap tensor_map_kv_quant_part = make_kv_quant_part_tensor_map<KVCachePart<OrigKVFormat, 1, 0>, RAW_TOKEN_SMEM_STRIDE<OrigKVFormat>>(
+-        "k_cache", params.kv, params.num_blocks, params.stride_kv_block, params.stride_kv_row);
++    CUtensorMap tensor_map_kv_quant_part{};
+     CUtensorMap tensor_map_extra_kv_quant_part{};
++    if constexpr (!OrigKVFormat::IS_NATIVE) {
++    tensor_map_kv_quant_part = make_kv_quant_part_tensor_map<KVCachePart<OrigKVFormat, 1, 0>, RAW_TOKEN_SMEM_STRIDE<OrigKVFormat>>(
++        "k_cache", params.kv, params.num_blocks, params.stride_kv_block, params.stride_kv_row);
+     if (params.extra_topk > 0) {
+         tensor_map_extra_kv_quant_part = make_kv_quant_part_tensor_map<KVCachePart<ExtraKVFormat, 1, 0>, RAW_TOKEN_SMEM_STRIDE<ExtraKVFormat>>(
+             "extra_k_cache", params.extra_kv, params.extra_num_blocks, params.stride_extra_kv_block, params.stride_extra_kv_row);
+     }
+ 
++    }
++
+     TmaParams<
+         decltype(shape_Q_SW128), decltype(tma_Q_SW128),
+         decltype(shape_O), decltype(tma_O)
+diff --git a/csrc/cuda_kernels/sm100/decode/sparse/head64/kernel.h b/csrc/cuda_kernels/sm100/decode/sparse/head64/kernel.h
+index eeb7f27..071dde6 100644
+--- a/csrc/cuda_kernels/sm100/decode/sparse/head64/kernel.h
++++ b/csrc/cuda_kernels/sm100/decode/sparse/head64/kernel.h
+@@ -9,6 +9,8 @@ struct Config {
+     ModelType MODEL_TYPE;         // Format of `kv`: V41
+     ModelType EXTRA_MODEL_TYPE;   // Format of `extra_kv`
+     bool ENABLE_SPLITKV;
++    bool COMPACT_CTA = false;  // Native KV: idle warp 6 executes the dequantizer.
++    bool SINGLE_RAW_TILE = false;  // Only for a single KV tile per CTA.
+ };
+ 
+ template<Config CONFIG>
+diff --git a/csrc/cuda_kernels/sm100/dequant_utils.cuh b/csrc/cuda_kernels/sm100/dequant_utils.cuh
+index ae10d16..a26439f 100644
+--- a/csrc/cuda_kernels/sm100/dequant_utils.cuh
++++ b/csrc/cuda_kernels/sm100/dequant_utils.cuh
+@@ -36,7 +36,7 @@ struct KVBlockDequantizer {
+     static constexpr int NUM_STEPS = D / ELEMS_PER_STEP;
+     static constexpr int RAW_BYTES_PER_STEP = F::IS_FP4 ? ELEMS_PER_STEP / 2 : ELEMS_PER_STEP;
+     static constexpr int RAW_BYTES_PER_THREAD_STEP = RAW_BYTES_PER_STEP / GROUP_SIZE;
+-    static constexpr int NUM_SCALES = D / F::QUANT_TILE_SIZE;                   // 16 for the 512 fp8 dims of V4.1, 32 for its 512 fp4 dims
++    static constexpr int NUM_SCALES = F::IS_NATIVE ? 7 : D / F::QUANT_TILE_SIZE;                   // 16 for the 512 fp8 dims of V4.1, 32 for its 512 fp4 dims
+     static constexpr int SCALE_LOAD_BYTES = (NUM_SCALES + 3) / 4 * 4;           // Whole words (the scale rows are padded, see KVCacheFormat)
+     using RawWord = std::conditional_t<F::IS_FP4, uint32_t, uint64_t>;
+     static_assert(D % ELEMS_PER_STEP == 0 && B_TOPK % NUM_GROUPS == 0 && SCALE_LOAD_BYTES <= SCALE_SMEM_STRIDE);
+@@ -94,6 +94,19 @@ struct KVBlockDequantizer {
+                     CUTE_UNROLL
+                     for (int i = 0; i < 4; ++i)
+                         data_bf16[i] = __hmul2(data_bf16[i], scale);   // Exact: e2m1 x e4m3 has at most 2 + 4 significant bits
++                } else if constexpr (F::IS_NATIVE) {
++                    if (local_col_idx == NUM_STEPS - 1) {
++                        const uint8_t *rope = raw_row + (NUM_STEPS - 1) * 64 + idx_in_group * 8;
++                        CUTE_UNROLL
++                        for (int i = 0; i < 4; ++i) {
++                            data_bf16[i] = reinterpret_cast<const ku::nvbf16x2 *>(rope)[i];
++                        }
++                    } else {
++                        CUTE_UNROLL
++                        for (int i = 0; i < 4; ++i) {
++                            data_bf16[i] = fp8x2_to_bf16x2_with_scale(((ku::nve4m3x2*)&data)[i], ((__nv_fp8_e8m0*)scales_row)[scale_idx_base]);
++                        }
++                    }
+                 } else {
+                     const int scale_idx = scale_idx_base + (F::QUANT_TILE_SIZE == 32 ? idx_in_group >= GROUP_SIZE / 2 : 0);
+                     CUTE_UNROLL
+diff --git a/csrc/params.h b/csrc/params.h
+index cc4558b..9c98198 100644
+--- a/csrc/params.h
++++ b/csrc/params.h
+@@ -42,7 +42,8 @@ using stream_t = aclrtStream;
+ 
+ enum class ModelType {
+     V41,    // DeepSeek V4.1 (d_qk=512, RoPE fp8, tile_size=32)
+-    V41_FP4     // DeepSeek V4.1 (d_qk=512, fp4 e2m1, tile_size=16, e4m3 scales)
++    V41_FP4,    // DeepSeek V4.1 (d_qk=512, fp4 e2m1, tile_size=16, e4m3 scales)
++    MIRAGE_NATIVE // FP8 NoPE + BF16 RoPE, then page-local scales
+ };
+ 
+ enum class SparseAttnFwdMode {
+diff --git a/flash_mla/flash_mla_interface.py b/flash_mla/flash_mla_interface.py
+index 3457a4f..475bb9b 100644
+--- a/flash_mla/flash_mla_interface.py
++++ b/flash_mla/flash_mla_interface.py
+@@ -69,14 +69,16 @@ def flash_mla_with_kvcache(
+     extra_indices_in_kvcache: Optional[torch.Tensor] = None,
+     topk_length: Optional[torch.Tensor] = None,
+     extra_topk_length: Optional[torch.Tensor] = None,
+-    enable_batch_invariant: bool = False
++    enable_batch_invariant: bool = False,
++    *,
++    out: Optional[torch.Tensor] = None,
+ ) -> Tuple[torch.Tensor, torch.Tensor]:
+     """
+     Run sparse attention decode forward.
+ 
+     Arguments:
+         q: (batch_size, seq_len_q, num_heads_q, head_dim). bfloat16. `head_dim` must be 512 and
+-                `num_heads_q` must be 64 or 128.
++                `num_heads_q` must be 8, 64, or 128 on CUDA (64 or 128 on Ascend).
+         k_cache: (num_blocks, page_block_size, num_heads_k, bytes_per_token).
+                 dtype must be torch.float8_e4m3fn, torch.int8 or torch.uint8, and `num_heads_k`
+                 must be 1 (only MQA is supported).
+@@ -175,7 +177,7 @@ def flash_mla_with_kvcache(
+         q, k_cache, indices_in_kvcache, topk_length, attn_sink,
+         sched_meta.tile_scheduler_metadata, sched_meta.num_splits,
+         extra_k_cache, extra_indices_in_kvcache, extra_topk_length,
+-        head_dim_v, softmax_scale, enable_batch_invariant
++        head_dim_v, softmax_scale, enable_batch_invariant, out
+     )
+     sched_meta.tile_scheduler_metadata = new_tile_scheduler_metadata
+     sched_meta.num_splits = new_num_splits

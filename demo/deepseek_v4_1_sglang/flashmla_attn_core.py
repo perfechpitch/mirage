@@ -6,6 +6,8 @@ Graph may include q-prep from live wq_b_part and mxfp8_ll into partial (FINDINGS
 """
 from __future__ import annotations
 
+import os
+
 import torch
 import flash_mla
 from flash_mla.flash_mla_interface import FlashMLASchedMeta
@@ -22,6 +24,7 @@ class FlashMlaWoA:
     def __init__(self, device: torch.device, max_pos: int = 65536, mega_swapab: bool = False):
         self.device = device
         self._swapab = None
+        self._oq_pdl = os.environ.get("DSV41_SA_FLASHMLA_PDL", "0") == "1"
         if mega_swapab:
             from sgl_nvidia_mega.deepseek_v41.sm103.attention.swapab import swapab_attention
             self._swapab = swapab_attention
@@ -233,6 +236,7 @@ class FlashMlaWoA:
             kw["extra_k_cache"] = extra_k_cache
             kw["extra_indices_in_kvcache"] = self.extra_indices
             kw["extra_topk_length"] = self.extra_topk
+        direct_oq = self._oq_pdl and self._include_oq and self._swapab is not None
         if self._swapab is None:
             o, _lse = flash_mla.flash_mla_with_kvcache(**kw)
             live = o[0, 0, :H_LOCAL]
@@ -245,6 +249,8 @@ class FlashMlaWoA:
                 extra_indices=self.extra_indices.view(1, -1) if extra_k_cache is not None else None,
                 extra_lengths=self.extra_topk if extra_k_cache is not None else None,
                 narrow_combine=True, cluster_merge=True,
+                **({"pdl": True, "combine_entry_trigger": True,
+                    "out": self._oq.view(1, H_LOCAL, D)} if direct_oq else {}),
             ).view(H_LOCAL, D)
         if self._einsum_rope is not None:
             out = live.view(1, H_LOCAL, D)
@@ -257,7 +263,8 @@ class FlashMlaWoA:
             mx.linear(a_q, scales, self._w_q, self._w_s, out=self._out, tactic=self._tactic)
             return codes, scales
         if self._include_oq:
-            self._oq.copy_(live.view(1, GROUP_K))
+            if not direct_oq:
+                self._oq.copy_(live.view(1, GROUP_K))
             return None, None
         x = live.view(1, 1, GROUP_K)
         if self._swapab is None:

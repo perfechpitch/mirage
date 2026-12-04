@@ -28,6 +28,7 @@ layer.cu = five parts, each written by one function below:
 """
 import glob
 import hashlib
+from functools import lru_cache
 import importlib.util
 import json
 import os
@@ -1409,6 +1410,20 @@ class StaticKernel:
             self._finalized = True
 
 
+@lru_cache(maxsize=None)
+def _flashmla_source_id(root: str) -> str:
+    """Fingerprint the vendored headers once per build process."""
+    from pathlib import Path
+    source = Path(root)
+    digest = hashlib.sha256()
+    for path in sorted(source.rglob("*")):
+        if path.suffix not in (".h", ".hpp", ".cuh", ".inl") or not path.is_file():
+            continue
+        digest.update(str(path.relative_to(source)).encode() + b"\0")
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
 def compile_command(cu_path: str, so_path: str, extra_flags: Optional[List[str]] = None) -> List[str]:
     """-O3 -std=c++17, the GPU's own arch, -lcuda, plus what a Python extension
     needs (-shared, -fPIC, the Python headers)."""
@@ -1421,10 +1436,20 @@ def compile_command(cu_path: str, so_path: str, extra_flags: Optional[List[str]]
     if scheme == "posix_local":
         scheme = "posix_prefix"
     python_include = sysconfig.get_paths(scheme=scheme)["include"]
-    return ([shutil.which("nvcc"), "-O3", "-std=c++17", "-gencode", f"arch=compute_{arch},code=sm_{arch}",
+    flashmla = os.environ.get("DSV41_SA_FLASHMLA_FUSED", "0") == "1"
+    flags = list(extra_flags or [])
+    if flashmla:
+        root = os.path.abspath(os.path.join(include_path, "..", "third_party", "FlashMLA", "csrc"))
+        if not os.path.isfile(os.path.join(root, "cuda_kernels", "sm100", "decode", "sparse", "head64", "kernel.cuh")):
+            raise FileNotFoundError(f"fused FlashMLA source missing: {root}")
+        flags += [f"-DDSV41_FLASHMLA_SOURCE_ID={_flashmla_source_id(root)}",
+                  "-DDSV41_SA_FLASHMLA_FUSED", "-DFLASH_MLA_IS_BUILD_ON_CUDA",
+                  "--expt-relaxed-constexpr", "--expt-extended-lambda", f"-I{root}",
+                  f"-I{root}/3rdparty/cutlass/include", f"-I{root}/3rdparty/kerutils/include"]
+    return ([shutil.which("nvcc"), "-O3", "-std=c++20" if flashmla else "-std=c++17", "-gencode", f"arch=compute_{arch},code=sm_{arch}",
              f"-I{include_path}", f"-I{python_include}",
              "-shared", "-Xcompiler=-fPIC", "-lcuda", cu_path, "-o", so_path]
-            + list(extra_flags or []))
+            + flags)
 
 
 # ---- deferred builds --------------------------------------------------------------------------------
@@ -1469,6 +1494,9 @@ def _build_so(cu_path, so_path, command, extra_flags):
             h = hashlib.md5(f.read())
         h.update(" ".join(command[1:5] + list(extra_flags or [])).encode())   # -O3 .. the arch, the flags
         h.update(code_tag().encode())
+        for arg in command:
+            if arg.startswith("-DDSV41_FLASHMLA_SOURCE_ID="):
+                h.update(arg.encode())
         cached = os.path.join(cache, h.hexdigest() + sysconfig.get_config_var("EXT_SUFFIX"))
         with open(cached + ".lock", "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)   # another process building the same layer: wait for it

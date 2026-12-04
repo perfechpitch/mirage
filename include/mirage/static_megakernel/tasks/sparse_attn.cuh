@@ -48,6 +48,10 @@
 #include <cuda_fp8.h>
 #endif
 
+#ifdef DSV41_SA_FLASHMLA_FUSED
+#include "cuda_kernels/sm100/decode/sparse/head64/kernel.cuh"
+#endif
+
 namespace static_mk {
 
 // shared memory (dynamic, from the base: in the ring area, where no GEMM load
@@ -2449,6 +2453,158 @@ void sparse_attn_mega_kernel(const __grid_constant__ G g) {
         g.cnt + SELF::counter, blockIdx.y, blockIdx.x, sm);
 }
 
+#ifdef DSV41_SA_FLASHMLA_FUSED
+namespace flash_head64 = ::sm100::decode::sparse::head64;
+using FlashNativeTile = flash_head64::KernelTemplate<flash_head64::Config{
+    ModelType::MIRAGE_NATIVE, ModelType::MIRAGE_NATIVE, true, true, true}>;
+struct FlashNativeTileArgs {
+  int const *extra_pages;
+  uint32_t const *index_ready;
+  uint32_t const *cache_ready;
+#ifdef STATIC_TIMING_BUILD
+  unsigned long long *stamps;
+#endif
+
+  template <int I> __device__ __forceinline__ void mark() const {
+#ifdef STATIC_TIMING_BUILD
+    if (stamps && (threadIdx.x & 31) == 0) stamps[I] = gtime();
+#endif
+  }
+
+  // Warp 7 publishes coordinates only after the writing CTAs are visible.
+  __device__ __forceinline__ void wait_kv() const {
+    if ((threadIdx.x & 31) == 0) {
+      if (index_ready) cnt_wait(index_ready, 1);
+      if (cache_ready) cnt_wait(cache_ready, 1);
+    }
+    mark<0>();
+    __syncwarp();
+  }
+};
+
+template <int NC, int CAP, int QP, int SCALE, int IDX_CNT, int CACHE_CNT, bool SHARE_READY>
+__device__ __noinline__ void sa_flashmla_fused(
+    float const *q, unsigned char const *cache, int const *wr,
+    int const *pos, float const *freqs, float const *sink,
+    unsigned char const *ccache, int const *cidx, int const *pages,
+    float *partial, float *lse, __nv_bfloat16 *out,
+    uint32_t const *kv_cnt, uint32_t *counters, uint32_t *done,
+    int split, char *sm, uint32_t tb STAGE_STAMP_PARAM) {
+  constexpr int H = 8, D = 512, W = 128, RD = 64, NS = (W + NC) / 64;
+  using Plan = FlashNativeTile::SharedMemoryPlan;
+  static_assert(!REARM, "FlashMLA splits share Q; use launch-side reset");
+  auto &plan = *reinterpret_cast<Plan *>(sm);
+  // Q staging aliases the raw KV tile, which is filled only after Q moves to TMEM.
+  auto *qs = reinterpret_cast<__nv_bfloat16 *>(plan.u.kv.raw_quant[0].data());
+  int const p = *pos;
+  sa_q_parts<H, D, RD, QP, false>(q, freqs, qs, 0, 0, p, true);
+  if (threadIdx.x == 0 && tb != 0) asm volatile("trap;");
+  uint32_t const *index_ready = nullptr;
+  uint32_t const *cache_ready = nullptr;
+  if (split < W / 64) {
+    cache_ready = kv_cnt;
+  } else {
+    if constexpr (IDX_CNT >= 0) index_ready = counters + IDX_CNT;
+    if constexpr (CACHE_CNT >= 0) cache_ready = counters + CACHE_CNT;
+  }
+  __syncthreads();  // Q staging is produced by all 256 threads.
+  SparseAttnDecodeParams args{};
+  args.b = args.s_q = args.h_kv = 1;
+  args.h_q = H;
+  args.d_qk = args.d_v = D;
+  args.sm_scale_div_log2 = __uint_as_float(SCALE) * 1.4426950408889634f;
+  args.q = reinterpret_cast<bf16 *>(qs);
+  args.stride_q_h_q = SA_QLD;
+  args.kv = reinterpret_cast<bf16 *>(const_cast<unsigned char *>(cache));
+  args.indices = const_cast<int *>(wr);
+  args.num_blocks = 1;
+  args.page_block_size = W;
+  args.stride_kv_block = W * 584;
+  args.topk = W;
+  args.extra_kv = reinterpret_cast<bf16 *>(const_cast<unsigned char *>(ccache));
+  args.extra_indices = const_cast<int *>(cidx);
+  args.extra_page_block_size = W;
+  args.stride_extra_kv_block = W * 584;  // Byte stride: each physical page holds 128 native rows.
+  args.extra_num_blocks = CAP / W;
+  args.extra_topk = NC;
+  args.o_accum = partial;
+  args.lse_accum = lse;
+  args.stride_o_accum_split = H * D;
+  args.stride_o_accum_h_q = D;
+  args.stride_lse_accum_split = H;
+  FlashNativeTile::flash_fwd_splitkv_mla_fp8_sparse_kernel_devfunc<
+      FlashNativeTileArgs, false, true, true>(
+          args, {pages, index_ready, cache_ready STAGE_STAMP_ARG(stamp)},
+          0, split, plan);
+  if (threadIdx.x == 0) cnt_add(done + 1 + (SHARE_READY ? NS : 0), 1);
+  // Every split CTA reduces its disjoint set of 32-column output groups.
+  cnt_wait(done + 1 + (SHARE_READY ? NS : 0), NS);
+  auto const *fs = reinterpret_cast<float2 const *>(freqs + p * RD);
+  constexpr int BLOCKS = H * D / 128;
+  int const first = split * BLOCKS / NS * 16;
+  int const end = (split + 1) * BLOCKS / NS * 16;
+  for (int v = first + threadIdx.x; v < end; v += 256) {
+    int const h = v / (D / 8), c = (v % (D / 8)) * 8;
+    float const bias = sink[h] * 1.4426950408889634f;
+    float m = bias;
+#pragma unroll
+    for (int i = 0; i < NS; ++i) m = fmaxf(m, lse[i * H + h]);
+    float sum = isfinite(bias) ? exp2f(bias - m) : 0.f;
+    float x[8] = {};
+#pragma unroll
+    for (int i = 0; i < NS; ++i) {
+      float const l = lse[i * H + h];
+      if (!isfinite(l)) continue;
+      float const w = exp2f(l - m);
+      sum += w;
+#pragma unroll
+      for (int e = 0; e < 8; ++e) x[e] = fmaf(w, partial[i * H * D + 8 * v + e], x[e]);
+    }
+#pragma unroll
+    for (int e = 0; e < 8; ++e) x[e] = bf16r(sum == 0.f ? 0.f : x[e] / sum);
+    if (c >= D - RD
+#if defined(DSV41_WOA_INVERSE_ROPE) && !defined(DSV41_WOA_LEGACY_O_ROUND)
+        && !SHARE_READY
+#endif
+    ) {
+#pragma unroll
+      for (int e = 0; e < 8; e += 2) {
+        float2 const f = fs[(c + e - (D - RD)) / 2];
+        float const a = x[e], b = x[e + 1];
+        x[e] = bf16r(__fmaf_rn(a, f.x, __fmul_rn(b, f.y)));
+        x[e + 1] = bf16r(__fmaf_rn(b, f.x, -__fmul_rn(a, f.y)));
+      }
+    }
+#ifdef DSV41_WOA_LEGACY_O_ROUND
+    float amax = 0.f;
+    for (int e = 0; e < 8; ++e) amax = fmaxf(amax, fabsf(x[e]));
+    unsigned const mask = __activemask();
+    amax = fmaxf(amax, __shfl_xor_sync(mask, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(mask, amax, 2));
+    int const ex = xq_exponent(amax);
+    float const scale = __uint_as_float(uint32_t(127 + ex) << 23);
+    for (int j = 0; j < 8; j += 4) {
+      uint32_t const q4 = xq_pack4(x + j, ex);
+      for (int e = 0; e < 4; ++e) {
+        auto const b = __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(q4 >> (8 * e)), __NV_E4M3);
+        x[j + e] = __half2float(__half(b)) * scale;
+      }
+    }
+#endif
+    uint4 data;
+    auto *pairs = reinterpret_cast<__nv_bfloat162 *>(&data);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) pairs[i] = __floats2bfloat162_rn(x[2*i], x[2*i+1]);
+    *reinterpret_cast<uint4 *>(out + v * 8) = data;
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    if constexpr (SHARE_READY) cnt_add(done + 1 + split, 1);
+    cnt_add(done, 1);
+  }
+}
+#endif
+
 template <class SELF,
           class PARAMS,
           class BUF_SLOTS,
@@ -2468,12 +2624,12 @@ __device__ __forceinline__ void run_sparse_attn(Maps const &,
   // checkpoint's wo_a scales are not 128 x 128 blocks (wo_a_fp8_gemm_enabled dequantizes it at load)
   constexpr bool BF16O = param_or0<PARAMS, 7>() != 0;
   constexpr int NS = SELF::z, SPLIT_MODE = param_or0<PARAMS, 8>();
-  constexpr bool COMPRESSED64 = SPLIT_MODE == 3;
+  constexpr bool COMPRESSED64 = SPLIT_MODE == 3 || SPLIT_MODE == 7;
   constexpr bool COMPACT_PARTIALS = SPLIT_MODE == 4;
   static_assert(SPLIT_MODE != SA_MEGA_MODE, "dispatch Mega DSM in its dedicated stage");
   static_assert(SELF::x == T && SELF::y * SA_HL<H> == H &&
                     (NS == 1 || (NC == 0 && NS == 2 && T == 1 && H == 8 && SELF::y == 1) ||
-                     (NC > 0 && NS == 1 + NC / (COMPRESSED64 ? 64 : 128))),
+                     (NC > 0 && NS == (SPLIT_MODE == 7 ? 2 : 1) + NC / (COMPRESSED64 ? 64 : 128))),
                 "sparse_attn: invalid split grid");
   unsigned char const *ccache = nullptr;
   int const *cidx = nullptr, *cpages = nullptr;
@@ -2524,6 +2680,24 @@ __device__ __forceinline__ void run_sparse_attn(Maps const &,
     cnt_add(g.cnt + SELF::counter, 1);
   }
   return;
+#endif
+#ifdef DSV41_SA_FLASHMLA_FUSED
+  if constexpr (SPLIT_MODE == 7) {
+    static_assert(H == 8 && D == 512 && W == 128 && BF16O);
+    sa_flashmla_fused<NC, CAP, Q::y, PARAMS::v[4],
+        sa_rest_counter<4, REST...>(), sa_rest_counter<3, REST...>(),
+        param_or0<PARAMS, 9>() == 1>(
+        buf_at<float const>(g, Q::buf),
+        buf_at<unsigned char const>(g, slot_at<BUF_SLOTS, 0>()),
+        buf_at<int const>(g, slot_at<BUF_SLOTS, 4>()),
+        buf_at<int const>(g, slot_at<BUF_SLOTS, 1>()),
+        buf_at<float const>(g, slot_at<BUF_SLOTS, 2>()),
+        buf_at<float const>(g, slot_at<BUF_SLOTS, 3>()),
+        ccache, cidx, cpages, part, mlb, buf_at<__nv_bfloat16>(g, SELF::buf),
+        g.cnt + KV::counter, g.cnt, g.cnt + SELF::counter, tk.z, L.sm, L.tb
+            STAGE_STAMP_ARG(L.stage_stamps));
+    L.ring_relaid = true;
+  } else
 #endif
   sparse_attn_task<H,
                    D,
@@ -2579,6 +2753,9 @@ template <class SELF,
           class MAP_SLOTS,
           class... IN>
 constexpr int smem_sparse_attn() {
+#ifdef DSV41_SA_FLASHMLA_FUSED
+  if constexpr (param_or0<PARAMS, 8>() == 7) return sizeof(FlashNativeTile::SharedMemoryPlan);
+#endif
   return SA_SMEM;
 }
 

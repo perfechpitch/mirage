@@ -28,6 +28,14 @@ namespace static_mk {
 #define IT_CTAS 1
 #endif
 static_assert(IT_CTAS >= 1 && IT_CTAS <= 16, "indexer_topk: IT_CTAS in 1..16");
+// IT_CLUSTER: the CTAS CTAs are one hardware cluster. The attention launch is 120 CTAs at cluster 8,
+// so 2..8 CTAs of this task are always co-resident in one cluster, and the histogram can stay in
+// shared memory with barrier.cluster as the rendezvous.
+#ifndef IT_CLUSTER
+#define IT_CLUSTER 0
+#endif
+static_assert(IT_CLUSTER == 0 || (IT_CTAS >= 2 && IT_CTAS <= 8),
+              "indexer_topk: IT_CLUSTER needs IT_CTAS in 2..8");
 __host__ __device__ constexpr int it_cta_scratch_ints(int ktop, int ctas) {
   return 258 + 3 * ctas + ktop + 4;
 }
@@ -333,16 +341,23 @@ __device__ __forceinline__ void
   uint16_t *const keys = reinterpret_cast<uint16_t *>(sm);
   int *const red = reinterpret_cast<int *>(keys + ((chunk + 15) / 16 * 16));
 
+  // Sense-reversing barrier. A waiter samples the phase BEFORE it registers its arrival, so the
+  // releaser's flip can never be missed. With the read after the atomicAdd, a CTA reaching the
+  // barrier late reads the phase the releaser has already incremented and then waits for a flip
+  // that never comes -- the final barrier has no successor -- which is the IT_CTAS>1 hang of
+  // 13.am.13. Sampling first makes the waiter's ticket and its observed phase consistent, so every
+  // waiter either sees the flip it sampled before or is already past it.
   auto barrier = [&]() {
     __syncthreads();
     if (tid == 0) {
+      int const ph = ((volatile int *)meta)[3];
+      __threadfence_block();
       int const ticket = atomicAdd(&meta[2], 1);
       if (ticket == CTAS - 1) {
         meta[2] = 0;
         __threadfence();
         atomicAdd(&meta[3], 1);
       } else {
-        int const ph = meta[3];
         while (((volatile int *)meta)[3] == ph) {
         }
       }
@@ -616,6 +631,271 @@ __device__ __forceinline__ void
 
 
 
+// Cluster helpers for indexer_topk. The attention launch runs 120 CTAs at cluster 8, so 2..8 CTAs
+// of a task are always co-resident in one cluster. Inside a cluster barrier.cluster.arrive/wait is a
+// single instruction and mapa.shared::cluster addresses a peer CTA shared memory directly, so the
+// histogram stays in smem and every atomic is a smem atomic -- none of the global scratch or the
+// global ticket/phase rendezvous that makes the IT_CTAS>1 path lose to single CTA (13.am.12).
+__device__ __forceinline__ void it_cluster_sync() {
+  asm volatile("barrier.cluster.arrive.release.aligned;\n\t"
+               "barrier.cluster.wait.acquire.aligned;" ::: "memory");
+}
+
+__device__ __forceinline__ uint32_t it_cluster_addr(void const *local, uint32_t rank) {
+  uint32_t remote;
+  asm volatile("mapa.shared::cluster.u32 %0, %1, %2;"
+               : "=r"(remote)
+               : "r"(su32(local)), "r"(rank));
+  return remote;
+}
+
+__device__ __forceinline__ int it_cluster_ld(int const *local, uint32_t rank) {
+  int v;
+  uint32_t const a = it_cluster_addr(local, rank);
+  asm volatile("ld.shared::cluster.u32 %0, [%1];" : "=r"(v) : "r"(a) : "memory");
+  return v;
+}
+
+// Reduce the 256-bin histogram across the cluster into CTA 0 copy. Every CTA calls it, only CTA 0
+// keeps the result; the peer bins are read through the cluster window so there is no global traffic.
+__device__ __forceinline__ void it_cluster_reduce_hist(int *hist, int c) {
+  if (c != 0) {
+    return;
+  }
+  if (threadIdx.x < 256) {
+    int v = hist[threadIdx.x];
+    for (int j = 1; j < 8; j++) {
+      v += it_cluster_ld(hist + threadIdx.x, j);
+    }
+    hist[threadIdx.x] = v;
+  }
+  __syncthreads();
+}
+
+// The 2-pass 256-bin select on CTA 0 reduced histogram: locate the bucket holding rank need.
+// hist[256] receives the bucket, hist[257] the count above it. The warp scan is it_select own, so the
+// arithmetic is identical to the single-CTA path.
+__device__ __forceinline__ void it_cluster_pick(int *hist, int need) {
+  int const w = threadIdx.x >> 5, l = threadIdx.x & 31;
+  if (w == 0) {
+    int cnt[8], s = 0;
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+      cnt[j] = hist[255 - 8 * l - j];
+      s += cnt[j];
+    }
+    int incl = s;
+    for (int d = 1; d < 32; d <<= 1) {
+      int const x = __shfl_up_sync(0xffffffffu, incl, d);
+      if (l >= d) {
+        incl += x;
+      }
+    }
+    int above = incl - s;
+    if (above < need && need <= incl) {
+#pragma unroll
+      for (int j = 0; j < 8; j++) {
+        if (above + cnt[j] >= need) {
+          hist[256] = 255 - 8 * l - j;
+          hist[257] = above;
+          break;
+        }
+        above += cnt[j];
+      }
+    }
+  }
+  __syncthreads();
+}
+
+// indexer_topk over CTAS CTAs of one cluster. Splitting the positions across CTAs gives CTAS-way
+// read parallelism on the score row, and the cluster hardware barrier plus the DSMEM window replace
+// the global scratch and the global ticket/phase rendezvous of indexer_topk_task_n.
+//
+// Per CTA smem: keys [CHUNK] uint16, hist [258] int, red [16] int, sel [KTOP] int, mail [2*CTAS]
+// int (its own gt and eq counts, read by peers), meta [3] int ([0]=tk, [1]=gt, [2]=gt_total).
+template <int CAP, int KTOP, int R, bool CSRC, int TOPB, int CTAS>
+__device__ __forceinline__ void
+    indexer_topk_task_c(__nv_bfloat16 const *scores, int const *pos, int *idx,
+                        unsigned char *cand, uint32_t const *s_cnt, uint32_t s_target,
+                        uint32_t *done_cnt, int t, int c, char *sm,
+                        bool warm STAGE_STAMP_PARAM) {
+  static_assert(CTAS >= 2 && CTAS <= 8, "indexer_topk cluster variant: CTAS in 2..8");
+  static_assert(!CSRC, "indexer_topk cluster variant: CSRC layers stay on the 1-CTA path");
+  constexpr int CHUNK = (CAP + CTAS - 1) / CTAS;
+  constexpr int KB = (CHUNK + 15) / 16 * 16;
+  int const tid = threadIdx.x;
+  int const p = pos[t], n = min((p + 1) / R, CAP), k = min(KTOP, n);
+  int const lo = min(n, c * CHUNK), hi = min(n, lo + CHUNK), nloc = hi - lo;
+
+  uint16_t *const keys = reinterpret_cast<uint16_t *>(sm);
+  int *const hist = reinterpret_cast<int *>(keys + KB);
+  int *const red = hist + 260;
+  int *const sel = red + 16;
+  int *const mail = sel + KTOP;
+  int *const meta = mail + 2 * CTAS;
+  (void)cand;
+  (void)warm;
+
+  __syncthreads(); // the shared memory may be the ring of a GEMM before
+  if (c == 0 && tid == 0) {
+    cnt_wait(s_cnt + t, s_target);
+  }
+  if (tid < 258) {
+    hist[tid] = 0;
+  }
+  it_cluster_sync();
+
+  unsigned char const *sb =
+      reinterpret_cast<unsigned char const *>(scores + (size_t)t * CAP);
+  for (int i = tid; i < nloc; i += 256) {
+    uint16_t raw = *reinterpret_cast<uint16_t const *>(sb + 2 * (lo + i));
+    uint16_t const key = (uint16_t)it_key(raw);
+    keys[i] = key;
+    if (k > 0) {
+      atomicAdd(&hist[key >> 8], 1);
+    }
+  }
+  it_cluster_sync();
+
+  if (k == 0) {
+    if (c == 0) {
+      int *const out = idx + (size_t)t * KTOP;
+      for (int j = tid; j < KTOP; j += 256) {
+        out[j] = -1;
+      }
+      __syncthreads();
+      if (tid == 0) {
+        cnt_add(done_cnt + t, 1);
+      }
+    }
+    it_cluster_sync();
+    return;
+  }
+
+  // Round 0 selects the high byte, round 1 the low byte; CTA 0 reduces and picks each time and
+  // publishes tk/gt through its own meta, which every CTA reads after the cluster barrier.
+  for (int round = 0; round < 2; round++) {
+    it_cluster_reduce_hist(hist, c);
+    if (c == 0) {
+      int const need = round == 0 ? k : meta[1];
+      uint32_t const prefix = round == 0 ? 0u : (uint32_t)meta[0];
+      int const gt0 = round == 0 ? 0 : k - meta[1];
+      it_cluster_pick(hist, need);
+      if (tid == 0) {
+        meta[0] = (int)((prefix << 8) | (uint32_t)hist[256]);
+        meta[1] = gt0 + hist[257];
+      }
+      if (tid < 256) {
+        hist[tid] = 0;
+      }
+      __syncthreads();
+    }
+    it_cluster_sync();
+
+    if (round == 0) {
+      uint32_t const hi = (uint32_t)meta[0];
+      for (int i = tid; i < nloc; i += 256) {
+        uint32_t const key = keys[i];
+        if ((key >> 8) == hi) {
+          atomicAdd(&hist[key & 0xFFu], 1);
+        }
+      }
+      it_cluster_sync();
+    }
+  }
+
+  uint32_t const tk = (uint32_t)meta[0];
+  int const gt = meta[1];
+  int const eq = k - gt;
+
+  {
+    int ngt = 0, neq = 0;
+    for (int i = tid; i < nloc; i += 256) {
+      uint32_t const key = keys[i];
+      ngt += key > tk;
+      neq += key == tk;
+    }
+    for (int d = 16; d > 0; d >>= 1) {
+      ngt += __shfl_down_sync(0xffffffffu, ngt, d);
+      neq += __shfl_down_sync(0xffffffffu, neq, d);
+    }
+    if ((tid & 31) == 0) {
+      red[tid >> 5] = ngt;
+      red[8 + (tid >> 5)] = neq;
+    }
+    __syncthreads();
+    if (tid == 0) {
+      int sa = 0, sb = 0;
+      for (int w = 0; w < 8; w++) {
+        sa += red[w];
+        sb += red[8 + w];
+      }
+      mail[c] = sa;
+      mail[CTAS + c] = sb;
+    }
+  }
+  it_cluster_sync();
+
+  // Every CTA derives its own output offsets by prefix-summing the peer published counts through
+  // the cluster window; CTA 0 only has to publish gt_total.
+  if (c == 0 && tid == 0) {
+    int run = 0;
+    for (int i = 0; i < CTAS; i++) {
+      run += it_cluster_ld(mail + i, i);
+    }
+    meta[2] = run;
+  }
+  it_cluster_sync();
+
+  int const gt_total = meta[2];
+  int my_gt_off = 0, my_eq_off = gt_total;
+  for (int i = 0; i < c; i++) {
+    my_gt_off += it_cluster_ld(mail + i, i);
+    my_eq_off += it_cluster_ld(mail + CTAS + i, i);
+  }
+
+  {
+    int const per = (nloc + 255) / 256;
+    int const tlo = min(nloc, (int)tid * per), thi = min(nloc, tlo + per);
+    int lngt = 0, lneq = 0;
+    for (int i = tlo; i < thi; i++) {
+      uint32_t const key = keys[i];
+      lngt += key > tk;
+      lneq += key == tk;
+    }
+    int pg, pe;
+    it_scan2(lngt, lneq, pg, pe, red);
+    int o_gt = my_gt_off + pg;
+    int es = my_eq_off + pe;
+    for (int i = tlo; i < thi; i++) {
+      uint32_t const key = keys[i];
+      int const gpos = lo + i;
+      if (key > tk) {
+        sel[o_gt++] = gpos;
+      } else if (key == tk) {
+        int const rank = es;
+        es++;
+        if (rank < eq) {
+          sel[gt_total + rank] = gpos;
+        }
+      }
+    }
+  }
+  it_cluster_sync();
+
+  if (c == 0) {
+    int *const out = idx + (size_t)t * KTOP;
+    for (int j = tid; j < KTOP; j += 256) {
+      out[j] = j < k ? sel[j] : -1;
+    }
+    __syncthreads();
+    if (tid == 0) {
+      cnt_add(done_cnt + t, 1);
+    }
+  }
+  it_cluster_sync(); // CTA0 stored and released; peers must not exit early
+}
+
 template <class SELF,
           class PARAMS,
           class BUF_SLOTS,
@@ -655,6 +935,13 @@ __device__ __forceinline__ void run_indexer_topk(Maps const &,
         tk.x,
         L.sm,
         warm STAGE_STAMP_ARG(L.stage_stamps));
+  } else if constexpr (IT_CLUSTER) {
+    indexer_topk_task_c<CAP, KTOP, R, CSRC, TOPB, IT_CTAS>(
+        buf_at<__nv_bfloat16 const>(g, SC::buf),
+        buf_at<int const>(g, slot_at<BUF_SLOTS, 0>()),
+        buf_at<int>(g, slot_at<BUF_SLOTS, 1>()),
+        cand, g.cnt + SC::counter, SC::y, g.cnt + SELF::counter,
+        tk.x, tk.y, L.sm, warm STAGE_STAMP_ARG(L.stage_stamps));
   } else {
     static_assert(sizeof(BUF_SLOTS::v) / sizeof(int) > (CSRC ? 3 : 2) + 1,
                   "indexer_topk: scratch slot when IT_CTAS > 1");
@@ -679,6 +966,10 @@ template <class SELF,
 constexpr int smem_indexer_topk() {
   if constexpr (IT_CTAS == 1) {
     return it_smem(PARAMS::v[0], PARAMS::v[1]);
+  } else if constexpr (IT_CLUSTER) {
+    int const chunk = (PARAMS::v[0] + IT_CTAS - 1) / IT_CTAS;
+    return ((chunk + 15) / 16 * 16) * 2 +
+           (260 + 16 + PARAMS::v[1] + 2 * IT_CTAS + 3) * 4;
   } else {
     int const chunk = (PARAMS::v[0] + IT_CTAS - 1) / IT_CTAS;
     return ((chunk + 15) / 16 * 16) * 2 + (260 + 16) * 4;

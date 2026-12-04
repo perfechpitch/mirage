@@ -207,8 +207,13 @@ if SA_MEGA_SWAPAB and (SA_FLASHMLA_OQ or SA_FLASHMLA_EINSUM):
 SA_FLASHMLA = os.environ.get("DSV41_SA_FLASHMLA", "0") != "0" or SA_FLASHMLA_OQ or SA_FLASHMLA_EINSUM or SA_MEGA_SWAPAB
 if SA_MEGA_DSM and SA_FLASHMLA:
     raise SystemExit("DSV41_SA_MEGA_DSM requires internal attention")
-if SA_MEGA_NATIVE_KV and SA_FLASHMLA and (not SA_MEGA_SWAPAB or FUSE):
-    raise SystemExit("External Mega native KV requires swap-AB and FUSE=0")
+if SA_MEGA_NATIVE_KV and SA_FLASHMLA and FUSE:
+    raise SystemExit("Mega native KV with FlashMLA requires DSV41_E2E_FUSE=0")
+if SA_FLASHMLA and SA_MEGA_NATIVE_KV and not SA_MEGA_SWAPAB:
+    # bind_compressed's 584-byte page path (the native-KV layout) is only implemented for swap-AB,
+    # so the pair implies swap-AB rather than excluding it.
+    os.environ["DSV41_SA_MEGA_SWAPAB"] = "1"
+    SA_MEGA_SWAPAB = True
 if SA_FLASHMLA_EINSUM and SA_FLASHMLA_OQ:
     raise SystemExit("FlashMLA+einsum and FlashMLA OQ are mutually exclusive")
 if SA_FLASHMLA_OQ:
@@ -250,7 +255,7 @@ if MEGA_GRAPH_SLOTS and (FUSE or MEGA_FUSE_CHAIN or SA_MEGA_DSM):
     raise SystemExit("Mega Graph slots require DSV41_E2E_FUSE=0, DSV41_MEGA_FUSE_CHAIN=0 and DSV41_SA_MEGA_DSM=0")
 if MEGA_FUSE_CHAIN or MEGA_GRAPH_SLOTS:
     if not ((FUSE or MEGA_GRAPH_SLOTS) and GRAPH and MHC and WORLD == 8 and int(os.environ["STATIC_TOKENS"]) == 1
-            and SA_MEGA_NATIVE_KV and not SA_FLASHMLA and not HOP_ON and not WO_B_LL
+            and SA_MEGA_NATIVE_KV and not HOP_ON and not WO_B_LL
             and not NO_MOE_POST and os.environ.get("DSV41_NO_ATTN_POST", "0") == "0"
             and os.environ.get("DSV41_WO_B_NOP", "0") == "0"):
         raise SystemExit("Mega decode chain requires native KV, B=1 TP8, CUDA Graph and in-kernel mHC")
@@ -283,6 +288,8 @@ if MEGA_FUSE_CHAIN or MEGA_GRAPH_SLOTS:
         "DSV41_SA_WINDOW64": "1",
         # A 2-CTA barrier cannot share the 8-CTA wo_a launch contract.
         "DSV41_SA_WINDOW64_CLUSTER": "0",
+        # Fused FlashMLA measured 4070.9 us against the 4085.4 us baseline; 0 selects the previous attention.
+        "DSV41_SA_FLASHMLA_FUSED": os.environ.get("DSV41_SA_FLASHMLA_FUSED", "1"),
         "DSV41_WO_A_BF16": "1",
         "DSV41_WO_A_MX_EPILOGUE": "1",
         "DSV41_WOA_INVERSE_ROPE": "1",
@@ -873,10 +880,13 @@ for L in range(a.layers):
         ac, mc = sa.info["cluster_size"], sm.info["cluster_size"]
         attn_lists = {len(lists) for lists in sa.info["plan"]["lists"]}
         moe_lists = {len(lists) for lists in sm.info["plan"]["lists"]}
-        if ac != cluster_w or mc == 8 or attn_lists != {sms} or moe_lists != {moe_sms}:
+        # Under FlashMLA the attention launch carries no wo_a (FlashMLA writes o_q and attn_tail does
+        # wo_a+wo_b+mHC), so it is a cluster-1 launch by construction and cluster_w does not apply.
+        _want_ac = 1 if SA_FLASHMLA else cluster_w
+        if ac != _want_ac or mc == 8 or attn_lists != {sms} or moe_lists != {moe_sms}:
             raise RuntimeError(f"Mega Graph slots L{L}: attention {attn_lists}/cluster {ac}, "
                                f"MoE {moe_lists}/cluster {mc}; expected CTA budgets {sms}/{moe_sms} "
-                               f"and cluster widths {cluster_w}/non-8")
+                               f"and cluster widths {_want_ac}/non-8")
         log(f"L{L} Mega Graph slots: attention={sms}/cluster {ac}, MoE={moe_sms}/cluster {mc}")
     moe.append(sm)
     _ph("StaticMoE", _t_ph)
@@ -1776,6 +1786,18 @@ def _pdl_edges(g, *, cross_layer_edges=0) -> None:
             return int(v or 0)
         idx = {_ptr(nodes[i]): i for i in range(n.value)}
         conv, seen, verbose = 0, 0, (GRAPH_PDL >= 3 and RANK == 0)
+        oq_pdl = SA_FLASHMLA_OQ and os.environ.get("DSV41_SA_FLASHMLA_PDL", "0") == "1"
+        oq_edges = {"partial->combine": 0, "partial->tail": 0, "combine->tail": 0}
+
+        def oq_kind(symbol):
+            if symbol.startswith(("partial_gluon", "_Z13partial_gluon")):
+                return "partial"
+            if symbol.startswith(("_combine", "_Z8_combine")):
+                return "combine"
+            if symbol.startswith(("layer_kernel", "_Z12layer_kernel")):
+                return "tail"
+            return ""
+
         cross_cand = 0
         skip_none = skip_mine = skip_prog = fail_rm = fail_add = 0
         if verbose:
@@ -1798,6 +1820,8 @@ def _pdl_edges(g, *, cross_layer_edges=0) -> None:
             # waits inside for the flag/counter it needs, exactly as it does when the edge is a projection edge.
             is_cross = MEGA_XLAYER_PDL and slots.get(b) == "mega_slot_attn" and slots.get(a) in slot_symbols
             eligible = (pair in projection_pairs or is_cross) if MEGA_PROJECTION_SLOTS else a in mine and b in mine
+            oq_edge = f"{oq_kind(name[a])}->{oq_kind(name[b])}" if oq_pdl else ""
+            eligible = eligible or oq_edge in oq_edges
             covered_kind = cross_covered if is_cross else covered
             if not eligible:
                 skip_mine += 1
@@ -1805,6 +1829,8 @@ def _pdl_edges(g, *, cross_layer_edges=0) -> None:
             if ed[e].type == _EDGE_T_PROG:
                 covered_kind.add(b)
                 skip_prog += 1
+                if oq_edge in oq_edges:
+                    oq_edges[oq_edge] += 1
                 continue
             f1 = (ctypes.c_void_p * 1)(_ptr(fr[e]))
             t1 = (ctypes.c_void_p * 1)(_ptr(to[e]))
@@ -1824,11 +1850,18 @@ def _pdl_edges(g, *, cross_layer_edges=0) -> None:
             if r2 == 0:
                 covered_kind.add(b)
                 conv += 1
+                if oq_edge in oq_edges:
+                    oq_edges[oq_edge] += 1
             else:
                 fail_add += 1
                 restore = lib.cuGraphAddDependencies_v2(h, f1, t1, d1, one)
                 if restore:
                     raise RuntimeError(f"could not restore graph edge {a}->{b}: CUDA {restore}")
+        if oq_pdl:
+            tails = oq_edges["partial->tail"] + oq_edges["combine->tail"]
+            if tails != cross_layer_edges + 1:
+                raise RuntimeError(f"FlashMLA OQ PDL covered {tails}/{cross_layer_edges + 1} tail edges: {oq_edges}")
+            log(f"[pdl] FlashMLA OQ edges: {oq_edges}")
         if MEGA_PROJECTION_SLOTS and (covered != expected or fail_rm or fail_add):
             raise RuntimeError(f"projection PDL covered {len(covered)}/{len(expected)} slots; "
                                f"remove failures={fail_rm}, add failures={fail_add}")
@@ -1842,7 +1875,7 @@ def _pdl_edges(g, *, cross_layer_edges=0) -> None:
             "skip_none=%d skip_mine=%d skip_prog=%d fail_rm=%d fail_add=%d"
             % (conv, ne.value, mega, len(mine), skip_none, skip_mine, skip_prog, fail_rm, fail_add))
     except Exception as e:
-        if MEGA_PROJECTION_SLOTS:
+        if MEGA_PROJECTION_SLOTS or (SA_FLASHMLA_OQ and os.environ.get("DSV41_SA_FLASHMLA_PDL", "0") == "1"):
             raise
         log("[pdl] failed (%r)" % (e,))
 

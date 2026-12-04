@@ -996,6 +996,9 @@ class StaticMegakernel(PersistentKernel):
         raw_bf16 = not mega_dsm and os.environ.get("DSV41_WOA_INVERSE_ROPE", "0") == "1"
         if mega_dsm and not (H == HL == 8 and v4 and output_bf16):
             raise ValueError("DSV41_SA_MEGA_DSM requires 8 local heads, V4 KV pools and BF16 output")
+        flashmla = os.environ.get("DSV41_SA_FLASHMLA_FUSED", "0") == "1"
+        if flashmla and (mega_dsm or T != 1 or H != 8 or HL != 8 or not v4 or not output_bf16):
+            raise ValueError("fused FlashMLA requires B=1, H=8, native KV and the BF16 inverse-RoPE output slot")
         raw_share_ready = raw_bf16 and os.environ.get("DSV41_WOA_SHARE_READY", "0") == "1"
         assert not raw_bf16 or (output_bf16 and T == 1 and H == 8 and v4)
         assert window_cache.num_dims == 3 and (window_cache.dim(0), window_cache.dim(2)) in ((T, D + D // 32), (T, 584))
@@ -1019,7 +1022,7 @@ class StaticMegakernel(PersistentKernel):
                                        self._tensor_slot(compress_pages)]
             ctensors = [compress_cache, compress_idx]   # inputs: a node that writes them this launch is waited for
             nodes = graph_nodes(self)
-            if mega_dsm:
+            if flashmla or mega_dsm:
                 assert CAP > 0 and CAP % 128 == 0 and compress_pages.num_dims == 2
             elif producer_of(compress_cache, nodes) is None and producer_of(compress_idx, nodes) is None and H // HL >= NC // 128:
                 # a Reuse layer (both ready at the launch) with a task per pair or more (sparse_attn.cuh sa_bf16k, the same
@@ -1056,6 +1059,15 @@ class StaticMegakernel(PersistentKernel):
             slots = [-1, -1, -1,
                      self._scratch("sparse_attn_part", T * 16 * splits * D * 4, reset=0xFF, by_reader=True),
                      self._scratch("sparse_attn_ml", T * 16 * splits * 4 * 4, reset=0xFF)]
+        if flashmla:
+            nc = extra[0]
+            assert nc % 64 == 0
+            splits, concurrent, counters = (W + nc) // 64, 2, 2
+            slots = (slots if ctensors else [-1, -1, -1]) + [
+                self._scratch("flashmla_o_partial", splits * H * D * 4),
+                self._scratch("flashmla_lse_partial", splits * H * 4),
+            ]
+            extra = extra[:3] + [7]
         if mega_dsm:
             lengths = [("window_lengths", window_lengths)]
             if ctensors:
@@ -1078,7 +1090,7 @@ class StaticMegakernel(PersistentKernel):
             extra.append(5)
             counters += splits  # aggregate completion followed by one counter per output share
         if raw_share_ready:
-            assert splits > 1 and (extra[3:] == [2] if ctensors else splits == 2)
+            assert splits > 1 and (flashmla or (extra[3:] == [2] if ctensors else splits == 2))
             counters += splits
         params = [H, D, W, RD, float_bits(D ** -0.5)] + extra
         if raw_share_ready:
@@ -1095,11 +1107,11 @@ class StaticMegakernel(PersistentKernel):
                                              0xFF if raw_bf16 and not raw_share_ready else -1, False), counters=counters,
                        concurrent_along_axis=concurrent,
                        cluster_pair_params=(window_cluster_params
-                                            if not mega_dsm and not ctensors and splits == 2
+                                            if not mega_dsm and not flashmla and not ctensors and splits == 2
                                             and os.environ.get("DSV41_SA_WINDOW64_CLUSTER", "0") == "1" else None),
                        buf_slots=[self._tensor_slot(window_cache), self._tensor_slot(positions), self._tensor_slot(freqs),
                                   self._tensor_slot(attn_sink), self._tensor_slot(window_rows)] + slots,
-                       dry=not mega_dsm and os.environ.get("SA_DRY", "1") != "0")   # its first task on an SM runs S .. the tail once on stand-ins while its inputs are on their way (SA_DRY=0, measurement: no dry pass)
+                       dry=not mega_dsm and not flashmla and os.environ.get("SA_DRY", "1") != "0")   # its first task on an SM runs S .. the tail once on stand-ins while its inputs are on their way (SA_DRY=0, measurement: no dry pass)
 
     def sum_store_layer(
         self,
@@ -1351,7 +1363,7 @@ class StaticMegakernel(PersistentKernel):
             assert candidates_out.num_dims == 2 and (candidates_out.dim(0), candidates_out.dim(1)) == (T, CAP // 8)
             slots.append(self._tensor_slot(candidates_out))
         CTAS = _flag_int("IT_CTAS", 1)
-        if CTAS > 1:
+        if CTAS > 1 and not _flag_int("IT_CLUSTER", 0):
             # scratch: per-token hist + cta counts + sel (tasks/indexer_topk.cuh it_cta_scratch_bytes)
             # host.cuh resets are uint4 stores: bytes must be a multiple of 16
             nbytes = T * (258 + 3 * CTAS + KTOP + 4) * 4
