@@ -11065,3 +11065,30 @@ Both parities improve, and the alternation is untouched, so the fingerprint was 
 `runs/e2e40_nosig2.eLUl6S/dump` has all 80 `x_out` and `logits.bin` bit-identical to `runs/e2e40_baseline148.qKnEyj/dump`,
 argmax 343, finite. `SIGOFF` now defaults to off (`SIGOFF=0` restores the per-step fingerprint); the run's dump comparison
 against the golden step is the gate every run carries anyway.
+#### 13.ar.17 The alternation survives a cold L2; the carrier is the two-set selection, not cache residency
+
+`FLUSH=300` (300 MB zeroed before each timed step, so no step starts with the previous step's reads in L2) leaves the
+alternation exactly as it was (`runs/e2e40_flush300.xLAzLI`): fast steps 3017.0-3109.5, slow ones 3733.0-3783.0, mean
+3399.9 against 3403.1-3411.7 without the flush. The fast step is therefore not a cache hit on the previous step's state,
+and the L2 is excluded as the carrier. The flag is wired as `FLUSH` (MB) and defaults to 0.
+
+Where the carrier is: the generated kernel selects its buffer set at its start,
+
+```cpp
+static_mk::G const &gp = static_mk::dbuf_par ? g_par1 : g;  // this launch's buffer set
+```
+
+with `dbuf_par = gen & 1` from the SM's own launch counter (`kernel_begin`), and `g_par1` the host's copy of `G` with
+`par_bytes` added to every two-set buffer and `cnt` moved to the counters' second set. A layer kernel launches once a
+step, so `gen` advances by exactly 1 a step: all 80 launches of a step read one set and all 80 of the next read the
+other, which is the observed shape (13.ar.16: a constant charge on every launch, starting at layer 0).
+
+Two properties of that design make a plain "stale buffer" story impossible, and they are why the negative results
+above are the expected ones: each set is reset by `reset_next_set` exactly one launch before it is used, so both sets
+are equally fresh at the moment they are read (`XSETS`/EXCHANGE_SETS concerns the cross-rank exchange region, a
+different buffer family, 13.ar.15); and the two sets are the two halves of one `2 * bytes` allocation with identical
+layout, so nothing about the access pattern differs. What is left is that the two halves are not interchangeable in
+practice — the same kernel runs ~9.6 us a launch faster on one of them — and the measurement that separates "the state
+left in a set" from "the address the set lives at" is a build where the step's parity no longer decides the set. That is
+the next probe; it needs the reset target and the set count moved together, which the host code already derives from
+`par_bytes` and the counters' `NCNT`.
