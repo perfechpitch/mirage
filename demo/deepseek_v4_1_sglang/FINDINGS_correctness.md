@@ -12528,3 +12528,33 @@ pair cannot settle anything at that size. The logits digests were identical in a
 
 Current default, unchanged: `SA_HEAD_TASK=4`, `SA_DRY=0`, `DSV41_SA_WINDOW64=1`, 40 layers, mean step 2899.4 us
 (alternating 2545 / 3218).
+
+#### 13.ar.72 The window's L2 prefetch is worth 160 us, so the dequantisation is HBM-latency bound and 4 of the 14 us is
+that latency: the remaining ~10 us is the prologue, not the loop
+
+13.ar.70 established the per-row term is zero, which leaves the question of what the 12.8-14 us in front of `sparse_attn`
+actually is. The window prefetch loop in the prologue was the suspect: it issues 320 `prefetch.global.L2` instructions
+for the same 40 KB the dequantisation then reads immediately, which looks like pure issue cost if the prefetch cannot
+complete in time. The kernel has the switch to price it (`SA_NO_PF_WIN`, a compile define, not an env var -- the
+`DSV41_SA_NO_PF_WIN` spelling is not wired and silently does nothing). Paired, alternating order, 40 layers, 20 reps:
+
+| `-DSA_NO_PF_WIN=1` | mean step |
+| --- | --- |
+| 0 (default, prefetch on) | 2900.4, 2899.4 |
+| 1 (prefetch off) | 3059.5, 3064.7 |
+
+Removing it costs **160 us, 4.0 us per layer**, and the arms are tight (0.9 us within each), so the prefetch is doing
+real work: it hides the window rows' HBM latency from the dequantisation's rounds. Two things follow.
+
+1. The dequantisation loop *is* HBM-latency bound, and 4 us of the 14 is that exposed latency, already paid for and
+already recovered. There is nothing left there to win cheaply.
+2. The other ~10 us is the prologue: `pos[t]`, `sink[...]`, `freqs` and the `wrows` row-index list, 4 B, 64 B, 256 B and
+   512 B respectively. That is 700-odd bytes, so it cannot be a bandwidth cost either; it is dependent-load latency with
+   the machine's bandwidth at 45-68 pct. `sparse_attn` is among the very first tasks of its launch (start 0.1 us), so
+   there is no runway to prefetch its inputs from an earlier task, which is what makes this one harder than it looks:
+   the usual fix -- issue the lines earlier -- has no earlier.
+
+This corrects an idea that looked promising on inspection (that the window prefetch is dead issue cost) and it also
+bounds the entry-cost work: of the 12.8-14 us, 4 is a recovered latency term and 10 is prologue latency at launch start.
+It does not, by itself, produce a change. It is recorded because the next attempt at that 10 us should not start by
+re-testing the prefetch.
