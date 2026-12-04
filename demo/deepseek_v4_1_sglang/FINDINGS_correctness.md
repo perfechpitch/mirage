@@ -10748,3 +10748,50 @@ execution (de-inflated from 3825) and ~80.8 us/layer of that is steady state. Ni
 harness are ~720 us of the difference; the remaining ~1.3 ms is the steady 80.8 us/layer itself, which
 13.ao already places at 196 GB/s against a 3.57 TB/s proven rate on the MoE half. The 387 us in
 13.aq.3 is the cheapest of the three to take, because it is structural and identical every replay.
+
+#### 13.aq.6 The eight attention outliers are exactly `index_source_layer_ids`
+
+13.aq.3 named nine anomalous layers from a single profile, which left open whether they were a
+profiler artefact -- `nsys` inflates the step by about 6 % (4342.2 us profiled vs 4085.4 us clean), and
+the excess was of the same order. A second, independent node-level profile reproduces them exactly:
+
+| profile | outlier layers | attention durations |
+|---|---|---|
+| first | 2, 8, 14, 20, 24, 28, 32, 36 (+39 on MoE) | 91.17 / 89.16 / 90.50 / 106.00 / 95.58 / 94.54 / 94.73 / 94.53 us |
+| second | 2, 8, 14, 20, 24, 28, 32, 36 (+39 on MoE) | 91.0 / 88.9 / 90.4 / 105.2 / 96.2 / 95.0 / 94.4 / 94.5 us |
+| steady, 31-32 layers | -- | 49.53 - 49.83 us |
+
+They are not noise and they are not a scheduling artefact. The checkpoint's own `config.json` names
+them:
+
+```json
+"index_source_layer_ids": [2, 8, 14, 20, 24, 28, 32, 36],
+"index_n_heads": 32, "index_head_dim": 128, "index_topk": 512,
+"kv_source_layer_ids": [2, 8, 14, 20],
+"candidate_source_layer_id": 20
+```
+
+Those eight layers are the ones that run the multi-head indexer, i.e. the `index` branch rather than
+the `reuse` branch of the attention launch. The 40 us they cost over the 32 reuse layers is
+`indexer_topk` selecting 512 of 31906 candidates with 32 heads x 128 dims, and it matches what
+13.an already measured for the two branches in isolation (85.2 us index vs 45.5 us reuse on a single
+32K row).
+
+So the step decomposes structurally rather than incidentally:
+
+```
+32 reuse layers    49.5 us attention  +  35.6 us MoE
+ 8 index layers    ~93.5 us attention +  35.6 us MoE   <- index_source_layer_ids
+ 1 epilogue        50.1 us attention  +  69.8 us MoE   <- layer 39, tail being waited on
+```
+
+387 us of the step is the indexer, and it is the same 387 us every replay because it is the same eight
+layers every replay. This reframes 13.am.12 and 13.am.13: `IT_CTAS>1` was abandoned because splitting
+`indexer_topk` across CTAs was slower and `IT_CTAS=4/8` hung, but the cost being attacked was
+386 us/step over 8 layers, not a per-step fixed cost. Any indexer work now has a concrete denominator
+-- 8 layers x 40 us.
+
+Two things follow for the 2 ms target. The indexer's 8 x 40 us is now the largest single named item
+in the step and it is independent of the `wo_a` / `wo_b` tile work in 13.ap. And the per-layer figure
+that matters for the budget is no longer "the layer", it is the two populations separately: 32 reuse
+layers at ~85 us and 8 index layers at ~129 us.
