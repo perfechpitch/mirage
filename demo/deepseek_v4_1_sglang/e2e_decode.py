@@ -2245,10 +2245,26 @@ def step():
                             _ld = _sk2.layout()
                             _st = _H2(_sk2)._array(0, "stamps", _np2.int64).reshape(_ld["num_sms"], _ld["num_stamps"])
                             _abs.append((int(_st[:, _ld["stamp_start"]].min()), int(_st[:, _ld["stamp_end"]].max())))
-                        _gaps = [(_abs[i][0] - _abs[i - 1][1]) / 1e3 for i in range(1, len(_abs))]
-                        log(f"    span sum {_tot:.1f} us  gaps " +
-                            " ".join(f"{_launches[i + 1][0]}={_g:.0f}" for i, _g in enumerate(_gaps)))
-                        log("    spans " + " ".join(f"{_n2}={_ee:.0f}" for _n2, _ee, _ in _parts))
+                        # (13.ar.43) A boundary gap only means anything between launches that actually ran next to
+                        # each other, so order by the absolute entry stamp rather than by the node's position in the
+                        # list (which is 40 attention nodes then 40 MoE nodes, so a1 - a0 spans a whole m0 and the
+                        # probe reported a per-layer number as if it were a boundary). 13.ar.27-30's gaps were read
+                        # off that ordering.
+                        _ord = sorted(range(len(_abs)), key=lambda _i: _abs[_i][0])
+                        _names2 = [_launches[_i][0] for _i in _ord]
+                        _span2 = [(_abs[_i][1] - _abs[_i][0]) / 1e3 for _i in _ord]
+                        _gap2 = [(_abs[_ord[i]][0] - _abs[_ord[i - 1]][1]) / 1e3 for i in range(1, len(_ord))]
+                        _floor = (_abs[_ord[-1]][1] - _abs[_ord[0]][0]) / 1e3
+                        log(f"    serial floor {_floor:.1f} us = span sum {sum(_span2):.1f} + gaps {sum(_gap2):.1f}"
+                            f"  (gap mean {sum(_gap2) / max(len(_gap2), 1):.2f}, max {max(_gap2) if _gap2 else 0:.2f})")
+                        # (13.ar.43) a gap is negative when the launch started before the previous one ended, so the
+                        # distribution (not its extremes) is what tells a uniform loss of overlap from a few stalls.
+                        _gs = sorted(_gap2)
+                        _gq = lambda _p: _gs[min(len(_gs) - 1, int(_p * len(_gs)))]
+                        log(f"    overlap per boundary: min {_gs[0]:.1f} p10 {_gq(0.1):.1f} "
+                            f"p50 {_gq(0.5):.1f} p90 {_gq(0.9):.1f} max {_gs[-1]:.1f} us"
+                            f"  ({sum(1 for _g in _gs if _g >= 0)} of {len(_gs)} boundaries do not overlap)")
+                        log("    spans " + " ".join(f"{_n2}={_ee:.0f}" for _n2, _ee in zip(_names2, _span2)))
                     # (13.ar.34) the Engram boundary's own breakdown, from CUPTI-free wall stamps on the stream: time
                     # moe[i-1] until the fused kernel starts, the fused kernel itself, and it until attn[i] starts.
                     if os.environ.get("DSV41_E2E_EG_DIVIDE", "0") != "0" and RANK == 0:

@@ -11802,3 +11802,52 @@ logits are bit-identical (`57d70989706dc2ea...`), so this is purely the dispatch
 So 107 is a balance point, not an oversight: coarser entries lose the critical path, finer ones lose the handshake.
 Together with 13.ar.41 this rules out the work-queue family -- atomic claiming, cost-aware assignment, and any
 rescaling of the entry unit -- because the quantity it would redistribute is already at its floor of one.
+
+#### 13.ar.43 The slow replay loses overlap uniformly at all 79 boundaries (22 -> 14 us a boundary), so it is
+one global per-replay condition and not a stall; the probe that said otherwise compared non-adjacent launches
+
+13.ar.27-30 read boundary gaps off a probe that built its list as all 40 attention nodes followed by all 40 MoE
+nodes, then differenced consecutive entries. That is not adjacency: `a1 - a0` spans a whole `m0`, so the probe
+reported a per-layer number as if it were a boundary gap, and 13.ar.28's "~21 us of gap a boundary at LAYERS=1" is a
+distance between nodes, not a boundary. The probe now sorts by the absolute entry stamp and reports the gap
+distribution. `runs/e2e40_sp44.Jt98xs`, 40 layers, position 31906, 8 extra replays, logits bit-identical
+(`57d70989706dc2ea...`).
+
+A gap is negative when a launch's first instruction ran before the previous launch's last task finished, i.e. the
+launches genuinely overlapped. All 79 boundaries overlap in both branches (0 of 79 at or above zero in every replay),
+and the two branches differ by a uniform compression of that distribution:
+
+| per boundary | min | p10 | p50 | p90 | max |
+| --- | --- | --- | --- | --- | --- |
+| fast replay | -53.0 | -31.4 | **-22.5** | -13.0 | -12.3 |
+| slow replay | -29.2 | -20.2 | **-9.3** | -7.8 | -7.4 |
+
+The totals over 8 replays: fast span sum 4549-4590, overlap 1723-1740, wall 2826-2850; slow span sum 4646-4695,
+overlap 1096-1108, wall 3550-3587. So the ~720 us swing is **+93 of span and -629 of overlap**, and the overlap loss
+is spread over every boundary rather than concentrated. This eliminates the two shapes 13.ar.40 could not separate:
+it is neither a few large stalls (the slow branch's most-negative gap is -29 and its least is -7.4, no outlier on
+either side) nor a uniform per-launch slowdown (that would leave the overlap total alone and raise the span sum by
+~720; the span sum moves by 93).
+
+Two consequences.
+
+**13.ar.40's 1.5 us boundary is a property of the serialised probe step, not of the chain.** That step ran the 80
+launches back to back with no overlap and a 1.48 us gap, which is what makes its 2861 us a meaningful lower bound on
+the chain's own cost. In a graph replay the same boundaries overlap by 7-53 us, so 2861 and the fast replay's 2840
+agree for a different reason: the serial step trades short spans (2744) for no overlap, the graph trades 1.67x
+longer spans (4560) for 1723 us of overlap. Both land near 2850.
+
+**A uniform shift across all 79 boundaries is a property of the replay, not of any launch.** Nothing about an
+individual layer or kind of launch can produce it, because every boundary moves together and by a similar amount.
+That is consistent with the branch being fixed at the start of a replay and held for all 80 launches, which is the
+shape 13.ar.19-26 went looking for state of -- and it is why those sections' per-launch and per-boundary
+explanations did not fit.
+
+The overlap itself is the retirement spread of the previous kernel: with one CTA per SM, the next launch's CTA can
+land on an SM only after that SM's CTA retires, so a kernel whose CTAs retire over a 50 us window lets the next one
+in during that window (fast, min -53) and a kernel whose CTAs retire together lets it in for 29 us (slow, min -29.2).
+The open question is therefore what makes the retirement spread collapse on alternate replays. A candidate worth
+stating because it inverts the usual instinct: at B=1 the 41 idle CTAs of 13.ar.41 (no entry to run) retire at ~4 us
+while the rest run to 17.9, and *that* spread is a large part of the 40-50 us windows fast replays exploit. Anything
+that balances the MoE more evenly narrows the spread and can cost overlap -- which is consistent with refusing the
+work-queue family in 13.ar.41-42 on measurement rather than on principle.
