@@ -12329,3 +12329,35 @@ all-reduce off the serial chain or layers' chains overlapped, and the residual s
 depend on layer N's post, so both are outside the two-launches-per-layer invariant this objective fixes.
 
 The step, which is what the TPOT requirement names, did cross: 3239.0 -> 2897.8 us.
+
+#### 13.ar.67 The two-peaked step sample re-confirmed on the HT=4 / SA_DRY=0 build: 2.545 / 3.21 ms, clocks and
+generation both excluded, mean 2.89-2.93 ms
+
+13.ar.10's alternation is unchanged by the sparse_attn work, and worth re-stating with the ordered print
+(`DSV41_E2E_NO_STEP_SYNC=1 DSV41_E2E_STEPS=1`) because the sorted `step_us_all` in `e2e_decode.json` hides it:
+
+```
+ step 2: 3219.7   step  3: 2547.9   step  4: 3218.2   step  5: 2553.9
+ step 6: 3224.6   step  7: 2547.4   step  8: 3215.1   step  9: 2558.9
+ ...    step 20: 3222.5                                     (40 layers)
+```
+
+Strict period 2, one slow step to one fast, and the mean over both parities is the rate: 2885-2927 us. The amplitude
+scales with the layer count, 321 us at 20 layers against 671 at 40, so it is per layer (16.8 us) and uniform across all
+40, matching 13.ar.10's per-layer spans. Four things are now excluded as its cause:
+
+* **Clocks and power.** `nvidia-smi -lms 5` over a 300-step window (19624 samples): SM clock 2032 MHz in every sample,
+  power 240-362 W, `clocks_throttle_reasons.active` 0. The earlier sampler missed the measurement because a 20-step
+  window is only 60 ms long, so it was run at 300 steps.
+* **The kv generation.** `DSV41_E2E_STEP_GEN_PIN=1` leaves it unchanged (2549/3216, mean 2907), as 13.ar.15 found with
+  `XSETS=4`.
+* **The all-reduce path.** `DSV41_WO_B_POST=1` (in-kernel StaticAttnPost instead of HOP/NCCL) leaves it unchanged
+  (2547/3220, mean 2902).
+* **Position and prompt.** Starting at 32050 instead of 31906 reproduces the same 9/10 split.
+
+That leaves 13.ar.10's conclusion standing: the start barrier's absence is the whole of it, the slow step is the ranks
+re-converging, and the barrier build is uniform but slower. The two-peaked sample is the price of the better mean.
+
+Two reporting notes for anyone reading a `run.log` from this build: the last `reps` step occasionally reads 11.6 ms
+(teardown overlapping the final replay), which moves the printed mean by +440 us on its own -- drop it before comparing;
+and the sorted `step_us_all` cannot be read as a chronology.
