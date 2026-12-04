@@ -451,6 +451,11 @@ def _hop_prof(h) -> None:
 GATE_ON = os.environ.get("DSV41_E2E_GATE", "0") != "0"
 # DSV41_EG_X=1: standalone gate also writes next attn x (NX), so oneseg needs no in-graph eg_next_x.
 EG_X_ON = os.environ.get("DSV41_EG_X", "0") != "0"
+# (13.ar.33) DSV41_EG_PN: the Engram pre-combine + RMSNorm as ONE launch (engram_pre_norm.py) instead of the 14-17
+# launch torch chain `_apply_pre_into` builds. The chain costs ~52 us at each Engram boundary, twice a step (13.ar.30),
+# and its edges can never be programmatic because a torch kernel emits no launch_dependents. The fused kernel is
+# bit-identical to the chain (5120 of 5120 bits) and does both halves of the handshake, so its edges can convert.
+EG_PN = os.environ.get("DSV41_EG_PN", "0") != "0"
 EG_KV = {}       # per Engram host layer: (kv view, keep-alive, multicast address)
 GATE_K = {}      # per Engram host layer: (the standalone gate kernel, its tensors)
 # DSV41_E2E_SIG: print a bitwise fingerprint of the logits after every step (rank 0). Every step repeats the same
@@ -748,6 +753,13 @@ def eg_next_x_into(out, sm, L, d):
     sk["pre"].copy_(cf[:HC])
     # Copy R'' into fixed bf16 scratch first so capture never records a view into a
     # hop/_obuf alias that might be rebound across layers (AllReduceMHC._obuf note).
+    if EG_PN:
+        g = _EG_GAMMA.get((L, "attn"))
+        if g is None:
+            g = _read(f"layers.{L}.attn_norm.weight").float().to(d).contiguous()
+            _EG_GAMMA[(L, "attn")] = g
+        import engram_pre_norm as _pn
+        return _pn.engram_pre_norm(_streams_eg_row(sm), cf[:HC], g, out, float(cfg["norm_eps"]))
     sk["R_flat"].copy_(_streams_eg_row(sm))
     return _apply_pre_into(out, sk["R_flat"], sk["pre"], L, "attn", d)
 
@@ -1761,7 +1773,10 @@ def _pdl_edges(g, *, cross_layer_edges=0) -> None:
         if not tally:
             raise RuntimeError("PDL capture has no named kernels")
         mega = max(tally, key=lambda k: tally[k])
-        mine = {i for i in range(n.value) if name[i] == mega}
+        # (13.ar.33) the fused Engram kernel is ours too: it waits with cudaGridDependencySynchronize and releases with
+        # cudaTriggerProgrammaticLaunchCompletion, so the edges in and out of it are as safe to convert as a
+        # megakernel's (a torch kernel, which cannot do either, is what kept those 34 edges synchronous).
+        mine = {i for i in range(n.value) if name[i] == mega or "engram_pre_norm_kernel" in name[i]}
         slots = {i: _slot_symbol(symbol) for i, symbol in name.items()} if MEGA_PROJECTION_SLOTS else {}
         expected = {i for i, symbol in slots.items() if symbol in {dst for _, dst in projection_pairs}}
         if MEGA_HOP_B_SPLIT:

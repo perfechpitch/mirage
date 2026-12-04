@@ -53,6 +53,18 @@ fi
 # 40 layers, position 31906: mean 3297.1 us against 3408.3 us with a per-step synchronize, on the same graph and the
 # same math (every x_out and the logits bit-identical). The steps still alternate 2910/3630, so the MEDIAN sits on one
 # of the two peaks; the mean is the rate. NOSYNC=0 restores the per-step synchronize.
+# EG_PN (DSV41_EG_PN=1, default since 13.ar.33): the Engram layers' pre-combine + RMSNorm is one launch
+# (engram_pre_norm.py) instead of the 14-17 launch torch chain `_apply_pre_into` builds. Those two boundaries carried
+# the step's only non-programmatic graph edges (34 of them, 13.ar.30) and cost ~52 us each; one kernel that does both
+# halves of the PDL handshake removes both the launches and the reason those edges had to stay synchronous. The logits
+# are unchanged bit for bit (sha256 57d70989706dc2ea, argmax 343, sum +342429.875000, absmax 23.375000). Measured 40
+# layers, position 31906: mean 3245.4 us against 3301.4 with the chain. DSV41_EG_PN=0 restores the chain.
+if [ "${EGPN:-1}" != "0" ]; then
+  export DSV41_EG_PN=1
+else
+  export DSV41_EG_PN=0
+fi
+
 if [ "${NOSYNC:-1}" != "0" ]; then
   export DSV41_E2E_NO_STEP_SYNC=1
 else

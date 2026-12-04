@@ -11463,3 +11463,34 @@ What is settled: the target is real and measured (~52 us a boundary, ~105 us a s
 because a torch kernel emits no `griddepcontrol.launch_dependents` and converting those edges would let the next launch
 start while the chain is still writing what it reads; and the arithmetic to replace the chain is already available and
 bit-exact. The open work is a one-launch replacement that fits this base.
+#### 13.ar.32 The chain replaced by one kernel: bit-identical logits, 45-56 us a step
+
+`engram_pre_norm.py` is the chain's arithmetic as one launch: `y = sum_k pre_k R''_k`, one bf16 round, then
+`x = bf16(y rsqrt(mean(y^2) + eps) gamma)`, one block of 1024 threads over HID = 5120, no torch in the path. It is
+bit-identical to `_apply_pre_into` on random inputs (`python engram_pre_norm.py --selftest`: relRMS 0.000e+00, **5120
+of 5120 bits**, the same value `hc_pre.cuh` and SGLang's `hc_combine_norm` produce), and bit-identical at model level:
+
+| | post-loop logits | argmax | sum | absmax |
+|---|---|---|---|---|
+| the chain (13.ar.24 baseline) | sha256 `57d70989706dc2ea` | 343 | +342429.875000 | 23.375000 |
+| the one-kernel path | sha256 `57d70989706dc2ea` | 343 | +342429.875000 | 23.375000 |
+
+forty layers, position 31906, `DSV41_EG_PN=1`, 10 reps: **mean 3245.4 us** and a repeat **3256.3 us**, against 3301.4
+for the chain -- 45 to 56 us, and the whole of it is the 16 launches a boundary that are no longer issued (two
+boundaries a step). min 2855.2 against 2850.8, so the fast peak is unchanged and the saving is on the submitted work.
+
+The graph shrinks the way 13.ar.30 predicted: 114 nodes with 34 torch kernels and `skip_mine=34`, to **82 nodes (80
+megakernels and 2 of this kernel) with 85 edges, `skip_prog=77`, `skip_mine=8`**. PDL needs nothing further on this
+count: the 8 remaining non-programmatic edges are the ones that touch the graph's non-kernel (`type1`) nodes, not
+kernel-to-kernel edges, and the edges in and out of the fused kernel are already programmatic -- which is what the
+`cudaGridDependencySynchronize` / `cudaTriggerProgrammaticLaunchCompletion` pair in the kernel buys, and what a torch
+kernel could never have (13.ar.31).
+
+Promoted to default in `run_e2e40.sh` (`EGPN=1`); `DSV41_EG_PN=0` restores the chain, and `EGPN=0` does the same from
+the shell. The build is nvcc into a cached `.so` under `.build/engram_pre_norm/`, keyed on the source's hash, so it
+needs no ninja and no rebuild once it has been made.
+
+What this does not do: the two `type1` nodes at each Engram boundary are still there, so the boundary is not yet free of
+graph structure -- only free of the 34 torch launches that made it cost 52 us. The next measurement is what those nodes
+are and whether the derivation can move into the attention megakernel itself (which would remove the launch, not just
+shrink it).
