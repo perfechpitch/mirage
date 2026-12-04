@@ -1,0 +1,30 @@
+---
+description: When a measured configuration is faster, make it the default and commit findings immediately
+alwaysApply: true
+---
+
+# A faster configuration becomes the default immediately
+
+Whenever a measured run is faster than the current baseline, do all three of these in the same
+turn, without waiting to be asked:
+
+1. **Make it the default flag.** Set the winning configuration as the default in
+   `demo/deepseek_v4_1_sglang/run_e2e40.sh`, keeping the old value reachable through an explicit
+   environment override. Never leave a faster configuration behind an opt-in flag.
+2. **Commit and push FINDINGS.** Append a section to
+   `demo/deepseek_v4_1_sglang/FINDINGS_correctness.md` with the measured numbers (median and min
+   step, both arms), then commit and push to `upstream/ds41_mega`. `origin`
+   (mirage-project/mirage.git) rejects this account.
+3. **State the new baseline.** Report the new default and its step time so the next measurement
+   compares against it.
+
+## What counts as faster
+
+A paired comparison on a quiet machine, with dump files byte-identical where correctness is in
+question. A single run inside the baseline noise band is not a result; say so instead of promoting
+it.
+
+## Negative results still get written up
+
+If a change is slower or does nothing, record it in FINDINGS with the number. A dead lever that is
+written down is not re-tried; one that is only mentioned in chat gets tried again next session.
