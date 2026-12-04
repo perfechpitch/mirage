@@ -10468,3 +10468,86 @@ There is also a path already in the tree that replaces ours with Mega's: `DSV41_
 host FlashInfer `mxfp8_ll` wo_b (`e2e_decode.py:192`), but it requires `FUSE=0` and `HOP=1`, which the
 graph-slot plan does not use. So it is not a drop-in for this configuration; it is evidence that the
 difference is the GEMM implementation, not the plan.
+
+
+### 13.ao The 2 ms budget, computed from the bytes rather than from the schedule
+
+13.an established that the projections are where the attention launch's time goes. This asks the question
+that decides whether 2 ms is reachable at all: how many bytes must move, and what does that cost.
+
+#### 13.ao.1 The bytes, from the checkpoint's own widths
+
+`config.json`: `hidden 5120`, `n_routed_experts 384`, `num_experts_per_tok 6`, `moe_intermediate_size
+2304`, `q_lora_rank 1280`, `o_lora_rank 1024`, `o_groups 8`, `num_attention_heads 64`, `head_dim 512`,
+`kv_lora 576`, fp8 weights (1 byte, fp4 for the routed experts). Per GPU at TP8 x EP2, one token:
+
+| | bytes / GPU / layer | where it comes from |
+|---|---|---|
+| attention | 15.87 MB | `(QL*H + QL + HEADS*HD*QL + G*OL*GROUP_K + H*G*OL + KV*H) / 8` |
+| routed experts | 106.17 MB | 3 experts on this EP rank x 3 matrices x 2304 x 5120 |
+| shared expert | 4.42 MB | 3 x 2304 x 5120 / 8 |
+| **total** | **126.46 MB** | |
+
+Two things about that 106 MB matter. It is only 3 experts, not 192, because `num_experts_per_tok` is 6
+and EP2 splits them 3/3 -- so the routed weight traffic is proportional to top-k, not to the expert
+count. And it **dominates**: 84 % of every byte a layer must read is routed-expert weights.
+
+#### 13.ao.2 What the floor says about what we measure
+
+Aggregate HBM rate, from the clean 40-layer runs: 126.46 MB x 40 layers in the measured step.
+
+| | bytes/GPU/layer | floor at 3.1 TB/s | measured span | implied rate |
+|---|---|---|---|---|
+| MoE | 110.59 MB | 35.7 µs | **31.0 µs** | **3.57 TB/s** |
+| attention | 15.87 MB | 5.1 µs | 45.5 µs | **0.35 TB/s** |
+| whole layer | 126.46 MB | 40.8 µs | 76.5 + 17.1 boundary | 1.65 TB/s |
+
+**The MoE kernel is already past the aggregate roofline.** At 3.57 TB/s it is reading its expert weights
+faster than the 3.1 TB/s figure the two launches reach together, which is what a single kernel that
+saturates HBM looks like. There is nothing left in MoE: 13.am.11's 5 µs of slack against the SM-time
+floor is real but it is 5 µs, not 20.
+
+**The attention launch is 9x off its own floor.** 15.87 MB in 45.5 µs is 349 GB/s against a machine
+that does 3.5 TB/s. That is not a bandwidth problem, it is a kernel that finishes its 120 CTAs' work
+long before the memory system is worked up -- which is the same statement as 13.an.3's `wo_a` reading
+4.2 MB in 21.4 µs (196 GB/s) against Mega's 2.56 µs (1.64 TB/s) for the identical tile.
+
+#### 13.ao.3 So 2 ms is reachable, and here is what it costs
+
+The target is 2000 µs / 40 layers = **50 µs a layer**, which is 126.46 MB at **2.53 TB/s** -- *below*
+what the MoE kernel already sustains alone. The goal is not blocked by weight streaming, and the earlier
+framing ("2 ms needs 39 % less work") was measuring the wrong quantity: it counted SM-time, and SM-time
+is what a kernel spends while *failing* to saturate memory, not a lower bound on it.
+
+The budget that adds to 50:
+
+| item | now | needed | note |
+|---|---|---|---|
+| MoE | 31.0 | 31.0 | already at roofline; freeze it |
+| attention | 45.5 | ~12 | 9x off floor; the entire opportunity |
+| boundaries (2 launches x 40) | 17.1 | ~5 | 684 µs of the step is launch edge |
+
+Everything that is achievable has to come out of the 45.5 and the 17.1. The MoE is done, and this is the
+first time that has been demonstrable rather than assumed.
+
+#### 13.ao.4 What was tried and did not work
+
+All on quiet 40-layer runs, same position, one repeat each, against the 4098.8 µs baseline:
+
+| change | result | reading |
+|---|---|---|
+| `WO_B_PARTS=1` (one K part, 80 tasks instead of 320) | 4091.1 µs (-0.2 %) | wo_b's K split is not the wall-clock cost |
+| `PV=warp` | 4139.4 (+1.0 %) | worse; the default stays |
+| `RING=4` (shallower weight ring) | 4118.9 (+0.5 %) | worse; the default stays |
+| `DSV41_WOA_CLUSTER=0` (uncluster wo_a) | 8965.2 (**+119 %**) | the cluster-8 is load-bearing |
+| `GRID_OVERRIDE=wo_a_part=128,1,1` (Mega's 64-wide N tiles, no K split) | **refused** | see below |
+
+The last one is the shape that matters and it cannot be set from outside: `wo_a` is a cluster-8 node, and
+the plan asserts `wo_a group (30, 14, 0, 0) needs eight CTA lists disjoint from attention`. A cluster-8
+node occupies whole clusters, so its N-tile count has to stay a multiple of 8 CTAs per group, and 128
+independent 64-wide tiles with `SPLIT_K=1` is exactly what that constraint prevents here while Mega's
+standalone kernel allows it. Changing `wo_a`'s tile is therefore a kernel and planner change, not a
+configuration change.
+
+The negative results above are worth keeping: they say the two cheapest hypotheses (K-split granularity
+on wo_b, ring depth, unclustering) are all dead, and the remaining 4.2x/7.6x is inside the tiles.
