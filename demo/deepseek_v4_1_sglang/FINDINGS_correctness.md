@@ -11375,3 +11375,18 @@ must not be started early. The graph edges are already as programmatic as this g
 Of the 30 us difference only ~10 us is inside the launches and ~21 us is the gaps between them. At 40 layers that gap
 cost is what the overlap hides and what reappears as the ~9 us a launch of the task phase, which is consistent with
 13.ar.27 and points the next experiment at the launch boundary rather than at either kernel's arithmetic.
+#### 13.ar.29 L2 weight prefetch is neutral here, because the window it was built to fill does not exist
+
+`DSV41_STATIC_PREFETCH_MB` was never measured on DSV41. It pulls a layer's first GEMMs' weights into L2 with the CTAs
+that are still waiting in the prologue, and its stated premise is that the prologue "sits at the TP start barrier for
+~18 us". Under the serving build that premise is false: 13.ar.25 measures `entry -> start_barrier` at 1.2 us in slow
+and fast replays alike. There is no idle window to prefetch into.
+
+Measured at 64 MB (`runs/e2e40_pf64.ih9Qfa`, 40 layers, position 31906, 10 steps, `NOSYNC=1`): mean 3301.9 us, min
+2898.1, median 3638.2 -- against the default's mean 3301.4, min 2920.6, median 3624.2 (`e2e40_hashnosync.F4eMmo`). The
+difference is inside the run-to-run noise of this machine. The post-loop logits stay bit-identical
+(sha256 57d70989706dc2ea, argmax 343), which is what a pure cache hint should do.
+
+So the knob is neutral rather than harmful, and it stays off (0, the default). Any prefetch aimed at the prologue is
+aiming at 1.2 us; 13.ar.27/13.ar.28 put the recoverable time at the launch boundary and in the overlap between
+launches, which is a different place.
