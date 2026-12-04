@@ -10368,3 +10368,103 @@ trades one streaming pass over the candidates for a scratch histogram plus a cro
 barrier loses. So the correct action is to leave `IT_CTAS` at 1, which is its default
 (`static_megakernel.py:1353`), and treat the hang as a latent defect in a path nothing uses rather than
 work to schedule around it.
+
+
+### 13.an Why 4.1 ms against Mega's 2.6 ms: the 2.6 ms is a composition, and the real gap is the projections
+
+Two questions got conflated and they have separate answers. The first is whether 2617.5 µs is comparable
+at all; it is not. The second is how big the per-layer gap actually is; it is real, and now measured.
+
+#### 13.an.1 The 2617.5 µs is 43 layers of microbenchmarks, not a step
+
+`2617.5` appears exactly once in the tree, in 13.am.7.2, and there is no run directory, log or command
+behind it. `demo/deepseek_v4_1_mega_perf/README.md` says what the harness under `benchmark/` measures:
+
+> The checkpoint is the shape source, not a weight source. Every bench in
+> `benchmark/bench_deepseek_v41_*.py` allocates its own tensors from a seeded generator; none reads a
+> `safetensors` file. That is why they finish in seconds, and why they measure kernels rather than a
+> model.
+
+So 2617.5 µs is a **sum of isolated per-kernel times times 43**, with no real weights, no dependency
+between the kernels of adjacent layers and no cross-layer launch cost. A real step must serialise those
+dependencies and pay the boundaries, so the composition is a floor that the model itself cannot reach.
+It is not Mega's step time and it was never going to be.
+
+What the same suite *can* answer directly is the per-layer question, and that is the comparison worth
+making. Both arms below are 32K context, one row, one node, on the same idle machine.
+
+#### 13.an.2 The attention half, measured on both sides at 32K and one row
+
+`bench_deepseek_v41_attn_half.py --heads 8 --ctx 32768 --rows 1`, and it does contain the attention:
+`swapab_attention(...)` is in the timed region (bench line 119), so this is the whole half, not just
+the projections.
+
+| ctx | rows | kind | per-layer |
+|---|---|---|---|
+| 8192 | 6 | reuse | 19.96 µs |
+| 8192 | 1 | reuse | 18.38 |
+| 16384 | 1 | reuse | 18.37 |
+| **32768** | **1** | **reuse** | **18.41** |
+| 32768 | 1 | index | 22.23 |
+
+Context is not the variable: 8K and 32K agree to 0.03 µs. (That was the first hypothesis and the
+measurement killed it.) Against our in-model attention launch at the same position, reuse layers:
+
+| | ours | Mega | ratio |
+|---|---|---|---|
+| attention launch, reuse layer | 45.5 µs | 18.41 µs | **2.47×** |
+| attention launch, index layer | 85.2 | 22.23 | **3.83×** |
+
+#### 13.an.3 The per-kernel split, which is where the 2.47x actually lives
+
+`--profile` on the Mega bench, 32K, one row, reuse (`own` is its exclusive contribution, and they sum
+to the 22.34 µs span, so the chain is serial in this standalone run):
+
+| kernel | own | grid |
+|---|---|---|
+| `wqkv_a` (llgemm) | 6.43 | `[14,1,4]` = 56 CTAs, block 384 |
+| `q_norm` | 1.38 | `[11,1,1]` |
+| `wq_b` | 2.21 | llgemm |
+| `attn` | 5.86 | `[1,10,1]` = **10 CTAs** |
+| `combine` | 1.66 | `[1,8,4]` = 32 |
+| `wo_a` | 2.56 | `[128,1,1]` = **128 CTAs** |
+| `wo_b` | 2.24 | llgemm |
+
+Our reuse attention launch (`--task-times`, `attn3`, 5486 SM-µs over 120 CTAs, floor 45.7 µs):
+
+| item | ours | Mega | ratio |
+|---|---|---|---|
+| `wo_a` | 64 tasks x 21.41 = **1370 SM-µs**; 64 tasks fill one wave, so **21.4 µs of wall clock** | 128 CTAs x 2.56 = **~328 SM-µs**, one wave, 2.56 µs | **4.2x** |
+| `wo_b` | 320 tasks x 7.89 = **2527 SM-µs**; 2.67 waves | ~332 SM-µs, 2.24 µs | **7.6x** |
+| `sparse_attn` | 155 SM-µs, 5 tasks, 31.0 µs each | `attn` 5.86 µs on 10 CTAs | 5.3x on wall |
+| whole launch | 45.5 µs | 18.41 | 2.47x |
+
+The arithmetic closes: `wo_a` one wave (21.4) + `wo_b` 2.67 waves (~21) = 42.4, plus the tail, is the
+45.5 measured. **Two ops, 4-8x Mega's SM-time each, are the entire gap.**
+
+Two structural differences are visible in the grids and are the likely cause, both of them things that
+configuration alignment cannot touch:
+
+- **`wo_a` is split 64 ways where Mega splits it 128 ways.** Ours is `wo_a_part` `[8,8,1]`, eight M
+  tiles by eight K parts; Mega's is 128 CTAs with no K split. Since one wave is what costs, halving the
+  CTA count doubles the wave, and our wave is 21.4 µs against Mega's 2.56.
+- **Mega's three GEMMs are `llgemm` (the low-latency GEMM), ours are `gemm_fp8_tile`.** 13.am.6 already
+  noted the wo_b tile geometry is byte-for-byte the same (`TILE_N=64`, 256 threads, K split 4, 320
+  blocks); identical geometry at 7.6x the SM-time means the difference is inside the tile, not in how
+  the tile is cut.
+
+#### 13.an.4 The caveat on our SM-time, and the measurement that would settle it
+
+Our per-task `busy` runs from a task's start to its successor's start, so it includes whatever the SM
+spends spinning on a counter for the task's inputs. A megakernel task that waits is charged as work. So
+part of the 4-8x may be dependency stall rather than arithmetic, and this table cannot separate the two.
+
+The separating measurement is our own `wo_a` and `wo_b` in isolation, on the same 32K/one-row shape,
+timed the way Mega's bench times them (a single kernel, no other layer's work present). If our tile is
+fast alone and slow inside the launch, the gap is the counter waits and the fix is scheduling; if it is
+slow alone too, the gap is the tile and the fix is the GEMM. That has not been run.
+
+There is also a path already in the tree that replaces ours with Mega's: `DSV41_WO_B_LL` swaps in the
+host FlashInfer `mxfp8_ll` wo_b (`e2e_decode.py:192`), but it requires `FUSE=0` and `HOP=1`, which the
+graph-slot plan does not use. So it is not a drop-in for this configuration; it is evidence that the
+difference is the GEMM implementation, not the plan.
