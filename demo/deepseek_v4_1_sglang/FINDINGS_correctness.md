@@ -12468,3 +12468,39 @@ at 200 us worse. So the 14.02 us is not recoverable by prefetching, and the rema
 path shorter rather than warming it.
 
 Reverted; the tree is clean.
+
+#### 13.ar.70 The 14 us in front of `sparse_attn` is a fixed per-task cost, not the dequantisation's rows: doubling the rows
+makes it 1.25 us cheaper
+
+13.ar.68 read that 14.02 us as the window dequantisation and, from the kernel's own comment, as its instruction fetch.
+The decisive test is the number of rows the loop handles. `DSV41_SA_WINDOW64=0` makes NS 1, so each CTA dequantises all
+128 window rows instead of 64, and the loop runs twice the iterations for twice the data. If the cost were per row, this
+should roughly double it. Measured with the timing build (`-DSA_STAMP0=0 -DSA_STAMP1=10`), 40 layers:
+
+| | rows per CTA | `pre` p50 | span p50 |
+| --- | --- | --- | --- |
+| NS=2 (default) | 64 | 14.02 us | 30.88 us |
+| NS=1 | 128 | **12.77 us** | 30.80 us |
+
+Twice the rows is 1.25 us *cheaper*. The per-row term is therefore zero to within noise, and the 12.77-14.02 us is a
+**fixed cost every `sparse_attn` task pays on entry**, independent of the work it does. Two consequences:
+
+1. This is why NS=1 and NS=2 were the "saddle point" of 13.ar.59 that the KV traffic explanation could not account for.
+   The window split's work is free at the margin, so halving it saves nothing and the merge cost is the only term that
+   moves. It also revises 13.ar.59's reading: the split is not a saddle because two effects cancel, it is a saddle
+   because one of the two is zero.
+2. It revises 13.ar.68's "the dequantisation pass is 14 us". The pass is not the cost; entering the task is.
+
+What the fixed cost is remains open. Instruction fetch is still the leading candidate -- `sparse_attn_task` is
+`__noinline__` and large, the 40 layers share a handful of binaries (11 `static_cache_hop_a` .so files over the 2 x 40
+kernels), and between two attention launches the layer's own ~35 MB of weights plus the whole MoE launch run through L2.
+But 13.ar.69's `prefetch.global.L2` over the function's address did not move it (it cost 196-354 us), so either that
+instruction does not reach the code's lines or the cost is somewhere else in the prologue. A finer bracket failed:
+`SA_MARK(40)` inserted just before the loop reported window 18.29 us of setup against Full 2.16, which is inconsistent
+with three earlier bracketings and with the table above, so those numbers are discarded rather than used.
+
+What stands is the size of the prize: 12.8 us of a 30.9 us window-layer span (41 pct) is paid for entering a task that
+then has almost nothing to do, and it is paid by 10 CTAs of 148 SMs. At 40 layers that is 512 us of the step. The lever
+is to stop paying it per layer -- keeping the attention code resident across the step (fewer binaries, or a warm entry
+cheaper than the dry pass that `SA_DRY=0` already priced out) -- rather than any load-side or row-split change, both of
+which this measurement rules out.
