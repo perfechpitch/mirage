@@ -40,7 +40,7 @@ export DSV41_WOA_LEGACY_O_ROUND=${WOA:-1} DSV41_MOE_MEGA_SWIGLU=${SWIGLU:-1}
 export DSV41_MOE_MEGA_FINALIZE=${FINALIZE:-1} DSV41_MEGA_MOE_FP32_MAILBOX=${FP32MB:-1}
 # gemm2_pipe: Mega's W2 consumer, on by default under parity (see e2e_decode.py). GEMM2PIPE=0 opts out.
 export DSV41_MOE_MEGA_GEMM2_PIPE=${GEMM2PIPE:-1}
-export DSV41_E2E_SIG=1
+export DSV41_E2E_SIG=${SIGOFF:+0}${SIGOFF:-1}
 # The graph tensors by name: the only handles that keep a buffer's own dtype, and the only ones that are still
 # valid at the end of the run (a module slot is reused by the next writer). NODES=<dir> turns it on.
 if [ -n "${NODES:-}" ]; then export DSV41_E2E_DUMP_NODES="$NODES"; fi

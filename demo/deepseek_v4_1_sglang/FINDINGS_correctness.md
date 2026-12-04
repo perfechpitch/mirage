@@ -10622,3 +10622,129 @@ op Mega does in 2.56 µs, and 13.ao.2 puts the same tile at 196 GB/s against Meg
 kernel and planner change -- `wo_a`'s N tiling has to stop being a multiple of 8 CTAs per cluster, or the
 cluster path has to stream its weights the way Mega's does -- and it is where any further attention work
 belongs.
+
+### 13.aq The 657 us is nine layers, not the layer-to-layer handoff
+
+The residual between a measured step and the sum of its per-layer kernels had been booked as a
+boundary / inter-launch cost, and cross-layer PDL was the candidate fix. Two measurements put it
+somewhere else: a layer-count sweep that is free of profiler overhead, and a node-level nsys trace of
+the two-launch plan. The handoff is already free; the residual is nine specific layers plus the
+harness's own kernels.
+
+#### 13.aq.1 The layer-count sweep: the cost is linear in layers and has no fixed term
+
+`LAYERS` 10 / 20 / 40 with `SIGOFF=1`, `SPANS=1`, `REPS=3`, three separate 40-layer-shape runs:
+
+| layers | median step | min |
+|---|---|---|
+| 10 | 1033.4 us | 972.4 us |
+| 20 | 1980.8 us | 1927.1 us |
+| 40 | 4085.4 us | 4034.8 us |
+
+Least squares through the medians gives **102.2 us per layer and an intercept of -19 us**. The
+intercept is zero inside the noise, so there is no per-step fixed cost to remove: whatever the 657 us
+is, it is charged once per layer and lives inside the layer.
+
+`SIGOFF` also has a measured value of its own. `run_e2e40.sh:43` shipped
+`export DSV41_E2E_SIG=1`, and that switch reduces **every** buffer to a Python int after every step
+(`e2e_decode.py:1913, 1948, 1953`: `int(v.view(torch.int32).to(torch.int64).sum())`). Turning it off
+costs 25 us:
+
+| `DSV41_E2E_SIG` | median step |
+|---|---|
+| 1 (shipped) | 4113.3 - 4139.5 us (13.am.10) |
+| 0 | 4105.6 us (min 4062.9) |
+
+so the fingerprints are diagnostic scaffolding, not model work. It is now `SIGOFF=1`-selectable rather
+than unconditional.
+
+#### 13.aq.2 The launches are back to back: 0.39 us of drag
+
+Node-level nsys of the profiled step (`--cuda-graph-trace=node`, capture range limited to the timed
+replays): 640 `layer_kernel` instances over 8 replays is 80 nodes per step, 40 layers x 2 launches.
+Ordering the 80 nodes by their structural position and taking start-to-start deltas:
+
+```
+consecutive start delta    mean 48.20 us
+mean node duration         mean 47.82 us
+drag per launch            0.39 us
+```
+
+The launches do not leave the device idle. Cross-layer PDL is already in the shipped path:
+`DSV41_GRAPH_PDL` defaults to 1 (`run_e2e40.sh:27`, `GPDL:-1`), and with `MEGA_PROJECTION_SLOTS=0`
+the eligibility test at `e2e_decode.py:1799` falls through to `a in mine and b in mine`, which
+converts every megakernel-to-megakernel edge -- including layer N's MoE into layer N+1's attention.
+The slot-based variant is not reachable in this plan and is not needed:
+
+```
+DSV41_MEGA_XLAYER_PDL=1 PROJ=0 ->
+  Mega cross-layer PDL requires projection slots and DSV41_GRAPH_PDL=1
+```
+
+(`e2e_decode.py:1682`). The five-launch plan is not a substitute: `PROJ=1 XL=1` measures 0.9435-0.9443
+of it at best and 13.am.10 already retired it.
+
+#### 13.aq.3 Nine layers carry 387 us of the step
+
+Per-node means, 8 replays, two-launch plan. Thirty-one layers are steady; nine are not:
+
+| layer | attention | MoE |
+|---|---|---|
+| 2 | 91.17 us | 35.38 us |
+| 8 | 89.16 us | 35.65 us |
+| 14 | 90.50 us | 35.47 us |
+| 20 | 106.00 us | 35.81 us |
+| 24 | 95.58 us | 35.44 us |
+| 28 | 94.54 us | 35.64 us |
+| 32 | 94.73 us | 36.03 us |
+| 36 | 94.53 us | 35.55 us |
+| 39 | 49.99 us | 69.82 us |
+| **steady, 31 layers** | **49.83 us** | **36.12 us** |
+
+The excess over the steady row is **387.3 us per step**, and it is deterministic: every one of the 8
+replays pays it. It is also not the tile plan -- `run.log` prints an identical `plan: grids` line for
+these layers and for their neighbours, including `sparse_attn#27: [1, 1, 2]` and the 400 projection
+tiles. The layers do build different binaries (`static_cache_hop_a/<hash>.so` alternates between at
+least `c52832`, `8f4451`, `c03bd316`, `0d0ee31a`), so the work inside the attention node is not the
+same across the step even though its grid is.
+
+Layer 39's MoE is separate: it is the epilogue, so its 69.82 us is the tail being waited on rather
+than a scheduling artefact.
+
+#### 13.aq.4 What is left of the step is outside the megakernels
+
+Totals for one replay of the profiled step (4342.2 us under `nsys`, which costs about 6 % of step
+time against the 4085.4 us clean measurement):
+
+| component | per step |
+|---|---|
+| `layer_kernel` (80 launches, incl. the 387 us of 13.aq.3) | 3825 us |
+| torch kernels in the same window | 377 us |
+| device idle / host sync | ~140 us |
+
+The torch kernels are the harness's own: `unrolled_elementwise_kernel<direct_copy>` at 248 us/step and
+`reduce_kernel<512,1>` at 95 us/step. They sit outside the CUDA graph (`graphId` is 80 for the
+megakernels, so the graph holds all 80 launches and none of these), which is why they do not fold into
+the launch chain.
+
+#### 13.aq.5 Correction to the boundary figure, and where 2 ms now stands
+
+The earlier "684 us boundary" reading came from differencing the step against a sum of per-launch
+**medians** (50.6 + 35.6 = 86.2 us/layer). Medians understate a right-skewed distribution: the sum of
+the actual durations is 3825 us/step, not 40 x 86.2 = 3448 us. The 657 us decomposes as
+
+```
+9 anomalous layers (13.aq.3)        387 us
+torch harness kernels (13.aq.4)     377 us
+launch drag, 79 gaps x 0.39 us       31 us   <- not 260 us
+```
+
+which accounts for 795 us of the profiled step against 3825 + 377 + 140 = 4342. Against the steady
+31-layer row there is nothing between the kernels to recover: the only inter-launch cost in the plan
+is 0.39 us.
+
+For the 2 ms target this changes what is left to do. Of the 4085 us step, ~3598 us is megakernel
+execution (de-inflated from 3825) and ~80.8 us/layer of that is steady state. Nine layers and the
+harness are ~720 us of the difference; the remaining ~1.3 ms is the steady 80.8 us/layer itself, which
+13.ao already places at 196 GB/s against a 3.57 TB/s proven rate on the MoE half. The 387 us in
+13.aq.3 is the cheapest of the three to take, because it is structural and identical every replay.
