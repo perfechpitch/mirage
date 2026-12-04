@@ -11777,3 +11777,28 @@ single 9-tile W13 entry, split the *W13* entry -- three entries of three tiles w
 `nentries` past `ncta`, putting the idle SMs on the expensive kind instead of leaving them empty. That is a change to
 `n13`'s accounting in `run_dynamic` and to `entry_of`'s `idx / MT13` decode, and the tile set and per-slot order are
 untouched, so it is bit-identical by construction (as `FINE` and `COARSE` were).
+
+#### 13.ar.42 The queue-granularity dimension is closed from both ends: one entry per CTA (so nothing to
+rebalance), and splitting those entries is a 587 us regression
+
+13.ar.41 ended by proposing to split the W13 entry into three, on the reading that a W13 entry covers `MT13 = 9`
+tiles. That reading is wrong and is corrected here: `MT13 = I_/64` is the number of tiles **per expert**, `e.b =
+idx % MT13` selects one of them, and `n13 = n_live * MT13 = 27` is 3 experts x 9 single-tile entries. A W13 entry
+already is one tile, and so is a fine W2 entry, so there is no coarse entry to split.
+
+That closes the dimension, because the two numbers together are decisive: `nentries=107`, `ncta=148`, and one entry
+per working CTA means the critical path is **a single tile on an SM of its own**. No redistribution of entries can
+shorten it -- an idle SM has nothing to steal, and a working SM cannot give away its only unit. The `mma` spread
+(one-tile W13 against a two-tile W2 claim) is a difference in what one tile costs, not in how many a CTA holds.
+
+The other end is equally closed, by measurement. `STATIC_SWIGLU_FINE=1` does exactly the split this would want if it
+were available -- every W2 entry becomes one tile, `nentries` 107 -> **147**, still one entry per CTA -- and it costs
+**587 us**: `runs/e2e40_fine.yDIBea`, 40 layers, 20 reps, median **3793.7 us** (min 2885.7, p10 2908.1, p90 3812.4)
+against the 3206.7 us default (p10 2859). The fast branch is unmoved (2885.7 against ~2845) and the slow branch goes
+from 3580 to 3812, which is the 40 extra entries paying the barrier round trip per claim that 13.ar.38's `COARSE`
+note already recorded ("2-tile entries beat 1-tile by 40 us, so one claim's barrier round trip is expensive"). Its
+logits are bit-identical (`57d70989706dc2ea...`), so this is purely the dispatch, not the arithmetic.
+
+So 107 is a balance point, not an oversight: coarser entries lose the critical path, finer ones lose the handshake.
+Together with 13.ar.41 this rules out the work-queue family -- atomic claiming, cost-aware assignment, and any
+rescaling of the entry unit -- because the quantity it would redistribute is already at its floor of one.
