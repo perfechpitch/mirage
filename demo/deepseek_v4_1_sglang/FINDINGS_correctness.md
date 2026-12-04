@@ -11892,3 +11892,41 @@ to the single launch at its head.
 That also explains why the phase looks inverted between the two kinds of kernel. The retirement spreads alternate
 along the chain within one replay as well (slow: a0 13.1, m0 30.4, a1 11.7, m1 21.6), so "attention is staggered in
 fast replays" (13.ar.37) is a consequence of where `attn0` started the oscillation, not a property of attention.
+
+#### 13.ar.45 Neither the parity, nor L2 residency, nor the SM clock, nor the prologue: the alternating
+quantity is not any one GPU's initial state
+
+13.ar.44 localised the 2-cycle to inside `attn0` and showed it then propagates by `land(i) = ret(i-1)`. That leaves
+the state that `attn0` reads. Three candidates were eliminated by measurement, each on a full 40-layer probe run with
+bit-identical logits.
+
+**The double-buffer parity.** `zero_gen_sm(stream, value)` sets the per-SM launch number so the next launch reads
+`value + 1`, and 13.ar.21 recorded the even side as ~760 us faster a replay, so parity was the first suspect. Pinning
+it to either side leaves the alternation exactly as it was: `DSV41_E2E_PIN_EACH=2` gives 2846 / 3561 / 2864 / 3555 /
+2866 / 3568 (`runs/e2e40_pin2.nohDqe`) and `=1` gives 2866 / 3573 / 2866 / 3568 / 2867 / 3593
+(`runs/e2e40_pin1.*`). `dbuf_par` is not the alternating quantity.
+
+**L2 residency.** The earlier reading of this was taken on the extra-replay probe, which the `--flush-l2-mb`
+implementation never touched: the flush sat only inside the timed loop, so every probe replay was warm. With the
+flush moved into the probe loop as well (1 GB zeroed before each replay's event, so each replay starts with a cold
+L2), the alternation is unchanged again: 2854 / 3591 / 2850 / 3603 / 2866 / 3599 (`runs/e2e40_sp52.*`), with the same
+`a0` retirement split (29.2-29.7 against 12.3-12.6).
+
+**The SM clock.** `nvidia-smi -lgc 2032,2032` on all eight GPUs (confirmed applied, and reset afterwards) leaves it in
+place: 2896 / 3625 / 2897 / 3645 / 2908 (`runs/e2e40_lgc.*`). Every read of clocks was taken from NVML sampling, so
+this is the first test that removes DVFS as a variable rather than observing it, and it has no effect.
+
+**The prologue, measured correctly.** The `START -> first task` duration had to be recomputed: only SMs that run a
+task write `STAMP_TASK0`, so including the zeros made the spread enormous and the mean meaningless (13.ar.44's
+garbage means were this). Restricting to SMs that did write it shows attention's is exactly **0.0 us** -- `STAMP_START`
+is taken after the cross-rank barrier, so the barrier is not inside any stamp -- while MoE's alternates 24.8 / 13.1 us,
+which is `wait_xq`, its wait on attention's counters. And the whole stamp model (span sum minus overlap) reproduces
+the measured wall to within 27 us over all 80 launches, 0.34 us a launch, so no launch's pre-`STAMP_START` time is
+large enough to matter.
+
+None of the three explains it, and the reason they all fail together is the useful conclusion: the 2-cycle is not a
+state that a GPU carries into a replay. It survives a full device synchronise, a cold L2, a locked clock, and a pinned
+launch number, so it cannot be any per-GPU per-replay state at all. What can oscillate under those constraints is the
+*coupling* -- eight ranks tied by the start barrier and the PDL dependency, which is where a convoy settles into a
+2-phase limit cycle on its own. That is the hypothesis the next measurement has to test directly, by comparing the
+eight ranks' replay times within one replay rather than only rank 0's.

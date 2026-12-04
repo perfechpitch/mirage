@@ -2201,6 +2201,12 @@ def step():
                 if _pin_each:
                     attn[0].sk.zero_gen_sm(torch.cuda.current_stream().cuda_stream, _pin_each - 1)
                     torch.cuda.synchronize(dev)
+                # (13.ar.46) --flush-l2-mb only flushed inside the timed loop, so the extra-replay probe this
+                # section reads was always measured with a warm L2: every "L2 residency does not explain it" reading
+                # taken here was taken without the flush. Flush here too, before the replay's event, so a replay that
+                # starts cold can be compared with one that starts warm.
+                if a.flush_l2_mb > 0:
+                    torch.empty(a.flush_l2_mb << 20, dtype=torch.uint8, device=dev).zero_()
                 _pe0, _pe1 = torch.cuda.Event(True), torch.cuda.Event(True)
                 _pe0.record()
                 for k in range(len(_G)):
@@ -2240,7 +2246,7 @@ def step():
                         # (13.ar.30) the gap in front of each launch: previous end -> this entry, from the absolute
                         # stamps. A boundary with the Engram torch chain between the two megakernels (EG_LAYERS: the
                         # chain sits after moe[L-1] and before attn[L]) shows it as a gap, a plain boundary does not.
-                        _abs, _ret, _str, _ends_by = [], [], [], {}
+                        _abs, _ret, _str, _ends_by, _pro = [], [], [], {}, []
                         for _nm2, _sk2 in _launches:
                             _ld = _sk2.layout()
                             _st = _H2(_sk2)._array(0, "stamps", _np2.int64).reshape(_ld["num_sms"], _ld["num_stamps"])
@@ -2255,6 +2261,18 @@ def step():
                             if _nm2 in ("a0", "m0"):
                                 _ends_by[_nm2] = _st[:, _ld["stamp_end"]].astype(_np2.int64)
                             _str.append((int(_st[:, _ld["stamp_start"]].max()) - int(_st[:, _ld["stamp_start"]].min())) / 1e3)
+                            # (13.ar.45) TASK0 is the first task after the reset loop and the cross-rank start_barrier,
+                            # so (TASK0 - START) is this launch's prologue including that barrier, per SM. Its spread
+                            # says whether the branch's difference is a wait in front of the work.
+                            # (13.ar.45) only SMs that actually ran a task write TASK0 (a CTA with no entry returns
+                            # before the stamp), so both the spread and the mean are taken over the non-zero ones:
+                            # including the zeros made max - min enormous and the mean meaningless.
+                            _t0 = _st[:, _ld["stamp_task0"]].astype(_np2.int64)
+                            _s0 = _st[:, _ld["stamp_start"]].astype(_np2.int64)
+                            _m = _t0 > 0
+                            _dly = (_t0[_m] - _s0[_m]) / 1e3 if _m.any() else _np2.zeros(1)
+                            _pro.append(((int(_dly.max()) - float(_dly.min())) if len(_dly) > 1 else 0.0,
+                                         float(_dly.mean()), float(_dly.max()), float(_dly.min())))
                         # (13.ar.43) A boundary gap only means anything between launches that actually ran next to
                         # each other, so order by the absolute entry stamp rather than by the node's position in the
                         # list (which is 40 attention nodes then 40 MoE nodes, so a1 - a0 spans a whole m0 and the
@@ -2288,6 +2306,13 @@ def step():
                         log("    head " + " ".join(
                             f"{_names2[_i]}:land={_ss[_i]:.1f}/ret={_rr[_i]:.1f}"
                             for _i in range(min(4, len(_names2)))))
+                        _pp = [_pro[_i] for _i in _ord]
+                        log(f"    prologue (START->first task, per SM): spread p50 {_rq([_x[0] for _x in _pp], .5):.1f}"
+                            f" mean p50 {_rq([_x[1] for _x in _pp], .5):.1f}"
+                            f" max p50 {_rq([_x[2] for _x in _pp], .5):.1f} us")
+                        log("    prologue a0/m0/a1/m1: " + " ".join(
+                            f"{_names2[_i]}:spr={_pp[_i][0]:.1f}/mean={_pp[_i][1]:.1f}/max={_pp[_i][2]:.1f}"
+                            for _i in range(min(4, len(_pp)))))
                         for _hn in ("a0", "m0"):
                             _ev = _ends_by.get(_hn)
                             if _ev is None:
@@ -2316,6 +2341,10 @@ def step():
                                 torch.cuda.synchronize()
                                 _e.append(_p.elapsed_time(_q) * 1e3)
                             log(f"    eg-divide L{_L}: fused kernel alone {min(_e):.2f} us (of 3)")
+                # (13.ar.47) every rank's own replay time, because the 8 ranks are tied together by the start barrier:
+                # if they alternate in opposite phase, the 2-cycle is a convoy on that barrier rather than a state on
+                # any one GPU, which is why pinning the per-GPU state (gen parity, L2, clocks) left it in place.
+                print(f"[rk] {RANK} {_r + 1} {_pe0.elapsed_time(_pe1) * 1e3:.1f}", flush=True)
                 _ga = None
                 if RANK == 0 and _gen0 is not None:
                     _ga = attn[0].sk.read_gen()
