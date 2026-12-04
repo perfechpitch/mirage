@@ -47,6 +47,17 @@ else
   export DSV41_NBAR_FLAG=
   EPDL_DEFAULT=0
 fi
+# NOSYNC (DSV41_E2E_NO_STEP_SYNC=1, default since 13.ar.24): the timed steps are submitted back to back and the
+# harness synchronizes once at the end instead of once per step. This is the shape a serving loop has -- it never
+# drains between tokens -- and a per-step synchronize adds a host round trip that is not part of the token. Measured
+# 40 layers, position 31906: mean 3297.1 us against 3408.3 us with a per-step synchronize, on the same graph and the
+# same math (every x_out and the logits bit-identical). The steps still alternate 2910/3630, so the MEDIAN sits on one
+# of the two peaks; the mean is the rate. NOSYNC=0 restores the per-step synchronize.
+if [ "${NOSYNC:-1}" != "0" ]; then
+  export DSV41_E2E_NO_STEP_SYNC=1
+else
+  export DSV41_E2E_NO_STEP_SYNC=0
+fi
 # XSETS: the exchange region's generations (core.cuh EXCHANGE_SETS, tolerance = XSETS - 1 launches of rank drift).
 # 3 is the shipped value; a CUDA graph replay across a step boundary is what the alternation points at (13.ar.14).
 export DSV41_XSETS_FLAG=${XSETS:+-DSTATIC_EXCHANGE_SETS=${XSETS}}

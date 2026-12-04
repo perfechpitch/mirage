@@ -2155,13 +2155,53 @@ def step():
             if RANK == 0 and _gen0 is not None:
                 _gr = attn[0].sk.read_gen()
                 log(f"  gen after replay: {_gr} (delta {_gr - _gen0})")
+            # (13.ar.26) DSV41_E2E_PIN_EACH: re-pin the launch number before every replay, so dbuf_par (and egen)
+            # is the SAME on every replay. The only difference between two back-to-back replays is which set of the
+            # double buffer they use; with the parity held constant that difference is gone. Timing only: a set that
+            # is never re-reset does not carry the right accumulators, so correctness is expected to fail here.
+            _pin_each = int(os.environ.get("DSV41_E2E_PIN_EACH", "0"))
             for _r in range(int(os.environ.get("DSV41_E2E_EXTRA_REPLAYS", "0"))):
+                if _pin_each:
+                    attn[0].sk.zero_gen_sm(torch.cuda.current_stream().cuda_stream, _pin_each - 1)
+                    torch.cuda.synchronize(dev)
                 _pe0, _pe1 = torch.cuda.Event(True), torch.cuda.Event(True)
                 _pe0.record()
                 for k in range(len(_G)):
                     _G[k].replay()
                 _pe1.record()
                 torch.cuda.synchronize(dev)
+                # (13.ar.25) DSV41_E2E_REPLAY_SPAN: split each replay into its prologue and its task phase, using the
+                # stamps the kernel already writes (STAMP_START at the SM's first instruction, g.start_barrier after
+                # the reset loop and the cross-rank barrier, STAMP_END at the last task). Layer 0 is the first launch
+                # of the replay, so it carries the alternation. entry->barrier is the prologue, barrier->end the work.
+                _sp = int(os.environ.get("DSV41_E2E_REPLAY_SPAN", "0"))
+                if RANK == 0 and _sp:
+                    # (13.ar.27) _sp == 1: layer 0 only (prologue vs task phase). _sp == 2: every launch, as one
+                    # compact row of (name, entry->end) so a fast replay and a slow replay can be diffed layer by
+                    # layer. The span is entry->end on GPU 0: both stamps are globaltimer on that one GPU, so no
+                    # cross-rank basis is needed.
+                    import numpy as _np2
+                    from mirage.mpk.static_harness import Harness as _H2
+                    _launches = ([(f"a{i}", attn[i].sk) for i in range(a.layers)] +
+                                 [(f"m{i}", moe[i].sk) for i in range(a.layers)])
+                    if _sp == 1:
+                        _launches = _launches[:1]
+                    _parts = []
+                    _tot = 0.0
+                    for _nm2, _sk2 in _launches:
+                        _ld = _sk2.layout()
+                        _st = _H2(_sk2)._array(0, "stamps", _np2.int64).reshape(_ld["num_sms"], _ld["num_stamps"])
+                        _e = int(_st[:, _ld["stamp_start"]].min())
+                        _b = int(_H2(_sk2)._array(0, "start_barrier", _np2.int64)[0])
+                        _x = int(_st[:, _ld["stamp_end"]].max())
+                        _parts.append((_nm2, (_x - _e) / 1e3, (_b - _e) / 1e3))
+                        _tot += (_x - _e) / 1e3
+                    if _sp == 1:
+                        _nm2, _ee, _eb = _parts[0]
+                        log(f"    span entry->bar {_eb:.1f} us  bar->end {_ee - _eb:.1f} us  entry->end {_ee:.1f} us")
+                    else:
+                        log(f"    span sum {_tot:.1f} us  " +
+                            " ".join(f"{_n2}={_ee:.0f}" for _n2, _ee, _ in _parts))
                 _ga = None
                 if RANK == 0 and _gen0 is not None:
                     _ga = attn[0].sk.read_gen()
@@ -2174,7 +2214,8 @@ def step():
                         _msg += f" (gen {_ga}, parity {_ga & 1})"
                         _gen0 = _ga
                     if _first is not None:
-                        _msg = f"  step replay: {_first:.1f} us (gen {_gr}, parity {_gr & 1})" + _msg
+                        _gt = "" if _gr is None else f" (gen {_gr}, parity {_gr & 1})"
+                        _msg = f"  step replay: {_first:.1f} us" + _gt + _msg
                     log(_msg)
         return
     _SX, _SR = _seg_entry(0)
@@ -3001,6 +3042,7 @@ if a.dump:
 dist.barrier()
 start, end = torch.cuda.Event(True), torch.cuda.Event(True)
 evs = []
+_evs_all = []   # (13.ar.24) the per-step event pairs when the loop does not synchronize between steps
 # DSV41_E2E_NSYS=1: bracket the timed reps for nsys --capture-range=cudaProfilerApi
 # (build/warmup stay out of the capture).
 _NSYS = os.environ.get("DSV41_E2E_NSYS", "0") != "0"
@@ -3042,16 +3084,35 @@ if _NCU_RANGE:
     dist.barrier()
     torch.cuda.nvtx.range_push("e2e_timed")
     log("ncu: nvtx range_push e2e_timed")
+# (13.ar.24) DSV41_E2E_NO_STEP_SYNC: submit the timed steps back to back, each with its own event pair, and
+# synchronize once at the end instead of once per step. A serving loop does exactly this -- it never drains between
+# tokens -- and the per-step synchronize the harness was doing is what the slow side of the alternation was measured
+# after (13.ar.22: a replay that follows another replay costs 2873-2934, one that follows a drain costs 3750-3798).
+# The events give the same per-step numbers; the device is simply never idle inside the loop.
+_NO_STEP_SYNC = os.environ.get("DSV41_E2E_NO_STEP_SYNC", "0") != "0"
 for _ in range(a.reps):
     if a.flush_l2_mb > 0:
         torch.empty(a.flush_l2_mb << 20, dtype=torch.uint8, device=dev).zero_()
-    torch.cuda.synchronize()
+    if not _NO_STEP_SYNC:
+        torch.cuda.synchronize()
     if HOSTT:
         _HW.clear()
+    # (13.ar.23) DSV41_E2E_SPACER=<cycles>: one trivial kernel on the step's stream just before the timed region.
+    # The alternation flips once per graph launch (13.ar.21) and the step's replay is always the same side of it, so
+    # the question here is what a kernel that is NOT a graph launch does to that phase: if the replay after it is fast
+    # every step, the flip is cheap to absorb outside the timed region; if nothing moves, it is keyed to the graph
+    # launch itself and no kernel inserted before it can help.
+    if os.environ.get("DSV41_E2E_SPACER", "0") != "0":
+        torch.cuda._sleep(int(os.environ.get("DSV41_E2E_SPACER", "0")))
+    if _NO_STEP_SYNC:
+        start, end = torch.cuda.Event(True), torch.cuda.Event(True)
     start.record()
     step()
     end.record()
-    torch.cuda.synchronize()
+    if _NO_STEP_SYNC:
+        _evs_all.append((start, end))
+    else:
+        torch.cuda.synchronize()
     # (FINDINGS 12.59.16) DIAGNOSIS: a cross-rank step barrier. torch.cuda.synchronize() above is per-rank, so the
     # step boundary is only a local one: this rank can finish step n, sync, and enter step n+1 while a peer is still
     # polling in step n -- and the ring re-arms every fragment it consumed at the end of a step, so the generation
@@ -3064,7 +3125,8 @@ for _ in range(a.reps):
     _sig()
     if os.environ.get("DSV41_E2E_KVGEN", "0") == "2":   # per step: exactly one generation per step, under the same sync
         _kv_census(f"step {_ + 1}")
-    evs.append(start.elapsed_time(end) * 1e3)
+    if not _NO_STEP_SYNC:
+        evs.append(start.elapsed_time(end) * 1e3)
     # (13.ar.22) DSV41_E2E_CLOCKS: the SM and memory clock and the power draw right after the step, next to its time.
     # The slow steps run every kernel ~25% slower (13.ar.18), with the host-side gap unchanged, and the penalty scales
     # with the layer count (175 us at 10, 730 at 40) -- the signature of a throughput difference and not of a stall,
@@ -3080,7 +3142,7 @@ for _ in range(a.reps):
         _mem = _nv.nvmlDeviceGetClockInfo(_h, _nv.NVML_CLOCK_MEM)
         _pw = _nv.nvmlDeviceGetPowerUsage(_h) / 1000.0
         log(f"  clk {_ + 1}: sm {_sm} mem {_mem} pwr {_pw:.0f} W  step {evs[-1]:.1f} us")
-    if os.environ.get("DSV41_E2E_STEPS", "0") != "0" and RANK == 0:
+    if os.environ.get("DSV41_E2E_STEPS", "0") != "0" and RANK == 0 and not _NO_STEP_SYNC:
         log(f"  step {_ + 1}: {evs[-1]:.1f} us")
     if os.environ.get("DSV41_E2E_STEP_SPANS", "0") != "0" and RANK == 0 and not FUSE:
         from mirage.mpk.static_harness import Harness as _H
@@ -3155,6 +3217,27 @@ if HOP_PROF and _HOP_SPANS:
             _tot = sum(_v)
             log(f"  hopprof {_n}: median {_v[len(_v) // 2]:.2f} us  n {len(_v)}  total {_tot / 1e3:.2f} ms "
                 f"({_tot / _steps:.1f} us a step, {100 * _tot / (sum(sum(x) for x in _per.values())):.0f}% of the hop)")
+# (13.ar.28) DSV41_E2E_POST_HASH: a fingerprint of the logits AFTER the timed loop, which is the only place a
+# host-side write racing an in-flight replay could show up. The loop's one host write is STEP_GEN.add_(1) (the kv's
+# generation index); with no per-step synchronize it lands while the previous replay may still be reading that word.
+# Equal hashes between NOSYNC=0 and NOSYNC=1 over the same reps is what makes the no-sync measurement a measurement
+# rather than a different computation.
+if os.environ.get("DSV41_E2E_POST_HASH", "0") != "0":
+    torch.cuda.synchronize()
+    import hashlib as _hl
+    _lf = moe[-1].w["logits"].detach().float().cpu()
+    _h = _hl.sha256(_lf.numpy().tobytes()).hexdigest()[:16]
+    _am = int(_lf.argmax(dim=-1)[0])
+    if RANK == 0:
+        log(f"  post-loop logits: sha256 {_h} argmax {_am} sum {float(_lf.sum()):+.6f} "
+            f"absmax {float(_lf.abs().max()):.6f}")
+if _NO_STEP_SYNC:
+    # (13.ar.24) the loop never drained, so the per-step times come from its event pairs now
+    torch.cuda.synchronize()
+    evs = [s0.elapsed_time(e0) * 1e3 for s0, e0 in _evs_all]
+    if RANK == 0 and os.environ.get("DSV41_E2E_STEPS", "0") != "0":
+        for _i, _v in enumerate(evs):
+            log(f"  step {_i + 1}: {_v:.1f} us")
 evs.sort()
 med = evs[len(evs) // 2]
 if _prof is not None:

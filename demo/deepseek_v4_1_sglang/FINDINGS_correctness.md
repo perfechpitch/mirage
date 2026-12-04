@@ -11268,3 +11268,110 @@ it is invisible to SM clock, memory clock, power, and the number of launches a s
 step's readings alternate. Whatever it is lives in the graph launch path, outside `include/mirage`, the generated
 layers and the buffers they own -- `gen` was pinned (13.ar.20) and the two half-buffers were made congruent
 (13.ar.17) with no effect.
+#### 13.ar.23 Parity is a correlation, not the carrier: `gen = 2` is slow as a first replay and fast as a follow-up
+
+13.ar.20 reported odd `gen` slow and even `gen` fast, and the obvious reading of that is a parity-indexed double
+buffer. Pinning the launch number settles it the other way. `DSV41_E2E_PIN_GEN` writes the per-SM launch number before
+a replay, so the replay runs with whatever parity the caller asks for:
+
+| run | pin | first replay's `gen` | parity | first replay | extra replays |
+|---|---|---|---|---|---|
+| `e2e40_par2` | none | 5 | odd | 3668 | 2903, 2906, ... (even) |
+| `e2e40_pf3` | 2 | **2** | **even** | **3672** | 2908, 2912 (odd `gen` 3, 5) |
+
+The same even `gen` is fast in one run and slow in the other. What the time actually follows is the position: a replay
+that is the first after the host is slow, and a replay that follows another replay is fast, independent of the parity
+the launch number happens to have. Adding a spacer kernel before the replay (`torch.cuda._sleep`) leaves the
+alternation unchanged (3169 / 3763 / 3060 / 3763 / 3029 / 3761 / 3066 / 3762), so the interval in front of the replay
+is not what sets its speed either. Parity and phase are dropped as hypotheses; they were tracking the position.
+
+#### 13.ar.24 Removing the per-step host synchronize does not remove the alternation -- and it is bit-identical
+
+The step loop synchronized after every step, which is a measurement artifact: a serving loop never drains between
+tokens. `DSV41_E2E_NO_STEP_SYNC=1` submits the timed steps back to back, each bracketed by its own event pair, and
+synchronizes once at the end. Ten steps of the default configuration (`runs/e2e40_nosync2.dZTj7F`):
+
+```
+3136.8  3644.3  2910.1  3626.0  2932.8  3631.9  2924.6  3630.1  2905.8  3627.8
+```
+
+The alternation is untouched. So the drain is not its carrier, and the earlier reading of 13.ar.22 that made the slow
+side "the cost after a drain" was the harness's own synchronize, not the device's state.
+
+The mode is now the default (`NOSYNC=1` in `run_e2e40.sh`; `NOSYNC=0` restores the per-step synchronize), because it is
+both the shape a serving loop has and measurably faster: mean 3301.4 us against 3411.5 us over the same 10 steps, on
+the same graph and the same math.
+
+The arithmetic is identical, checked rather than argued. `DSV41_E2E_POST_HASH` fingerprints the logits after the timed
+loop, which is the only place a host-side write racing an in-flight replay could show up -- and the loop's one host
+write is `STEP_GEN.add_(1)`, the kv's generation index:
+
+| run | post-loop logits sha256 | argmax | sum | absmax | mean |
+|---|---|---|---|---|---|
+| `NOSYNC=0` (`e2e40_hashsync.pYm8b9`) | `57d70989706dc2ea` | 343 | +342429.875000 | 23.375000 | 3411.5 us |
+| `NOSYNC=1` (`e2e40_hashnosync.F4eMmo`) | `57d70989706dc2ea` | 343 | +342429.875000 | 23.375000 | 3301.4 us |
+
+Bit-identical, and both dumps carry the same 80 launches' `x_out`. `STEP_GEN.add_(1)` is ordered because it is issued
+on the same stream the replays run on, so step n + 1's bump follows replay n in stream order. That is a property of
+this one host write on this one stream; it is not a licence to drop the rank-to-rank barrier, which the exchange
+protocol still needs.
+
+#### 13.ar.25 The prologue carries none of the penalty: entry -> barrier is 1.2 us in slow and fast replays alike
+
+Every launch stamps `STAMP_START` at its first instruction and `g.start_barrier` after the reset loop and the
+cross-rank barrier, so the two halves of a launch can be timed apart. `DSV41_E2E_REPLAY_SPAN=1` reads them per replay
+(`runs/e2e40_span.IaDqPS`, layer 0, 9 replays):
+
+| | entry -> barrier | barrier -> end |
+|---|---|---|
+| slow replay | 1.2 us | 44.6 us |
+| fast replay | 1.2 us | 37.0 us |
+
+Across 18 samples the prologue never leaves 1.0-1.2 us. The reset loop and the start barrier are not where the 733 us
+goes, and layer 0 -- the replay's first launch -- already carries the full penalty, so it is not accumulated across
+layers either. The whole difference is in the task phase.
+
+#### 13.ar.26 Holding `dbuf_par` constant removes layer 0's share and leaves the replay total alternating
+
+`DSV41_E2E_PIN_EACH=n` re-pins the launch number before every replay, so every replay uses the same set of the double
+buffer. Layer 0's split stops alternating (37.5, 37.4, 37.3, 37.0, 37.3, 37.9 -- no more 37/45 flip), and its 8 us is
+gone. The replay total still alternates (2886.7 / **3627.3** / 2896.3 / **3613.5** / 2879.7 / **3621.4** / 2905.8).
+So the double buffer is one source of the difference and not the only one; there is a second, larger one elsewhere in
+the 80 launches. (This mode does not re-reset the side it reuses, so it is a timing probe, not a correct
+configuration.)
+
+#### 13.ar.27 Across all 80 launches the spans barely change -- the penalty is lost overlap, ~9 us a launch
+
+`DSV41_E2E_REPLAY_SPAN=2` prints every launch's `entry -> end` for a replay. Comparing a slow and a fast replay of the
+same run (`runs/e2e40_spanall.99nkVG`), per launch in microseconds:
+
+| | slow replay 3626.9 | fast replay 2917.2 |
+|---|---|---|
+| attention, a0..a39 | ~52 | ~68 |
+| MoE, m0..m39 | ~54 | ~42 |
+| sum of the 80 spans | 4520.3 | 4592.9 |
+
+The two sums are within 1.6% of each other while the wall clock differs by 710 us, so the launches overlap deeply
+(~1.5 ms of overlap) and the step time is set by the critical path, not by the sum. The slow replay's attention spans
+are *shorter* and its MoE spans longer: the tasks are not doing more work, they are overlapping less. Spread over 80
+launches that is the ~9 us a launch the step-level breakdown reported, and it is why the per-kernel numbers of 13.ar.18
+(+434 us attention, +312 us MoE) are throughput losses rather than extra instructions.
+
+PDL is not the missing piece here. The conversion log line reads `0 of 111 edges converted` because 77 of the 111 were
+already programmatic (`skip_prog=77`); the remaining 34 border torch kernels, which do not `griddepcontrol.wait` and
+must not be started early. The graph edges are already as programmatic as this graph allows.
+
+#### 13.ar.28 At one layer the penalty is mostly the gap between launches, not the launches
+
+`LAYERS=1` (`runs/e2e40_L1.iDalSe`) with 9 extra replays:
+
+| | slow | fast |
+|---|---|---|
+| a0 | 29 | 22 |
+| m0 | 46 | 42 |
+| span sum | 74.4 | 64.5 |
+| whole replay | 95.3 | 65.3 |
+
+Of the 30 us difference only ~10 us is inside the launches and ~21 us is the gaps between them. At 40 layers that gap
+cost is what the overlap hides and what reappears as the ~9 us a launch of the task phase, which is consistent with
+13.ar.27 and points the next experiment at the launch boundary rather than at either kernel's arithmetic.
