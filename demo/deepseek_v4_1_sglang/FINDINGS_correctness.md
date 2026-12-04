@@ -10857,3 +10857,36 @@ Numerics: the 40-layer dump matches `runs/e2e40_flashmla_fused_bulk_verified.91D
 `DSV41_SA_FLASHMLA_FUSED` now defaults to 1 inside the Mega Graph slots configuration and `0` restores the previous attention path. The 4-layer smoke build with no flag set hit the fused build cache for all 64 layers, and measured 582.1 us median (min 511.5, p90 629.7).
 
 The 22 us producer-to-dequant interval in §13.ar.5 is the target this change addresses; the next lever is the compressed-tile readiness at 37.9-38.4 us on `full_r2` layers, where the index producer, not dequantization, sets the pace.
+
+#### 13.ar.7 Where the 4070.9 us goes, and why 148 attention CTAs do not help
+
+Rank-0 per-task timestamps of the shipped configuration (`runs/tt40_flashmla_dual.FChJ4h/task_times.json`, 40 layers, one replay). A launch's span is its first task's start to its last task's end; its busy sum adds every task's duration.
+
+| launch | CTAs | span, steady layer | busy / CTA | span, index layer |
+|---|---|---|---|---|
+| attention | 120 (cluster 8) | 45.9 us | 42.4 us | 83.3 us |
+| MoE | 148 | 31.2 us | 21.6 us | 31.7 us |
+
+Inter-launch gaps measured the same way average 4.4 us (attention to MoE) and 4.7 us (MoE to next attention). The 80 spans plus the 80 gaps reproduce the 3.87 ms capture.
+
+**The attention launch is throughput-bound inside its 120 CTAs.** Its 5088 us of work exactly fills 120 CTAs x 42.4 us, and the sparse-attention chain that starts at t = 0 ends at 30.5 us with the machine already saturated: the Q-projection tiles run alongside it, and the work that remains after 30.5 us is 1428 us, or 11.9 us over 120 CTAs, which is the 42.2 us tail the projection tiles reach. Removing the cluster-8 requirement raises the budget to 148 CTAs, and that configuration measured **3976.0 us median / 3961.1 min** at 120 CTAs (`runs/e2e40_clip1_148.sMdhiu`) and **3965.9 us median / 3936.8 min** at 148 CTAs (`runs/e2e40_clip1_sms0.pETCxs`) against 4070.9 us, i.e. 95-105 us for the whole step. The arithmetic explains the size: with 148 CTAs only the 1428 us tail compresses (1428/148 = 9.6 us), while the 30.5 us sparse chain is unchanged, so the launch can save at most ~2 us a layer.
+
+`hc_post_combine` defines the end of both launches: it starts at 40.7 us once the last projection tile lands at 42.2 us and takes 5.0 us, so 3.7 us of the attention span is that epilogue. In the MoE launch the epilogue is longer: experts end at 25.1 us, `sum_store` at 26.9 us, `hc_post_combine` at 31.2 us.
+
+**Numerics reject the cluster-1 branch.** Both cluster-1 runs agree with each other and differ from the shipped cluster-8 run: final logits relative L2 against the two-launch baseline goes 0.03926 (cluster 8) to 0.04075 (cluster 1, both CTA budgets), while the pre-FlashMLA baseline was 0.03972. Cluster-1 logits differ from cluster-8 logits by relative RMS 0.01503 with max absolute 0.4375 on a logit of 9.56, and the two runs' `x_out` dumps are identical through layer 35 and differ from layer 36 on. The cluster-1 launch consequently takes hc_post_combine's non-DSM reduction order, which changes the fp32 accumulation order of the mHC post. The cluster-8 configuration stays the default.
+
+**The MoE launch leaves SMs without expert work.** `-DSTATIC_SWIGLU_DEBUG=1` on a two-layer run prints the expert node's queue: `LAT=5120 OT2=40 MT13=9 IRP=640 n_live=3 n13=27 n2=120 nentries=107` (`runs/e2e40_swiglu_dbg.uRIW7x`). Three live slots per EP group give 27 W13 items (9 per expert) and 120 W2 output tiles; the default granularity packs those 120 tiles into 40 two-tile claims plus 40 one-tile claims, so `nentries = 27 + 40 + 40 = 107` for 148 CTAs. Under `MEGA_ROUTE` the entry map is `claims_per_slot = (OT2 + claim - 1) / claim = 20`, so only slots 0-2 of the 80 post-W13 indices are real: **87 entries carry work and 61 CTAs get none**. A task's measured duration includes its wait for the release, so the idle CTAs do not appear as short tasks -- per-task durations average 12.9 us with a 19.2 us maximum, which is the two-tile claim, and the launch's expert phase ends at 25.1 us.
+
+The index layers pay +37 us over a steady layer, and it propagates serially: the scores end at 20.5 us, `indexer_topk`'s select and compaction end at 37.0 us, the compressed splits begin dequantizing at 38.2 us (against 5.3 us on a steady layer), and the projection tiles then finish at 74.9 us because they consume that `o_q`. `indexer_topk` was measured off the chain before the FlashMLA splice (MEGA_ALIGN.md, `12.62.87`); the fused kernel's compressed splits wait on its release, so its 16.1 us of select and compaction is now on the critical path of those eight layers.
+
+#### 13.ar.8 Baseline: the 148-CTA cluster-1 attention launch, 3940.5 us
+
+The attention slot no longer requests a cluster. `run_e2e40.sh` now defaults to `SMS=0` with `DSV41_WOA_CLUSTER=0`, `DSV41_WOB_CLUSTER=0` and `DSV41_ATTN_HCP_CLUSTER=0`, so the attention launch is 148 CTAs of cluster width 1. `SMS=28` and `CLUSTER=1` restore the previous 120-CTA cluster-8 plan.
+
+Bare defaults, no environment overrides, 8xB300 TP8, B=1, position 31906, native KV, 40 layers, one 80-node CUDA Graph, five timed steps: **3940.5 us median / 3928.2 us min, p10 3928.2, p90 4019.7** (`runs/e2e40_baseline148.qKnEyj/run.log`, exit 0). The previous baseline was 4070.9 us median / 4029.2 min, so the promotion is 130.4 us/step. Two earlier runs of the same configuration measured 3976.0 us (`runs/e2e40_clip1_148.sMdhiu`, 120 CTAs before the default changed) and 3965.9 us (`runs/e2e40_clip1_sms0.pETCxs`), so the configuration reproduces within 40 us across three runs.
+
+Numerics: final logits relative RMS 0.04075, scale 1.011806, top-1 343/343 against the SGLang golden step. The cluster-8 FlashMLA path measured 0.03926 and the pre-FlashMLA two-launch baseline 0.03972 on the same comparison, so this arm sits 0.0015 above the best recorded value while keeping the same token. All 40 attention and 40 MoE `x_out` and the logits were finite, and all five replay fingerprints matched. Against the cluster-8 run, `x_out` is identical through layer 35 and first differs at layer 36.
+
+#### 13.ar.9 `STATIC_SWIGLU_FINE=1`: 4233.0 us, 292 us slower
+
+One output tile per W2 queue entry (`n4 = 0`, `t1 = n2`) so no CTA claims a two-tile entry. 40 layers, five timed steps, otherwise the shipped defaults: **4233.0 us median / 4223.8 min** (`runs/e2e40_fine148.ROhTuJ/run.log`, exit 0) against 3940.5 us for the same defaults without the flag. The arm is 292.5 us slower, which reproduces the direction recorded at `STATIC_SWIGLU_FINE` in 12.62.51 (+40 us against that era's 3.664 ms plan): doubling the claim count costs more than the shorter tail saves. The flag stays off.

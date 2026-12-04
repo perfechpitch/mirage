@@ -31,10 +31,13 @@ export DSV41_MEGA_PARITY_WIP=1 DSV41_GRAPH_PDL=${GPDL:-1}
 export DSV41_STATIC_TPB=1 DSV41_E2E_EG_ASYNC=1 STATIC_RING_STAGES_T16=${RING:-6}
 export DSV41_STATIC_FLAGS="-DSTATIC_RING_STAGES_T16=${RING:-6} ${EXTRA:-}"
 export DSV41_E2E_TEARDOWN_S=30 DSV41_HEAD_FP8=0 DSV41_MOE_XQ_Y=1
-# SMS: the SMs left out of the attention-side plan. 28 makes the plan 120 CTAs, the widest a cluster-8 slot fits in
-# the device's 15 resident clusters; 4 makes it 144, because the clustered slots are confined to the same 120 lists
-# (hand_plan's cluster budget) and the extra 24 carry the unclustered Mega attention only.
-export STATIC_FREE_SMS_ATTN=${SMS:-28} STATIC_FREE_SMS_MOE=0
+# SMS: the SMs left out of the attention-side plan. 0 gives the attention launch all 148 CTAs; SMS=28 restores the
+# 120-CTA plan, which a cluster-8 slot needs to stay inside the device's 15 resident clusters.
+# The attention slot no longer needs a cluster: with cluster widths 1 the launch is 148 independent CTAs and the
+# 40-layer step measures 3965.9 us median (FINDINGS 13.ar.7), against 4070.9 us at 120 CTAs and cluster 8.
+# The three cluster widths are separate flags, so CLUSTER=1 restores the cluster-8 arrangement for comparison.
+export STATIC_FREE_SMS_ATTN=${SMS:-0} STATIC_FREE_SMS_MOE=0
+export DSV41_WOA_CLUSTER=${CLUSTER:-0} DSV41_WOB_CLUSTER=${CLUSTER:-0} DSV41_ATTN_HCP_CLUSTER=${CLUSTER:-0}
 export DSV41_MEGA_PV_MODE=${PV:-warp}
 export DSV41_WOA_LEGACY_O_ROUND=${WOA:-1} DSV41_MOE_MEGA_SWIGLU=${SWIGLU:-1}
 # Mega's MoE arithmetic is the default: MEGA_SWIGLU (FP32 routed epilogue, limit clamps, ex2/rcp
