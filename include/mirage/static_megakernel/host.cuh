@@ -345,6 +345,16 @@ static std::vector<std::vector<std::string>>
 // host that sets them later may leave them out: nullptr), exchange buffers;
 // their resets into s.resets
 #ifdef STATIC_NO_START_BARRIER
+// (13.ar.20) the stride from set 0 to set 1 of a two-set buffer: bytes itself unless DSV41_PAR_ALIGN asks for a
+// congruence class (bytes rounded up to that many bytes). A power of two here makes the two halves identical modulo
+// every power-of-two structure the hardware indexes by address, the L2 set a line belongs to included; that is the
+// variable under test, so it is a runtime knob and not a rebuild.
+static size_t par_stride(size_t bytes) {
+  char const *const e = getenv("DSV41_PAR_ALIGN");
+  static size_t const align = (size_t)atoll(e ? e : "0");
+  return align ? (bytes + align - 1) / align * align : bytes;
+}
+
 // g with every two-set buffer and the counters at their second set, from the
 // current g (a rebound buffer has one set)
 static G const &g1_of(GpuState &s) {
@@ -446,12 +456,16 @@ static void build_bufs(GpuState &s,
                   name.c_str());
           exit(1);
         }
-        p = dmalloc<unsigned char>(s, 2 * bytes);
-        MKS_CK(cudaMemset(p, reset, 2 * bytes));
+        // (13.ar.20) DSV41_PAR_ALIGN: the gap between the two sets was exactly bytes, so set 1 began at a
+        // different phase of every address-derivable structure the hardware keys on (the L2 set index among them)
+        // and the two sets did not run at the same speed. Rounding the stride up makes the two halves congruent.
+        size_t const pstride = par_stride(bytes);
+        p = dmalloc<unsigned char>(s, pstride + bytes);
+        MKS_CK(cudaMemset(p, reset, pstride + bytes));
         s.g.buf[i] = p;
         s.bufs[name] = p;
-        s.g.par_bytes[i] = bytes;
-        s.resets.push_back(BufReset{p, bytes, reset, false, bytes});
+        s.g.par_bytes[i] = pstride;
+        s.resets.push_back(BufReset{p, bytes, reset, false, pstride});
         continue;
       }
 #endif
@@ -471,9 +485,12 @@ static void build_bufs(GpuState &s,
 static void build_shell_buffers(GpuState &s) {
   G &g = s.g;
 #ifdef STATIC_NO_START_BARRIER
-  g.cnt = dmalloc<uint32_t>(s, 2 * NCNT * 4); // two sets (kernel_begin)
-  MKS_CK(cudaMemset(g.cnt, 0, 2 * NCNT * 4));
-  s.resets.push_back(BufReset{g.cnt, NCNT * 4, 0, false, NCNT * 4});
+  { // two sets (kernel_begin), the same congruent stride the buffers use
+    size_t const cstride = par_stride(NCNT * 4);
+    g.cnt = dmalloc<uint32_t>(s, cstride + NCNT * 4);
+    MKS_CK(cudaMemset(g.cnt, 0, cstride + NCNT * 4));
+    s.resets.push_back(BufReset{g.cnt, NCNT * 4, 0, false, cstride});
+  }
 #else
   g.cnt = dmalloc<uint32_t>(s, NCNT * 4);
   s.resets.push_back(BufReset{g.cnt, NCNT * 4, 0, false});

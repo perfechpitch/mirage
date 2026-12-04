@@ -11170,3 +11170,42 @@ The next probe is the one this predicts: make the per-replay `gen` delta even, o
 buffer identical in alignment (`par_bytes` rounded up to a large power of two, so set 1 has the same address modulo the
 L2 set stride as set 0). Either should collapse the two peaks into one; the alignment variant is the one that keeps the
 double buffering intact.
+#### 13.ar.20 The launch counter was read, not inferred -- and pinning it does NOT move the alternation
+
+13.ar.19 left one inference untested: that a replay advances `gen` by an odd number, so `dbuf_par = gen & 1` flips a
+replay and the two double-buffered halves take turns being the slow one. Three things were added to test it and the
+inference is wrong.
+
+Reading it. `static_schedule.py` gained `read_gen_func` (reads `g.gen_sm[0]`; the first attempt read `gen_ptr`, which
+the `NBAR` build does not use and returns 0) and `zero_gen_sm_func` (fills `g.gen_sm` to a given value on a stream). A
+step advances it by exactly 1, not 80: one launch per replay runs `kernel_begin`, which is where the counter advances
+(`core.cuh`: `*gw = gen`), and the other 79 of the 40 layers x 2 kernels run `kernel_resume`, which only reads it
+("the producer segment already reset buffers and advanced the launch generation"). So `gen` is constant inside a
+replay, confirmed.
+
+The parity correlates, then reverses. `runs/e2e40_par2.cWv7cO`, 8 steps, every replay timed against the counter it ran
+with: odd 3640.1 3643.1 3643.2 3651.4 3660.9 3663.2 3667.5 3668.0, even 2888.6 2902.9 2903.2 2904.6 2907.0 2909.5
+2910.1 2917.6. Fifteen points, no exception -- which is why the parity looked like the cause. It is not: pinning `gen`
+to 1 (`runs/e2e40_pv.KHiMHh`, every step's `gen before replay: 1`, `after: 2`) leaves the first replay of each step at
+3632-3654 and the second at 2872-2917; pinning it to 2 (`runs/e2e40_pf3.x7ZtY9`, `before: 1`, `after: 2` -> the replay
+runs on 2) leaves the first at 3627-3672 and the second at 2908-2912. The same parity (2) is slow as a first replay and
+fast as a second one. Pinning to 3 (`runs/e2e40_pf4.No3ksG`) alternates as before (3060.7 / 3777.7).
+
+What the pair of measurements actually says. In both pinned runs the first replay of the step -- the one preceded by a
+device-wide drain (a `wait()` plus a D2H read in `pf3`, the pin's own `cudaMemcpyAsync` plus `torch.cuda.synchronize`
+in `pv`) -- costs ~3630, and a replay that follows another replay instead of a drain costs ~2900. So the fast side is
+the replay whose prologue overlaps work the previous replay still has in flight, and the slow side is the same replay
+after a drain. `gen`'s parity only tracks which of the two a given measurement happens to be, because the drain
+itself is what a step boundary contains.
+
+That is the shape to attack next: the step boundary contains a drain, and a step measured after it pays ~3630 for its
+replay. The numbers that matter are the two the harness already prints -- the fast steps at 3021-3060 and the
+back-to-back replays at 2872-2934 -- so the gap to close is the ~150 us of host-side work inside the timed interval plus
+whatever the drain forces the first replay to serialise against.
+
+What did NOT get established: that the double-buffered halves differ in speed (13.ar.20's alignment test in 13.ar.17
+already failed, and this entry removes the parity argument for it). The `dsv41` build's two sets are not implicated.
+
+Switches added, all defaulting off or neutral: `DSV41_E2E_READ_GEN`, `DSV41_E2E_PIN_GEN` (value n fills the counter
+with n-1, so the replay runs on n), and the `PAR_ALIGN` stride knob of 13.ar.17. The default configuration and its
+3411.7 us mean (3033.5 min) are unchanged.

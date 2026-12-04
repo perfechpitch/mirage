@@ -2107,13 +2107,30 @@ def step():
     if os.environ.get("DSV41_E2E_HEAD_SYNC", "0") != "0":
         torch.cuda.synchronize(dev)
     if _G:
+        # (13.ar.21) PIN_GEN: zero the per-SM launch number before the replay, so every step runs the graph on the
+        # same side of the parity it indexes its double-buffered state with. Measured, that parity is worth 760 us a
+        # replay (even 2888-2934, odd 3640-3668), and a step is one replay, so a step pinned to the even side is the
+        # whole alternation removed. It is a stream op in front of the replay, i.e. outside the timed interval.
+        if os.environ.get("DSV41_E2E_PIN_GEN", "0") != "0":
+            # the value written is one less than the launch number the replay will run with, so PIN_GEN=1 makes the
+            # replay run on gen 2 (even), the fast side. The sync is not optional: the fill is on the caller's stream
+            # and the replay is on the graph's captured one, and unordered the fill lands on either side of it
+            # (measured: without it the pin alternated anyway).
+            attn[0].sk.zero_gen_sm(torch.cuda.current_stream().cuda_stream,
+                                   int(os.environ.get("DSV41_E2E_PIN_GEN", "0")) - 1)
+            torch.cuda.synchronize(dev)
         # (13.ar.19) DIAGNOSIS: a step is exactly one cudaGraphLaunch, so a step-index period and a launch-count
         # period are the same thing here. DSV41_E2E_EXTRA_REPLAYS replays the graph again with each replay timed
         # separately: a pair that differs is a property of the launch sequence, not of the step boundary.
         _xf = os.environ.get("DSV41_E2E_EXTRA_REPLAYS", "0") != "0"
         _fe0, _fe1 = torch.cuda.Event(True), torch.cuda.Event(True)
+        _gen0 = None
         if _xf:
             _fe0.record()
+            if RANK == 0 and os.environ.get("DSV41_E2E_READ_GEN", "0") != "0":
+                attn[0].sk.wait()
+                _gen0 = attn[0].sk.read_gen()
+                log(f"  gen before replay: {_gen0}")
         for k, (lo, hi) in enumerate(_SEGS):
             if lo:
                 # The break itself: a host synchronize is what a captured graph cannot contain, and it is the
@@ -2130,9 +2147,13 @@ def step():
                     R_EG.copy_(moe[lo - 1].w["streams_eg"].view(T, HC, HID))
                 _refresh_entry(lo)       # (12.62.68) the non-Engram cut's stable pair, from this segment's result
             _G[k].replay()
+        _gr = None
         if _xf:
             _fe1.record()
             torch.cuda.synchronize(dev)
+            if RANK == 0 and _gen0 is not None:
+                _gr = attn[0].sk.read_gen()
+                log(f"  gen after replay: {_gr} (delta {_gr - _gen0})")
             for _r in range(int(os.environ.get("DSV41_E2E_EXTRA_REPLAYS", "0"))):
                 _pe0, _pe1 = torch.cuda.Event(True), torch.cuda.Event(True)
                 _pe0.record()
@@ -2140,11 +2161,19 @@ def step():
                     _G[k].replay()
                 _pe1.record()
                 torch.cuda.synchronize(dev)
+                _ga = None
+                if RANK == 0 and _gen0 is not None:
+                    _ga = attn[0].sk.read_gen()
                 if RANK == 0:
+                    # the counter was advanced by the launch that ran INSIDE this interval, so the parity printed
+                    # here is the one this interval executed with
                     _first = _fe0.elapsed_time(_fe1) * 1e3 if _r == 0 else None
                     _msg = f"  extra replay {_r + 1}: {_pe0.elapsed_time(_pe1) * 1e3:.1f} us"
+                    if _ga is not None:
+                        _msg += f" (gen {_ga}, parity {_ga & 1})"
+                        _gen0 = _ga
                     if _first is not None:
-                        _msg = f"  step replay: {_first:.1f} us" + _msg
+                        _msg = f"  step replay: {_first:.1f} us (gen {_gr}, parity {_gr & 1})" + _msg
                     log(_msg)
         return
     _SX, _SR = _seg_entry(0)

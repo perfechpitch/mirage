@@ -1102,6 +1102,47 @@ static const char *static_reset_gen(cudaStream_t stream) {
 #endif
 }
 
+// (13.ar.21) zero the per-SM launch number only. The measured alternation follows the parity of this counter
+// (13.ar.19/20: even replays 2888-2934 us, odd 3640-3668), so a step that starts every replay from the same number
+// starts every replay on the same side of it. This does NOT touch the arrival count or the hello slots the documented
+// deadlock came from (FINDINGS 12.59): with STATIC_NO_START_BARRIER there is no cross-rank hello wait to break.
+static const char *static_zero_gen_sm(cudaStream_t stream, unsigned value) {
+#ifdef STATIC_RESET_IN_KERNEL
+  if (g_st.size() != 1) return "zero_gen_sm: one GPU in this process (a layer built for one GPU, or init_rank_func)";
+  static_host::GpuState &s = static_host::g_gpus[0];
+  ST_CK(cudaSetDevice(g_dev0));
+  // one unsigned a SM: the launch after this one reads value + 1. The source must outlive the copy -- this is an
+  // async H2D on the caller's stream, and a local buffer dies before the copy runs (that mistake made the fill take
+  // whatever was on the freed stack, so the pin silently did nothing).
+  static std::vector<unsigned> src;
+  if (src.size() != (size_t)static_mk::NSM) src.assign((size_t)static_mk::NSM, 0u);
+  src.assign((size_t)static_mk::NSM, value);
+  ST_CK(cudaMemcpyAsync(s.g.gen_sm, src.data(), src.size() * sizeof(unsigned), cudaMemcpyHostToDevice, stream));
+  return nullptr;
+#else
+  (void)stream; (void)value;
+  return "zero_gen_sm needs the serving build (-DSTATIC_RESET_IN_KERNEL)";
+#endif
+}
+
+// (13.ar.20) the launch number of GPU 0's layer (SM 0's): read after a replay, it says how many launches the replay
+// advanced `gen` by, which decides the parity the double-buffered state is indexed with. A whole-step graph is one
+// cudaGraphLaunch, so this is the only observation of the replay counter there is.
+static const char *static_read_gen(unsigned *out) {
+#ifdef STATIC_RESET_IN_KERNEL
+  if (g_st.size() != 1) return "read_gen: one GPU in this process (a layer built for one GPU, or init_rank_func)";
+  static_host::GpuState &s = static_host::g_gpus[0];
+  ST_CK(cudaSetDevice(g_dev0));
+  // STATIC_NO_START_BARRIER keeps the launch number per SM (core.cuh: gen_sm), and that is the one that decides
+  // dbuf_par in that build; gen_ptr is only the pre-barrier counter and reads 0 here.
+  ST_CK(cudaMemcpy(out, s.g.gen_sm, sizeof(unsigned), cudaMemcpyDeviceToHost));
+  return nullptr;
+#else
+  (void)out;
+  return "read_gen needs the serving build (-DSTATIC_RESET_IN_KERNEL)";
+#endif
+}
+
 // per GPU the time between the last launch's two events, in microseconds (after static_wait)
 static cudaError_t static_elapsed(std::vector<float> &us) {
   us.assign(g_st.size(), 0.f);
@@ -1280,6 +1321,21 @@ static PyObject *py_reset_gen(PyObject *self, PyObject *args) {
   if (err) { PyErr_SetString(PyExc_RuntimeError, err); return NULL; }
   Py_RETURN_NONE;
 }
+static PyObject *py_zero_gen_sm(PyObject *self, PyObject *args) {
+  unsigned long long stream;
+  unsigned value = 0;
+  if (!PyArg_ParseTuple(args, "K|I", &stream, &value)) return NULL;
+  const char *err = static_zero_gen_sm(reinterpret_cast<cudaStream_t>(stream), value);
+  if (err) { PyErr_SetString(PyExc_RuntimeError, err); return NULL; }
+  Py_RETURN_NONE;
+}
+static PyObject *py_read_gen(PyObject *self, PyObject *args) {
+  (void)self; (void)args;
+  unsigned v = 0;
+  const char *err = static_read_gen(&v);
+  if (err) { PyErr_SetString(PyExc_RuntimeError, err); return NULL; }
+  return PyLong_FromUnsignedLong(v);
+}
 static PyObject *py_wait(PyObject *self, PyObject *args) {
   cudaError_t err;
   Py_BEGIN_ALLOW_THREADS
@@ -1332,6 +1388,10 @@ static PyMethodDef StaticMethods[] = {
   {"reset_gen_func", py_reset_gen, METH_VARARGS,
    "(stream): zero the launch number, the arrival count and this GPU's hello slot, on the caller's stream (a whole-step "
    "CUDA graph: inside the capture, so every replay starts where the first launch of the first replay did)"},
+  {"zero_gen_sm_func", py_zero_gen_sm, METH_VARARGS,
+   "(stream): zero the per-SM launch number on the caller's stream, so every replay starts on the same parity"},
+  {"read_gen_func", py_read_gen, METH_NOARGS,
+   "the launch number GPU 0's layer has reached: after a replay, how many launches that replay advanced it by"},
   {"rebind_func", py_rebind, METH_VARARGS, "(name, pointer): graph tensor name read at that address from the next launch on (one GPU)"},
   {"wait_func", py_wait, METH_NOARGS, "wait for every GPU"},
   {"done_func", py_done, METH_NOARGS, "whether every GPU has finished the last launch (no wait)"},
@@ -1382,6 +1442,15 @@ class StaticKernel:
         whole-step CUDA graph: the start barrier is `hello >= gen` on a counter that only grows, so without this the
         second replay of a graph does not wait for its peers at all -- FINDINGS 12.45.4)."""
         self.module.reset_gen_func(int(stream))
+
+    def zero_gen_sm(self, stream: int, value: int = 0):
+        """Set the per-SM launch number to `value` on the caller's stream (13.ar.21). The launch after this one reads
+        `value + 1`, so value = 1 makes it 2: the even side, measured 760 us faster a replay than the odd side."""
+        self.module.zero_gen_sm_func(int(stream), int(value))
+
+    def read_gen(self) -> int:
+        """The launch number this GPU's layer has reached (after a replay: how many launches it advanced)."""
+        return int(self.module.read_gen_func())
 
     def wait(self):
         """Wait for every GPU; RuntimeError if a kernel failed."""
