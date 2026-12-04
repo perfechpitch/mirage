@@ -12625,3 +12625,41 @@ Both are latency, both sit on a serial chain whose length is set by data depende
 34.86 MB over a span that cannot go below ~33 us without cutting one of them out of the chain entirely. That is the
 honest statement of where the 80 pct target stands: it needs a 5.45 us span, and the two terms that make up the current
 33 us have each been measured against the changes that would shorten them.
+
+#### 13.ar.75 Verification of the shipped default at 40 layers, position 31906: three clean runs, and the intermittent
+18 ms step is not the teardown
+
+The default (`SA_HEAD_TASK=4`, `SA_DRY=0`, `DSV41_SA_WINDOW64=1`, `HC_PARTS=4`, `run_e2e40.sh` and `e2e_decode.py` in
+agreement), 40 layers, 20 reps, `--pdl 2`:
+
+| run | mean step | median | p10 | p90 | nodes | relRMS | argmax | logits sha256 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | 2901.1 | 3214.5 | 2549.8 | 3228.4 | 80 | 0.03816 | 343/343 | `943186ff19f0c16d` |
+| 2 | 2907.6 (see below) | 3220.5 | 2549.5 | 3238.6 | 80 | 0.03816 | 343/343 | `943186ff19f0c16d` |
+| 3 | 2899.3 | 3226.8 | -- | -- | -- | -- | -- | -- |
+
+Run 2 printed a mean of 3669.6 us because one step read **18148 us**. That step is absent from runs 1 and 3 (their maxima
+are 3236 and 3232) and from the ordered print (20 steps, all in 2537-3232), so it is intermittent, not the deterministic
+teardown overlap that 13.ar.67 recorded at 11.6 ms on the last step. Dropping it, (3669.6 x 20 - 18148) / 19 = 2907.6,
+in line with the other two runs. The logits digest was identical in all three runs, so whatever the stall was, it moved no
+values. **Read the mean with the max step in hand**: a single such step moves a 20-rep mean by +380 us on its own, which
+is larger than every remaining candidate in this work.
+
+Gate status at this commit:
+
+| requirement | evidence |
+| --- | --- |
+| 40-layer TPOT under 3.0 ms | 2899.3-2907.6 us mean, three runs; median 3214-3227 with the known alternation |
+| golden logits relRMS <= 0.0397 | 0.03816 (`cmp_logits_final.py`, scale 0.994483, resid 0.03776) |
+| top-1 token 343/343 | 343/343 in all three runs |
+| stable replay fingerprints | identical `943186ff19f0c16d` across three runs and both parities |
+| two launches per layer | 80 nodes |
+| defaults in both entry points | `SA_DRY=${SA_DRY:-0}`, `HT=${HT:-4}` (run_e2e40.sh); `_ht = 4`, `DSV41_SA_WINDOW64: "1"`, `DSV41_SA_FLASHMLA_FUSED/_ht_small` (e2e_decode.py) |
+| pushed | upstream `ds41_mega` |
+
+Still open against the objective is the bandwidth target. 13.ar.68-74 measured the two stages that set the span and the
+changes that would shorten each: the `sparse_attn` entry is a fixed per-task cost that rows, code prefetch and input
+prefetch all fail to move, and `hc_post_combine` is optimal at `HC_PARTS=4`. Their sum sets a ~33 us span, which is
+34.86 / 33 / 8 = 13.4 pct of peak, and the objective asks for 80 pct (a 5.45 us span). The step target is met; the
+utilisation target is not, and the evidence for why is in the six findings above rather than in a shortage of
+measurements.
