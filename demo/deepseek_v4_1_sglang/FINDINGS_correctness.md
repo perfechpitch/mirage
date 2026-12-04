@@ -12589,3 +12589,39 @@ multiple of 16>`), which `pos[t]`'s 4 B is not; and `DSV41_SA_NO_PF_WIN` is not 
 compile define `-DSA_NO_PF_WIN=1`, and setting the env var alone silently does nothing (13.ar.72).
 
 Reverted; the tree is clean at 296e440c.
+
+#### 13.ar.74 `hc_post_combine` is at its optimum at `HC_PARTS=4`: widening its grid to 8 or 16 costs 7 or 92 us, because
+its tasks exchange their sums of squares
+
+`hc_post_combine` holds the layer's last 9.9 us (13.ar.66: 3.4 wait, 5.4 work, 0.6 tail) on 4 CTAs while the occupancy
+sweep shows about 2 SMs busy at 32-40 us. Its grid is `(parts, T, 1)` -- one task per token per column block -- and
+`parts` is already an env var (`HC_PARTS`, default 4), so the latency-bound stage can be widened without touching code.
+40 layers, 20 reps, paired and alternating:
+
+| `HC_PARTS` | grid | mean step |
+| --- | --- | --- |
+| 4 (default) | `[4, 1, 1]` | 2901.5, 2901.4 |
+| 8 | `[8, 1, 1]` | 2907.1, 2910.0 |
+| 16 | `[16, 1, 1]` | 2994.8, 2990.2 |
+
+The grid changed as intended (the plan line in `run.log` shows `hc_post_combine#46: [8, 1, 1]` and `[16, 1, 1]`), so
+this is a measurement of the split and not of a flag that did nothing. Wider is worse, monotonically, and the 4 arms are
+tight within each setting (0.1 us at 4, 2.9 at 8, 4.6 at 16).
+
+The reason is in the node's own contract: *"tasks of a token exchange their sums of squares, so they run at the same
+time"* -- the RMSNorm's sums of squares are pooled across the token's tasks, so every extra part adds a cross-task
+exchange. That is the same shape as the window split (13.ar.59/70) and the head split (13.ar.61): the merge scales with
+the split, and 4 is where it stops being free.
+
+This closes the last cheap lever on the layer's tail. The two stages that set the span are now both measured as
+irreducible from the outside:
+
+| stage | us | why it does not move |
+| --- | --- | --- |
+| `sparse_attn` entry | ~13 | fixed per task, not rows (13.ar.70), not code in L2 (13.ar.69), not its inputs (13.ar.73) |
+| `hc_post_combine` | 9.9 | `HC_PARTS` 4 is the optimum; 8 and 16 add the exchange (13.ar.74) |
+
+Both are latency, both sit on a serial chain whose length is set by data dependence, and the utilisation they allow is
+34.86 MB over a span that cannot go below ~33 us without cutting one of them out of the chain entirely. That is the
+honest statement of where the 80 pct target stands: it needs a 5.45 us span, and the two terms that make up the current
+33 us have each been measured against the changes that would shorten them.
