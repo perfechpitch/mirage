@@ -11624,3 +11624,79 @@ rather than by making them cheaper.
 Promoted to default (`NXINK=1`, which sets `DSV41_EG_NX_INK=1` and `DSV41_EG_RBIND=1`; `NXINK=0` falls back to
 `EGPN=1`, the standalone fused kernel, which is still the cheaper thing to reach for if the MoE build cannot host the
 task). `DSV41_EG_NX_INK=0 EGPN=0` restores the 14-17 launch torch chain.
+
+#### 13.ar.37 The step is one conserved occupancy minus an overlap, and the overlap is what alternates
+
+13.ar.27 compared two replays by summing the 80 launches' spans and found the sums within 1.6% while the wall clock
+differed by 710 us, and concluded the launches "overlap deeply (~1.5 ms) and the step time is set by the critical
+path, not by the sum". The first half is right and the second is wrong, and the difference matters because it decides
+where to work.
+
+`DSV41_E2E_REPLAY_SPAN=2` with 24 replays on the shipped default (`NXINK=1`, `runs/e2e40_span37.QJYkVx`), pairing each
+wall time with the sum of the 40 attention and 40 MoE spans that produced it:
+
+| replay | attention | MoE | sum | overlap (sum - wall) | wall |
+| --- | --- | --- | --- | --- | --- |
+| fast | 2917-2941 | 1710-1728 | ~4650 | **1669-1815** | 2839-2864 |
+| slow | 2245-2275 | 2276-2301 | ~4550 | **928-1081** | 3572-3597 |
+
+The two sums are 2% apart, exactly as 13.ar.27 said. The **overlap is 1805 us against 970**, a factor of 1.86, and that
+is the entire 730 us the wall clock differs by. So the step is
+
+    wall = (sum of the 80 spans) - (their overlap)
+
+with the first term effectively constant and the second the only thing that alternates. The spans are occupancy, not
+work: they are entry-to-exit including the wait at the head of the launch, so a launch that overlaps more shows a
+*longer* span for the same arithmetic, which is why the slow replay's attention spans are the shorter ones (2245
+against 2917) while its wall clock is the longer. Attention is not the critical path and shortening it is not the
+move -- which is the reading 13.ar.26-28 had been building and this measurement corrects.
+
+Average concurrency, sum / wall: **1.63 fast, 1.45 slow**. Reaching 3000 us from a 4600 us sum needs 1.53, i.e. the
+slow replay's overlap has to move toward the fast one's. The overlap is 22.6 us a launch boundary fast and 12.1 slow,
+which is the "~9 us a launch" of 13.ar.27 seen from the other side.
+
+#### 13.ar.38 The imbalance inside the MoE is 3.7x, and it is inside a CTA, not between CTAs
+
+From a timing build (`DSV41_STATIC_TIMING=1 --task-times`, `runs/e2e40_tt37.4WXSsm`), per-task device times for
+`moe21`'s `swiglu_moe_experts` -- 148 tasks, one per CTA, i.e. one per SM:
+
+| min | p50 | p90 | max | sum | even share |
+| --- | --- | --- | --- | --- | --- |
+| 4.7 | 11.3 | 16.8 | **17.4** | 1554 | **10.5** |
+
+3.7x spread, and the sum less the max is the recoverable part: about 7 us a launch, 280 us over the step's 40 MoE
+launches if it could be levelled perfectly. `moe20` and `moe0` read the same (3.6x and 4.2x).
+
+The spread is **within** a CTA because each CTA owns a fixed set of experts and how many routed tokens land on them is
+what varies; the CTA-to-SM assignment is the static plan's and is not the variable.
+
+That rules out CLC (`clusterlaunchcontrol.try_cancel`) for this kernel, and the reason is structural rather than a
+matter of tuning -- all three are readable in a generated `layer.cu`:
+
+- **One resident wave, nothing to cancel.** `constexpr int NSM = STATIC_SMS;` and `cfg.gridDim = dim3(static_mk::NSM)`,
+  with the comment "the persistent schedule (including kernel_begin's grid-wide reset barrier) needs one resident
+  wave". All 148 CTAs are resident at launch, so there is no not-yet-started CTA for `try_cancel` to hand out; it
+  returns nothing for the whole launch.
+- **210 KB of shared memory pins occupancy at 1 CTA an SM.** `TW = 8` at T = 1, so `FSTAGE = 32768 + 8 * 256 = 34816`
+  and `SMAX = 6`, giving `RING_BYTES = 6 * 34816 + 6 * 2 * 512 = 215040` B against the 227 KB ceiling.
+- **The static schedule's deadlock-freedom is the fixed task -> SM map.** `plan_gen` lays the tasks out per SM and
+  `check_deadlock_free` checks that layout; a runtime reassignment invalidates the check.
+
+CLC exists to schedule a grid larger than its resident set. This kernel is the opposite case. The tool for a
+one-wave launch with uneven work is a global atomic work queue, since every CTA is already resident and a CTA that
+finishes its share can claim another -- but the granularity is the catch: the ring pipeline (6 x 32 KB weight stages)
+restarts per task, so splitting `swiglu_moe_experts` finer has to beat that prologue with the 7 us it recovers. That
+is a measurement, not an argument.
+
+#### 13.ar.39 `DSV41_MEGA_PV_MODE` is settled: warp, already the default
+
+`PV` picks sparse_attn's P-V inner loop over the KV positions. All three modes are bit-identical
+(`57d70989706dc2ea`, argmax 343), and `warp` -- the shipped default -- is the fastest:
+
+| mode | mean step, 10 reps |
+| --- | --- |
+| **warp** | **3243.2** |
+| tile | 3258.2 |
+| split | 3259.1 |
+
+`runs/e2e40_pv_{warp,tile,split}.*`. Nothing to promote; the default was already the best of the three.
