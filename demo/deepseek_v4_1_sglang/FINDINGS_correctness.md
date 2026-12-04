@@ -12137,3 +12137,30 @@ against golden is the measurement that counts and both sit in the same 0.038-0.0
 
 `SA_HEAD_TASK` is bit-exact by construction for the heads it keeps, so the residual difference comes from the native
 (non-FlashMLA) attention path, not from the head split.
+
+#### 13.ar.62 Where the remaining ~100 us sits, and why `indexer_topk`'s 49.7 us is not 49.7 us of work
+
+With 13.ar.61 as the default (mean step 3100.4), the 40-layer attention launch spans 41.2 us mean and the MoE launch
+25.7. Per layer the attention launch now ends in `hc_post_combine` after a tail that starts with `gemm_fp8_tile`
+(wo_a / wo_b) at ~29 us, so the chain after `sparse_attn` hands over its O is about 8 us.
+
+Eight layers (2, 8, 14, 20, 24, 28, 32, 36 -- the Engram / index-source layers) span 54-73 us against 35-39 for the
+other 32, and the extra matches `indexer_topk`'s 49.7 us, which exists only on those eight. Its own stage stamps split
+it:
+
+| segment | p50 |
+| --- | --- |
+| wait for the scores (`indexer_score`'s output) | 26.1 |
+| keys to shared memory, two radix passes, the compaction | 22.0 |
+| tail | 0.7 |
+| total | 49.7 |
+
+So 22 us is the node's own work and 26 us is a dependency wait that mostly overlaps other work; the span cost of an
+index layer is the 22 us plus whatever of the wait cannot be hidden. That is the item to attack for the last
+100.4 us (8 layers x ~19 us of span excess).
+
+It also explains the closed `IT_CTAS` line (13.am.12, 13.am.13, +7.4 % / +12 % and hangs): splitting the CTAs attacks
+those 22 us and pays a device rendezvous that the 26 us is not. Any attempt has to keep the selected set exact, and
+`indexer_topk.cuh`'s tie rule is the part that matters -- among scores equal to the K-th key it takes the lowest
+positions, which is what makes a per-CTA pre-filter followed by a merge able to reproduce the same list rather than
+merely a similar one.
