@@ -15,6 +15,35 @@
 
 namespace static_mk {
 
+// (13.ar.92) measurement: HC_MARK(p) stamps into stage stamps 0 and 1 where p is HC_STAMP0 or HC_STAMP1, so one run
+// brackets the phase it is built for. 0 = the task's entry, 1 = the sum of squares done, 2 = the mixes polled,
+// 3 = the reduction and the row's coefficients done (before comb), 4 = the task done.
+// (13.ar.92) HC_SSQ_BATCH: the sum of squares' 10 loads of a thread's 80 values issued together instead of one per
+// loop iteration. The adds stay in their order, so the result is bit-identical (1552 dumped tensors, 0 differ). It is
+// off because it measured worse, not because it is wrong: 4.94 -> 5.41/5.44 us entry -> ssq done in paired 0 1 1 0
+// arms, p10 2300.1/2298.0 against 2308.4/2304.0. The 4.56 us is not request-count limited -- 40 KB in 4.56 us is
+// 8.8 GB/s, which is what one 512 B LDG a warp in flight against a 640 ns miss gives -- and skipping the whole sum of
+// squares (task 11.04 -> 8.45) still leaves the layer's span at 23.5, so it is not on the critical path either.
+#ifndef HC_SSQ_BATCH
+#define HC_SSQ_BATCH 0
+#endif
+
+#ifndef HC_STAMP0
+#define HC_STAMP0 0
+#endif
+#ifndef HC_STAMP1
+#define HC_STAMP1 1
+#endif
+#define HC_MARK(p)                                                             \
+  if (threadIdx.x == 0) {                                                      \
+    if ((p) == HC_STAMP0) {                                                    \
+      STAGE_STAMP_AT(0)                                                        \
+    }                                                                          \
+    if ((p) == HC_STAMP1) {                                                    \
+      STAGE_STAMP_AT(1)                                                        \
+    }                                                                          \
+  }
+
 // measurement only (-DHC_NOINLINE): the task's body as a function of its own, so
 // that its registers and code are not part of the kernel's one function
 #ifndef HC_TASK_INLINE
@@ -38,7 +67,9 @@ __device__ HC_TASK_INLINE void hc_coef_task(float const *mix,
                                              float rms_eps,
                                              float hc_eps,
                                              float post_mult,
-                                             char *scratch) {
+                                             char *scratch
+                                             STAGE_STAMP_PARAM) {
+  HC_MARK(0)
   constexpr int CB = HC * HC; // comb lanes; pre: CB .. CB + HC - 1, post next
   static_assert(NMIX == CB + 2 * HC && NMIX + 1 <= HC_MIX_STRIDE &&
                     HC_COEF == 32,
@@ -63,10 +94,31 @@ __device__ HC_TASK_INLINE void hc_coef_task(float const *mix,
   // measured: pre = 1e-6 (sigmoid saturated by rms ~ 0) while the mixes, whose GEMM does wait, were bit-identical.
   auto res_ssq = [&] {
     float s = 0.f;
+    unsigned char const *const rb = reinterpret_cast<unsigned char const *>(
+        res + (size_t)t * (HC * H) + threadIdx.x * ((HC * H) / 256));
+    if (HC_SSQ_BATCH) {
+      constexpr int NI = (HC * H) / 256 / 8;
+      uint4 v[NI];
+#pragma unroll
+      for (int i = 0; i < NI; i++) v[i] = ld16_relaxed(rb + 16 * i);
+#pragma unroll
+      for (int i = 0; i < NI; i++) {
+        float2 const f0 = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162 const *>(&v[i].x)),
+                     f1 = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162 const *>(&v[i].y)),
+                     f2 = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162 const *>(&v[i].z)),
+                     f3 = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162 const *>(&v[i].w));
+        s += f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y +
+             f2.x * f2.x + f2.y * f2.y + f3.x * f3.x + f3.y * f3.y;
+      }
+#pragma unroll
+      for (int o = 1; o < 32; o <<= 1) {
+        s += __shfl_xor_sync(0xffffffffu, s, o);
+      }
+      return s;
+    }
 #pragma unroll 1
     for (int i = 0; i < (HC * H) / 256 / 8; i++) {
-      uint4 const v = ld16_relaxed(reinterpret_cast<unsigned char const *>(
-          res + (size_t)t * (HC * H) + threadIdx.x * ((HC * H) / 256) + 8 * i));
+      uint4 const v = ld16_relaxed(rb + 16 * i);
       float2 const f0 = __bfloat1622float2(
                        *reinterpret_cast<__nv_bfloat162 const *>(&v.x)),
                    f1 = __bfloat1622float2(
@@ -87,6 +139,7 @@ __device__ HC_TASK_INLINE void hc_coef_task(float const *mix,
 #ifndef HC_RES_LATE
   float const ssq = res_ssq();
 #endif
+  HC_MARK(1)
   // thread p = K part p / Q, float4 p % Q of the mixes: the row's bf16 part
   // of fn (rows 4 q ..) + the rest (rows NMIX + 4 q ..); the rows above NMIX
   // and the K parts past KS: nothing. A slot is re-armed by this one reader.
@@ -110,6 +163,7 @@ __device__ HC_TASK_INLINE void hc_coef_task(float const *mix,
       }
     }
   }
+  HC_MARK(2)
 #ifdef HC_RES_LATE
   // (HC_RES_LATE) The mixes above have landed -- the threads whose columns carry the coefficients polled them, and the
   // producer of the mixes counted its tasks, which it did after waiting for the producer of this task's residual. The
@@ -160,6 +214,7 @@ __device__ HC_TASK_INLINE void hc_coef_task(float const *mix,
     coef_s[ci] = val;
   }
   __syncthreads();
+  HC_MARK(3)
   if (threadIdx.x < 32) {
     float const zv = coef_s[ci];
     float const c = hc_comb_post<HC, ITERS>(zv, lane, hc_eps, post_mult);
@@ -232,7 +287,8 @@ __device__ __forceinline__ void run_hc_coef(
       __int_as_float(PARAMS::v[0]),
       __int_as_float(PARAMS::v[1]),
       __int_as_float(PARAMS::v[2]),
-      L.sm);
+      L.sm
+      STAGE_STAMP_ARG(L.stage_stamps));
 }
 
 // dynamic shared memory: the scratch, inside the ring area

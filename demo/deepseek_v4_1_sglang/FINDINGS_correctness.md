@@ -13133,17 +13133,86 @@ window loop, which is not worth paying for 1.5.
 `SA_V4_PIPE` is kept, defaulted to 0, because it is the prerequisite for the node below: once `hc_post_combine` is shorter
 than `sparse_attn` again, this is a 3 us a layer saving that has already been written and checked bit-exact.
 
-## 13.ar.91 the span is `hc_coef` -> `hc_post_combine`, two single-CTA nodes back to back
+The same lever on its own, from the 02:02 sweep that this section supersedes (`/tmp/wun.log`, `SA_WIN_UNROLL`, paired
+`1 4 4 1`, 40 layers, 20 reps), is a clear loss before any batching is added: median 3276.0/3276.8 with the loop left at
+`#pragma unroll 1` against 3439.6/3440.6 at 4, mean 2793.3/2793.6 against 2923.5/2921.5, p10 2271.2/2273.1 against
+2369.8/2365.3. That is ~100 us for unrolling one loop, and it is the same price as `SA_V4_PIPE`'s window half: rows kept
+in registers crowd out the round's pointer and index state. The win has to come from the loads being in flight, which is
+what `sa_v4_issue`/`sa_v4_place` does, not from the loop being flat.
 
-With `sparse_attn` out of the way the last node on 40/40 layers is `hc_post_combine`, and it starts as soon as `hc_coef`
-ends: L4 `hc_coef` 0.00 -> 10.00, `hc_post_combine` 10.11 -> 21.38; L5 0.00 -> 10.47, 10.59 -> 21.95; L6 0.00 -> 10.24,
-10.24 -> 22.30. So the layer's span is these two in series, 11 us and 11 us.
+## 13.ar.91 `hc_coef` is 11 us on one CTA, and its first reading of the span was taken on the wrong build
 
-`hc_coef`'s grid is `[1, 1, 1]`: **one CTA, one SM, 11 us**, doing the token's sum of squares over `HC * H` (80 values a
-thread over 256 threads), the `KS` K parts of the mixes, and then Sinkhorn on warp 0's lanes. `hc_post_combine` is
-`[4, 1, 1]` at `HC_PARTS=4`, which 13.ar.81 already measured as its optimum (8 costs 7 us, 16 costs 92 us), so it has no
-headroom left at this structure.
+**Corrected below (13.ar.92).** This section first claimed that the span had become `hc_coef` -> `hc_post_combine`, two
+single-CTA nodes in series. That was read from `/tmp/v4q1.json`, which is the `SA_V4_PIPE=1` build. In the shipped
+default `sparse_attn` still ends last:
 
-That makes `hc_coef` the only untouched item on the span path, and 11 us on a single SM for 20480 values is the same
-shape of problem as `sparse_attn`'s: a serial node with one unit of parallelism. Nothing was changed here; it is what the
-next experiment has to open.
+| dump | build | `sparse_attn` ends last |
+| --- | --- | --- |
+| `/tmp/hc01.json` | default | 24/40 |
+| `/tmp/hcskip.json` | default | 22/40 |
+| `/tmp/ssqb1.json` | default | 29/40 |
+| `/tmp/v4p1.json` | `SA_V4_PIPE=0` | 24/40 |
+| `/tmp/v4q1.json` | `SA_V4_PIPE=1` | 2/40 |
+| `/tmp/v4p2.json` | `SA_V4_PIPE=1` | 0/40 |
+
+So `hc_coef` -> `hc_post_combine` is what the span becomes *after* `SA_V4_PIPE` takes `sparse_attn` off it, not what it
+is now. And that co-incidence does not survive being acted on (13.ar.92): `hc_post_combine` is not gated by `hc_coef`.
+
+What does stand is the part measured on the default build. `hc_coef`'s grid is `[1, 1, 1]`: **one CTA, one SM, 11.04 us**
+(median, n=40), doing the token's sum of squares over `HC * H` (80 values a thread over 256 threads), the `KS` K parts of
+the mixes, and then Sinkhorn on warp 0's lanes. `hc_post_combine` is `[4, 1, 1]` at `HC_PARTS=4`, which 13.ar.81 already
+measured as its optimum (8 costs 7 us, 16 costs 92 us).
+
+## 13.ar.92 `hc_coef`'s phases, and the two ways to shorten it both fail to move the span
+
+Three marks inside the task (`HC_MARK(0..3)`: entry, after the sum of squares, after the mixes' poll, after the row's
+coefficients) split the 11.04 us on the default build (`/tmp/hc01.json`, 40 layers, n=40):
+
+| bracket | us |
+| --- | --- |
+| entry -> after the sum of squares | 0.85 dispatch + **4.56 the sum of squares** |
+| the rest: the mixes' poll, the reduction, comb | 5.63 |
+
+The sum of squares moves 40 KB in 4.56 us, which is 8.8 GB/s: Little's law for 8 warps with one 512 B `LDG` in flight
+each against a ~640 ns miss. That is the same signature as 13.ar.90's `sparse_attn`, so the same fix was tried.
+
+**Batching the loads does not help; it costs.** `HC_SSQ_BATCH=1` issues all 10 of a thread's loads before converting any
+of them, with the adds left in their original order so the result is bit-identical (verified: 1552 dumped tensors, 0
+differ against the pristine 8-layer build). Paired `0 1 1 0`, 40 layers, 20 reps (`/tmp/ssqb.log`):
+
+| arm | `HC_SSQ_BATCH` | entry -> ssq done | p10 us | mean us |
+| --- | --- | --- | --- | --- |
+| 1 | 0 | 4.94 | 2300.1 | 2826.9 |
+| 2 | 1 | 5.44 | 2308.4 | 2839.7 |
+| 3 | 1 | 5.41 | 2304.0 | 2832.9 |
+| 4 | 0 | 4.74 | 2298.0 | 3455.8 (the 18 ms stall) |
+
+So the 4.56 us is not request-count limited, and the registers buy nothing. (The first attempt at this patch was wrong in
+a way worth recording: `rb` is a byte pointer, so `rb + 8 * i` advanced 8 bytes instead of 8 bf16 values and raised
+`CUDA error: misaligned address` on every rank. The offset is `16 * i`.)
+
+**Removing it outright does not shorten the layer.** `HC_SSQ_SKIP=1` (diagnostic only, the numerics are wrong) drops the
+task from 11.04 to **8.45 us** -- the 2.59 us is real work that leaves -- but the span does not follow
+(`/tmp/hcskip.json` against `/tmp/hc01.json`): sum of the 40 spans 1126.4 -> 1122.0, median 23.31 -> 23.49, and
+`sparse_attn` still ends last on 22/40 layers. The same dump shows `hc_post_combine` starting at 10.43-10.75 on L3-L7
+while `hc_coef` now ends at 8.4-9.1, so it is not gated by `hc_coef` at all: it has its own gate around 10.4-10.8 us.
+The 0.11 us gap that 13.ar.91 read as a hand-off was two independent schedules that happen to line up.
+
+### The span was already absorbing both node wins
+
+`SA_V4_PIPE` is the cleanest statement of the pattern. Per layer, against `/tmp/v4p1.json` (mean over 40 layers,
+`/tmp/ends2.py`):
+
+| | move |
+| --- | --- |
+| `sparse_attn`'s end | **-1.76 us** (earlier, as designed) |
+| `hc_post_combine`'s end | **+0.76 us** (later) |
+
+The node that was shortened moves earlier and the one that becomes the span moves later, so the span gains only the small
+difference: the sum of the 40 spans goes 1126.3 -> **1146.6**, +20.3 us, which is the p10 regression measured at the step
+in 13.ar.90 (2301.9/2303.8 against 2322.4/2326.5). Part of that sum is L20, whose span is `indexer_topk`'s (69.22 ->
+73.34) and belongs to the open `l20-csrc` item, not to this.
+
+Two levers, two different nodes, both measured: shortening a node that is not the last one moves work rather than
+removing it. The next experiment has to name the node that is last on the layer and move that one, or overlap the chain.
+
