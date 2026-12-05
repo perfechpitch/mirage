@@ -13570,3 +13570,68 @@ remaining lever on the 980 SM us is to give the node more than 63 tasks' worth o
 it with something, neither of which is available at B = 1 inside the two-launch invariant. This closes the
 index-layer line: `indexer_topk` is closed by 13.ar.96/13.ar.100 (only its producer wait is left, 13.ar.97) and
 `indexer_score` by this entry.
+
+
+### 13.ar.102 The step time is two clock plateaus, not one number: 1100 W SW power cap holds the SMs at ~1310 MHz against 2032 boost
+
+Every `step_us_all` in these runs is bimodal, and the shape is the same in all of them: three to five fast steps, one
+transitional, then a flat plateau 1.5x slower. This was read as "an intermittent ~18 ms stall" for several rounds
+(13.ar.97's open item). It is not a stall and it is not intermittent.
+
+Ten steps of a 40-layer build, in order:
+
+```
+2297.7 2299.8 2302.0 2304.1 2553.0 3316.4 3316.7 3322.9 3338.1 3350.6
+```
+
+Twenty-five clean 12-rep runs put the plateau in 3288-3302 us (spread 0.4 pct, i.e. the measurement is tight) while
+the first steps sit at 2198-2210.
+
+**Cause, from `nvidia-smi` sampled at 0.5 s through a run:** `clocks_event_reasons.active` reports
+`0x0000000000000004`, SW Power Cap. Temperature peaks at 77 C, so it is not thermal. Sampled 1384 times above 900 W,
+the SM clock is median 1312 MHz (min 1095, max 2025) at median 1081 W. `power.limit` is 1100 W and
+`power.max_limit` is also 1100 W: **the cap is already the hardware maximum and cannot be raised.** The memory clock
+stays at 3996 MHz throughout, so HBM bandwidth is not throttled; only the SM clock is.
+
+The work is identical across the two plateaus, which is what makes this a clock effect and not a code effect:
+
+| | wall | SM clock | cycles |
+| --- | --- | --- | --- |
+| boost | 2200 us | 2032 MHz | 4470 M |
+| plateau | 3290 us | 1312 MHz | 4316 M |
+
+3.5 pct apart, so the kernel executes the same instructions either way. The first steps are fast because the GPU is
+idle before them and starts at full boost; the governor settles once the power budget is spent.
+
+**What this corrects.** The objective is TPOT below 3.0 ms, and the number that has been quoted from these runs
+(mean 2899-2907, "under 3.0 ms") is a mean over boost and plateau steps together. At REPS = 1 the harness reports
+the first step, which is the boosted one. **The steady-state TPOT is 3.25-3.29 ms, so the build does not meet the
+3.0 ms objective**; it is about 9 pct away. Relative A/B results are unaffected (both arms share the clock plateau
+and every paired sweep here compared like with like), but absolute claims are, and they need the plateau quoted, not
+the mean.
+
+Two consequences worth carrying: a saved cycle is worth 1.55x more wall time at 1312 MHz than the boost clock
+suggests, so these optimisations are worth more than the boost-clock arithmetic implies; and since the cap cannot be
+raised, the only route to 3.0 ms is ~9 pct less work a step.
+
+### 13.ar.103 The idle SMs' spinning is not what spends the power budget: the poll sleep is a loss
+
+13.ar.102 leaves one specific suspect. The megakernel is persistent, one CTA an SM, and the waits spin: `poll_ns`
+defaults to 0 (`DSV41_POLL_NS`, demo.py), which emits `#define STATIC_CNT_POLL_NS 0`, so `poll_pause(0)` is a no-op
+and `cnt_wait` is a pure spin. With ~43 pct of SM-time idle, 148 SMs held powered and spinning could be the thing
+that spends the 1100 W, and parking the warps would then buy clock. `__nanosleep` is already the mechanism
+(`runtime.cuh`), so this is a one-variable test.
+
+Four arms at 40 layers, 12 reps, `DSV41_POLL_NS` swept:
+
+| `DSV41_POLL_NS` | boost steps | plateau | against spin |
+| --- | --- | --- | --- |
+| 0 (spin, default) | 2167 | 3252 | -- |
+| 500 | 2183 | 3240 | -12 (0.4 pct, noise) |
+| 2000 | 2181 | 3280 | +28 |
+| 8000 | 2179 | 3495 | +243 |
+
+Monotone in the wrong direction past 500 ns. The plateau does not move up (which parking would do if spinning were
+the load) and the added poll latency is charged to the chain. **Idle spinning is not what spends the budget**: the
+1100 W goes on the real work -- the ~1394 MB of weight reads and the tensor-core issue -- and 43 pct of SM-time
+having no task does not mean 43 pct of the power is wasted. `poll_ns` stays at its default 0.
