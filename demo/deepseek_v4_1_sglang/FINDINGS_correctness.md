@@ -13400,3 +13400,98 @@ Against the same session's `c0`/`c1` on the same node: median 3316.4/3316.9 -> 3
 pays the same non-amortised warm-up. That is the same question as the open "fixed per-task entry cost" in front of
 `sparse_attn`, and it is the next thing to measure with this now-working bracket.
 
+
+### 13.ar.97 The dry-pass bracket is inert for `indexer_topk`; what it seemed to buy was a window change
+
+The NODRY bracket (skip the per-SM first-task warm pass for named nodes; `static_schedule.py` emits
+`bool warm_{idx} = true` for them) was swept in six cumulative arms at 40 layers, 12 repeats, `--task-times` on every
+arm, `cmp_logits_final.py` on every arm, all bit-exact (relRMS 0.03816, scale 0.994483, argmax 343/343):
+
+| arm | NODRY set | sum of the 40 attention spans | the 8 compressed-layer spans | `indexer_topk` node median |
+|---|---|---|---|---|
+| 0 | -- (`/tmp/ndq.json`, 03:43) | 1123.8 us | 37 37 37 50 50 50 51 67 | 49.31 us |
+| 1 | `topk_route` | 1028.5 | 31 32 34 34 34 34 35 48 | 28.67 |
+| 2 | `+engram_gate` | 1024.8 | 31 32 33 33 34 34 34 48 | 29.01 |
+| 3 | `+q_norm` | 1629.6 | 31 32 32 33 33 36 37 47 | 29.34 |
+| 4 | `+sum_store` | 1037.8 | 30 32 32 33 35 35 35 49 | 29.09 |
+| 5 | `+act_quant` | 1027.4 | 31 32 32 33 34 34 37 48 | 29.26 |
+| 6 | `+gemm_fp8_tile` | 1026.7 | 32 32 32 33 34 34 36 49 | 29.14 |
+
+Read against arm 0 this looks like a 95 us win from `topk_route` alone. **It is not: arm 0 predates the sweep by 4.5
+hours, and a back-to-back pair in one window says the flag does nothing.** With the vectorization patch in the tree but
+every `IT_*` knob off, NODRY="" (it1, 08:25) and NODRY=`topk_route` (it2, 08:26) read
+
+    it1  topk node 28.94  wait 1.46  work 26.78  compressed 31 31 33 33 33 33 36 48
+    it2  topk node 28.53  wait 1.44  work 26.51  compressed 30 32 33 33 34 36 36 48
+
+-- 0.4 us apart on the node with the flag off and on. `indexer_topk` does not consult the generic `warm` flag at this
+size; its own `IT_NO_DRY`/`IT_DRY_N` bracket decides, so `NODRY=topk_route` is a no-op and arms 2, 4, 5, 6 are noise
+around arm 1 for the same reason. Arm 3 is a sick run (worst step p90 in the sweep), not `q_norm`.
+
+What does survive from the sweep is the node's cross-window range and what it is attached to. The same code path reads
+49.31 us at 03:43 and 28.5 us at 08:25, and **when it is 49 it is the last finisher in 7 of the 8 compressed attention
+launches** (topk end == kernel max end: 36.99/36.99, 36.64/36.64, 67.07/67.07, 49.60, 49.63, 50.14, 51.39), dragging
+those spans to 37-67 us against 22-24 us in the layers that carry no indexer. When it is 28.5 the last finisher in six
+of the eight is `sparse_attn` and the spans are 31-36; only `attn20` (47.8 us, node still last) remains gated by it. So
+the node's work duration is worth attacking -- it is on the critical path of the compressed launches in both states --
+but the same-window bound is the 31-36 us state, not the 67 us one.
+
+**The hazard this arm set exposed.** While these arms ran, three other sweep scripts were live on the same eight GPUs
+(`sp1`-`sp4` 08:16-08:22, `sd1`-`sd4` 08:03-08:09, `nodryall` from 08:26), and one arm's `sum_moe` read 1658 us against
+986 in the arm before it. Every step number after 08:03 is suspect, and only the it1/it2 pair survives because two
+topk nodes agreeing to 0.4 us cannot be a coincidence of contention. From here every arm takes a
+`pgrep -f e2e_decode.py` guard before it starts, on top of `wait_window.sh`.
+
+
+### 13.ar.99 topk's fill and select vectorized: 1.3 us of body, no span; the rotated mask compact loses again
+
+The small-batch `indexer_topk` (n = 31907 keys at pos 31906, one CTA of 256 threads, ~25 us of body) was the target.
+Three knobs went into the header, all off by default, so the tree's numerics do not change unless a build asks:
+
+- `IT_FILL_VEC`: the key fill reads 16 B per load and writes its 8 keys as one `uint4`. `ld16_relaxed` carries a
+  `"memory"` clobber, so a thread's 16 fills go one L2 round trip at a time; `ld16_poll` is the same instruction without
+  the clobber and they pipeline. The 8 half-word stores become one 16-B store.
+- `IT_SEL_VEC`: both radix passes read the keys 16 B at a time (8 keys a load) instead of 2 B. Same atomics, an eighth
+  of the load instructions.
+- the `IT_MASK=1` compaction's reads all land on one bank in every lane (a thread's run starts 256 B in, a multiple of
+  the 128-B bank sweep), a 32-way conflict -- the suspected reason 13.ar.94's bitmask compact lost. This version rotates
+  the word and the quarter-word by the lane id; the mask words are independent, so the read order is free.
+
+Equivalence was proven before any GPU time: a pure-Python re-implementation of the scalar and vector selects and of
+the rotated and unrotated mask compacts gives identical bits and identical lists for n in {1, 7, 8, 9, 255, 256, 257,
+1000, 2047, 2049, 3001} and for tie-heavy key sets, and every list is ascending and complete.
+
+Four arms, 40 layers, 12 repeats, `--task-times` on every arm, all in one quiet window, every arm bit-exact
+(relRMS 0.03816, scale 0.994483, resid 0.03776, argmax 343/343, |l| 2001.14):
+
+| arm | flags | topk node body | tail | the 8 compressed-layer spans | sum_attn |
+|---|---|---|---|---|---|
+| 1 | -- | 26.61 us | 0.70 | 31 32 33 33 34 35 36 47 | 1036.16 |
+| 2 | `FILL_VEC SEL_VEC` | **25.33** | 0.72 | 32 32 33 33 34 35 36 48 | 1026.78 |
+| 3 | `+MASK` (rotated) | 30.50 | 1.49 | 33 33 34 35 35 35 36 55 | 1049.41 |
+| 4 | `+MASK` repeat | 30.62 | 1.50 | 34 34 34 35 36 36 36 54 | 1045.92 |
+
+Three things to keep:
+
+1. **The vector fill and select are real and small.** The node's own body falls 26.61 -> 25.33 us (-4.8%), reproducible
+   to 0.1 us at the same n, and bit-exact. It does **not** move the launch: the compressed-layer spans are the same
+   within +-1 us. That is 13.ar.97's structural fact again -- in six of the eight compressed launches the last finisher
+   is `sparse_attn`, so shortening `indexer_topk` underneath it cannot show. The node is no longer the thing to shorten
+   until `sparse_attn` moves.
+2. **The rotation did not rescue the mask compact.** Two independent arms read 30.50 and 30.62 us, i.e. 5 us worse than
+   the select-based compaction, and the tail after the last stamp doubles (0.70 -> 1.50). So 13.ar.94's loss was not
+   only the bank conflict, or the rotation's `%`/`&` index arithmetic costs more than the conflict it removes.
+   `IT_MASK` stays off; the select-based compaction remains the default. (The arithmetic is cheap to test another way --
+   a rotation over quarters only, which needs no modulo -- but the tail says the compact's cost is not in its loads.)
+3. **The span sum is a +-10 us metric inside one window** (1036.2 / 1026.8 / 1049.4 / 1045.9), while the node body is a
+   +-0.1 us metric. For arms whose subject is a node, the node body is the signal and the span sum is only the
+   "did anything leak" check; arm 2's -9 us of sum_attn is inside the band.
+
+Operational note for the next sweep: the inter-arm guard `pgrep -f e2e_decode.py` matched **another session's watcher**
+(`for i in ...; do ... pgrep -c -f e2e_decode.py; done`), whose command line carries the literal string, and blocked the
+window's closing arm for nine minutes. Match the run itself (`bin/python -u e2e_decode[.]py`), not the bare name.
+
+In flight when this was written: arm 5 (a closing baseline for the same window) and the phase split, which brackets
+one stage per arm with the header's existing stamps -- 1 -> 2 the fill, 2 -> 4 the two select passes, 4 -> 5 the
+compaction. 13.ar.100 records them.
+

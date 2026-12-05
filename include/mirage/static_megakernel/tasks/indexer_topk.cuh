@@ -109,6 +109,18 @@ constexpr int IT_KEY_PINF = 0xFFFF; // above every bf16 key (a forced block)
 #ifndef IT_MASK
 #define IT_MASK 0
 #endif
+// (13.ar.99) IT_FILL_VEC: the key fill loads 16 B per load and stores its 8 keys as one uint4.
+// ld16_relaxed carries a "memory" clobber, so the 16 fills of a thread go one L2 round trip at a time
+// (472 cycles each); ld16_poll is the same instruction without the clobber and they pipeline. The 8
+// half-word stores become one 16-B store. Off by default.
+#ifndef IT_FILL_VEC
+#define IT_FILL_VEC 0
+#endif
+// (13.ar.99) IT_SEL_VEC: the radix passes read the keys 16 B at a time (8 keys a load) instead of two
+// bytes. Same atomics, an eighth of the load instructions. Off by default.
+#ifndef IT_SEL_VEC
+#define IT_SEL_VEC 0
+#endif
 
 // one 32-bit word per 32 positions, per thread: a thread owns whole words, so no atomics
 __host__ __device__ constexpr int it_mask_words(int cap) {
@@ -172,12 +184,39 @@ __device__ __forceinline__ void it_select(uint16_t const *keys,
   for (int pass = 0; pass < 2; pass++) {
     hist[tid] = 0; // 256 threads, 256 bins
     __syncthreads();
-    for (int i = tid; i < n; i += 256) {
-      uint32_t const key = keys[i];
-      if (pass == 0) {
-        atomicAdd(&hist[key >> 8], 1);
-      } else if ((key >> 8) == prefix) {
-        atomicAdd(&hist[key & 0xFFu], 1);
+    if (IT_SEL_VEC) { // 8 keys a load; the tail is the same scalar loop
+      uint4 const *const src = reinterpret_cast<uint4 const *>(keys);
+      int const nw = n >> 3;
+#pragma unroll 1
+      for (int wi = tid; wi < nw; wi += 256) {
+        uint4 const v = src[wi];
+        uint32_t const wv[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+          uint32_t const key = (wv[j >> 1] >> (16 * (j & 1))) & 0xFFFFu;
+          if (pass == 0) {
+            atomicAdd(&hist[key >> 8], 1);
+          } else if ((key >> 8) == prefix) {
+            atomicAdd(&hist[key & 0xFFu], 1);
+          }
+        }
+      }
+      for (int i = 8 * nw + tid; i < n; i += 256) {
+        uint32_t const key = keys[i];
+        if (pass == 0) {
+          atomicAdd(&hist[key >> 8], 1);
+        } else if ((key >> 8) == prefix) {
+          atomicAdd(&hist[key & 0xFFu], 1);
+        }
+      }
+    } else {
+      for (int i = tid; i < n; i += 256) {
+        uint32_t const key = keys[i];
+        if (pass == 0) {
+          atomicAdd(&hist[key >> 8], 1);
+        } else if ((key >> 8) == prefix) {
+          atomicAdd(&hist[key & 0xFFu], 1);
+        }
       }
     }
     __syncthreads();
@@ -241,13 +280,17 @@ __device__ __forceinline__ void it_compact(uint16_t const *keys,
     uint32_t *const my = mask + (size_t)threadIdx.x * nw;
     int ngt = 0, neq = 0;
     uint4 const *const src = reinterpret_cast<uint4 const *>(keys);
+    int const w0 = (int)(threadIdx.x % (unsigned)nw),
+              q0 = (int)(threadIdx.x >> 2) & 3; // the rotation: lanes, banks
 #pragma unroll 1
-    for (int w = 0; w < nw; w++) {
+    for (int ww = 0; ww < nw; ww++) {
+      int const w = (nw & (nw - 1)) ? (ww + w0) % nw : (ww + w0) & (nw - 1);
       int const base = lo + (w << 5); // 32 positions: 4 uint4
       int const qn = min(4, (hi - base + 7) >> 3);
       uint32_t m = 0;
 #pragma unroll
-      for (int q = 0; q < 4; q++) {
+      for (int qq = 0; qq < 4; qq++) {
+        int const q = (qq + q0) & 3;
         if (q < qn) {
           uint4 const v = src[(base >> 3) + q];
           uint32_t const wv[4] = {v.x, v.y, v.z, v.w};
@@ -350,17 +393,36 @@ __device__ __forceinline__ void indexer_topk_task(__nv_bfloat16 const *scores,
       // dry pass: stand-ins, a key per position
       unsigned char const *sb =
           reinterpret_cast<unsigned char const *>(scores + (size_t)t * CAP);
-      for (int i = 8 * tid; i < nd; i += 8 * 256) {
-        uint4 const v = real ? ld16_relaxed(sb + 2 * i)
-                             : make_uint4(i * 0x9E3779B9u,
-                                          i * 0x85EBCA6Bu,
-                                          i * 0xC2B2AE35u,
-                                          i * 0x27D4EB2Fu);
-        uint32_t const wv[4] = {v.x, v.y, v.z, v.w};
+      if (IT_FILL_VEC) { // 16 B a load, no clobber (the loads pipeline), one 16-B store
+#pragma unroll 4
+        for (int i = 8 * tid; i < nd; i += 8 * 256) {
+          uint4 const v = real ? ld16_poll(sb + 2 * i)
+                               : make_uint4(i * 0x9E3779B9u,
+                                            i * 0x85EBCA6Bu,
+                                            i * 0xC2B2AE35u,
+                                            i * 0x27D4EB2Fu);
+          uint32_t const wv[4] = {v.x, v.y, v.z, v.w};
+          uint32_t p[4];
 #pragma unroll
-        for (int j = 0; j < 8; j++) {
-          keys[i + j] =
-              (uint16_t)it_key((wv[j / 2] >> (16 * (j & 1))) & 0xFFFFu);
+          for (int j = 0; j < 4; j++) {
+            p[j] = it_key(wv[j] & 0xFFFFu) | (it_key(wv[j] >> 16) << 16);
+          }
+          *reinterpret_cast<uint4 *>(keys + i) =
+              make_uint4(p[0], p[1], p[2], p[3]);
+        }
+      } else {
+        for (int i = 8 * tid; i < nd; i += 8 * 256) {
+          uint4 const v = real ? ld16_relaxed(sb + 2 * i)
+                               : make_uint4(i * 0x9E3779B9u,
+                                            i * 0x85EBCA6Bu,
+                                            i * 0xC2B2AE35u,
+                                            i * 0x27D4EB2Fu);
+          uint32_t const wv[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+          for (int j = 0; j < 8; j++) {
+            keys[i + j] =
+                (uint16_t)it_key((wv[j / 2] >> (16 * (j & 1))) & 0xFFFFu);
+          }
         }
       }
     }
