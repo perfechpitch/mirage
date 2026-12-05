@@ -67,11 +67,22 @@ __host__ __device__ constexpr size_t it_cta_scratch_bytes(int tokens, int ktop,
     }                                                                          \
   }
 
-// (13.ar.95 probes) IT_NO_DRY skips this task's warm-up pass (the stand-in select) so the wait alone is
-// measured; IT_SPIN_PRE_NS delays the release (and the exit), IT_SPIN_POST_NS only the exit -- the pair
-// tests whether indexer_topk's publish or its occupancy is on the step's chain. Inert at the defaults.
+// (13.ar.96) IT_DRY_N: with the warm-up pass kept, bound it. Its only job is to execute every loop body
+// once, so IT_DRY_N runs it on the first IT_DRY_N keys, never below k so the select is still a valid k-th
+// largest. Measured at 2048: 9.2 us on the node for 0.7 us of the 4.46 it could recover, so keeping it is
+// not the default; 0 = all n, which is the pre-13.ar.96 behaviour.
+#ifndef IT_DRY_N
+#define IT_DRY_N 0
+#endif
+
+// (13.ar.96) IT_NO_DRY skips this task's warm-up pass. The pass exists to put the code in the instruction
+// cache before the real pass, and it has to walk all n stand-in keys to do it: 26.46 us at n = 15953, and
+// what it buys is 4.46 us off the real pass (22.05 warm against 26.51 cold). It only pays if several real
+// tasks follow it on the same SM (the `warm` argument is per SM), and at T = 1 with one CTA there is exactly
+// one -- so at B = 1 the default is to skip it. Bounded instead of skipped is worse still: IT_DRY_N = 2048
+// costs 9.2 us on the node and saves 0.7 of the 4.46.
 #ifndef IT_NO_DRY
-#define IT_NO_DRY 0
+#define IT_NO_DRY (T == 1)
 #endif
 #ifndef IT_SPIN_PRE_NS
 #define IT_SPIN_PRE_NS 0
@@ -325,6 +336,9 @@ __device__ __forceinline__ void indexer_topk_task(__nv_bfloat16 const *scores,
 #pragma unroll 1
   for (int pass = (warm || IT_NO_DRY) ? 1 : 0; pass < 2; pass++) {
     bool const real = pass == 1;
+    // the dry pass has stand-ins, so it only needs to reach every loop body once; the real pass uses n
+    int const nd = (!real && IT_DRY_N && n > IT_DRY_N) ? IT_DRY_N : n;
+    int const kd = real ? k : min(k, nd);
     if (real) {
       if (tid == 0) {
         cnt_wait(s_cnt + t, s_target); // indexer_score's chunk tasks of token t
@@ -336,7 +350,7 @@ __device__ __forceinline__ void indexer_topk_task(__nv_bfloat16 const *scores,
       // dry pass: stand-ins, a key per position
       unsigned char const *sb =
           reinterpret_cast<unsigned char const *>(scores + (size_t)t * CAP);
-      for (int i = 8 * tid; i < n; i += 8 * 256) {
+      for (int i = 8 * tid; i < nd; i += 8 * 256) {
         uint4 const v = real ? ld16_relaxed(sb + 2 * i)
                              : make_uint4(i * 0x9E3779B9u,
                                           i * 0x85EBCA6Bu,
@@ -354,15 +368,15 @@ __device__ __forceinline__ void indexer_topk_task(__nv_bfloat16 const *scores,
     if (real) {
       IT_MARK(2)
     }
-    if (k > 0) {
+    if (kd > 0) {
       uint32_t tk;
       int gt;
       it_select(
-          keys, n, k, hist, tk, gt STAGE_STAMP_ARG(real ? stamp : nullptr));
+          keys, nd, kd, hist, tk, gt STAGE_STAMP_ARG(real ? stamp : nullptr));
       if (real) {
         IT_MARK(4)
       }
-      it_compact(keys, n, tk, k - gt, red, imask, [&](int i, int j) {
+      it_compact(keys, nd, tk, kd - gt, red, imask, [&](int i, int j) {
         if (real) {
           sel[j] = i;
         }

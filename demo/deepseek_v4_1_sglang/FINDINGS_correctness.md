@@ -13335,3 +13335,68 @@ last-one detection reads that counter. `IT_MASK` is kept at its default 0, and i
 because `smem_launch_bytes` takes the max over nodes and `gemm_fp8_tile` (FP8_SMEM, capped by the 227 KB ring
 budget) is far above `indexer_topk`'s 38.5 KB.
 
+## 13.ar.96 indexer_topk's 27 us "wait" was its own warm-up pass; skipping it is bit-exact and 120 us of p10
+
+13.ar.94 ended by saying that 54 pct of this node is a wait for `indexer_score`. That was wrong, and the way it was
+wrong matters: the segment it timed as the wait (`start -> mark 1`) is the task's **dry pass**, the stand-in select the
+warm-up mechanism runs before the real one. Mark 1 sits after both, so `start -> 1` is the dry pass plus the wait, and
+the wait alone is 1.3 us of the 49.
+
+**The mechanism.** `static_schedule.py` declares a `bool warm_<node> = false` per SM per launch and passes it to the
+task, setting it true after the node's first task runs on that SM ("false for the node's first task on this SM: its
+code is not in the instruction cache yet"). The task therefore runs the whole select and compaction once on stand-in
+keys, then again on the real ones. The intent is that the stand-in run pays the cold-code cost so the real run does
+not.
+
+**It cannot pay here, because there is one task.** At T = 1 with one CTA there is exactly one real task per SM, so the
+warm-up always runs and is never amortised. Measured with `IT_NO_DRY`, 40 layers, medians of the 8 compressed layers:
+
+| | node | share |
+| --- | --- | --- |
+| dry pass (`start -> 1`, minus the 1.3 us wait) | **26.46** | 54 pct |
+| wait for `indexer_score` | **1.30** | 3 pct |
+| keys fill + `it_select` + `it_compact` (the real pass) | 26.51 | 55 pct |
+| list out + release | 0.70 | 1 pct |
+
+And what the warm-up buys: the real pass is 22.05 us with the code warm and 26.51 cold. **It pays 26.46 to save
+4.46.** `IT_DRY_N` (bound the pass, every loop body still executes once) is worse than either extreme: bounding it to
+2048 keys costs 9.2 us on the node and recovers 0.7 of the 4.46.
+
+**On the chain.** `IT_SPIN_PRE_NS = 100000` delays the release and the exit by 100 us per task, and the step goes
+3314.8 -> 4119.7: +805 us for 8 layers, i.e. **each microsecond of this node's tail is a microsecond of step**, so what
+the dry pass costs is not absorbed.
+
+**The paired result.** Latin square `c0 n0 d0 d1 n1 c1`, 40 layers, 10 reps, p10 (the mean is polluted by the
+intermittent stall this ledger tracks):
+
+| arm | variant | median step | p10 |
+| --- | --- | --- | --- |
+| c0 | full dry pass (before) | 3316.4 | 2299.8 |
+| n0 | no dry pass | 3289.1 | **2209.7** |
+| d0 | dry bounded to 2048 | 3277.7 | 2234.4 |
+| d1 | dry bounded to 2048 | 3277.9 | 2236.1 |
+| n1 | no dry pass | 3293.0 | **2205.8** |
+| c1 | full dry pass (after) | 3316.9 | 2299.8 |
+
+`c0` and `c1` return 2299.8 exactly, so p10 is the usable statistic here and the difference is real: **-92 us**.
+Bit-exactness: 7769 of 7769 dumped tensors identical between `n0` and `c0`, which is expected -- the dry pass writes
+stand-ins that the real pass overwrites over `[0, n)`, and only the real pass writes `sel`.
+
+**Shipped default.** `IT_NO_DRY` is now `(T == 1)` in the task header, so B = 1 skips the warm-up and a multi-token
+build (where one SM does get several tasks) keeps it. `IT_DRY_N` stays available at 0. Three default 40-layer runs, no
+flags:
+
+| run | median | p10 | p90 | gate |
+| --- | --- | --- | --- | --- |
+| 1 | 3246.1 | 2181.2 | 3260.5 | relRMS 0.03816, argmax 343/343, 80 nodes, 7769/7769 identical |
+| 2 | 3823.6 | 2576.9 | 4505.8 | same dumps; an instance of the ~18 ms stall |
+| 3 | 3254.0 | 2177.1 | 3257.4 | same |
+
+Against the same session's `c0`/`c1` on the same node: median 3316.4/3316.9 -> 3246.1/3254.0 (**-70 us**) and p10
+2299.8 -> 2181.2/2177.1 (**-120 us**), `min` 2176.
+
+**The generalisation to chase.** `warm` is per SM, and the same `dry=` mechanism is declared on other task types
+(`static_megakernel.py` passes `dry=True` / `dry=fused` to `_add_node`). Any node that gets one task per SM at B = 1
+pays the same non-amortised warm-up. That is the same question as the open "fixed per-task entry cost" in front of
+`sparse_attn`, and it is the next thing to measure with this now-working bracket.
+
