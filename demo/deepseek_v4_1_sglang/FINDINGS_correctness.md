@@ -12663,3 +12663,86 @@ prefetch all fail to move, and `hc_post_combine` is optimal at `HC_PARTS=4`. The
 34.86 / 33 / 8 = 13.4 pct of peak, and the objective asks for 80 pct (a 5.45 us span). The step target is met; the
 utilisation target is not, and the evidence for why is in the six findings above rather than in a shortage of
 measurements.
+
+## 13.ar.76 The objective's own basis already moved: 14 pct -> 21.8 / 19.1 pct
+
+Every utilisation figure in this log was quoted as 34.86 MB over a ~35.6 us mean span, i.e. 12.2 pct. That is a
+model-wide mean and it is not the basis the objective states. The objective's 14 pct is 50.5 MB (the two swa layers,
+L0 and L13) over 43 us. Measured on that same basis the shipped build is:
+
+| | objective | shipped |
+| --- | --- | --- |
+| L0 span | 43 us | 29.0 us |
+| L0 utilisation | 14 pct | 21.8 pct |
+| L13 span | 43 us | 33.0 us |
+| L13 utilisation | 14 pct | 19.1 pct |
+
+So the two heaviest layers are at 19-22 pct, a 40 pct relative gain on the objective's own numbers, while the
+model-wide mean stays 12.2 pct because the span is uneven. Reporting only the mean hid the progress and, worse, hid
+where the remaining time is.
+
+## 13.ar.77 Per-layer spans invert the priority: the 8 index layers are the problem, not the window layers
+
+Span and utilisation by layer class, from the per-task device times:
+
+| layer | MB | span us | utilisation |
+| --- | --- | --- | --- |
+| L0 | 50.5 | 29.0 | 21.8 pct |
+| L13 | 50.5 | 33.0 | 19.1 pct |
+| L2 / L8 / L14 | 48.1 | 45.8 / 49.0 / 46.4 | 13.1 / 12.3 / 13.0 pct |
+| L20 | 43.1 | 72.1 | 7.5 pct |
+| window (30 layers) | 31.8 | ~30.9 | ~12.9 pct |
+
+The 8 index layers carry the most weight (48.1 MB) and the longest spans, 1.7-2.3x a window layer. L20 is worst:
+43.1 MB in 72.1 us, 7.5 pct. Anything that shortens an index layer's span moves more bytes per us than the same
+saving on a window layer, and it is where the room is.
+
+## 13.ar.78 indexer_topk decomposed: the select is 11-19 us, waiting for the scores is 18-28 us
+
+indexer_topk is one task per token, so at B=1 it is a single CTA, and it is the index layers' serial tail. Its stage
+marks were read with IT_STAMP0=1 IT_STAMP1=7 (through --task-times and E2E_ARGS, and it needs DSV41_STATIC_TIMING=1):
+
+| layer | busy us | wait for scores | fill + select + compact | tail |
+| --- | --- | --- | --- | --- |
+| L2 | 38.14 | 20.74 | 12.03 | 5.22 |
+| L8 | 36.54 | 20.03 | 11.14 | 5.22 |
+| L14 | 35.36 | 18.34 | 11.87 | 4.99 |
+| L24/28/32/36 | ~50 | 26-28 | 15.7-16.6 | 7.5-7.8 |
+| L20 | 68.64 | 27.94 | 18.53 | 21.89 |
+
+Two corrections follow. First, the radix select is not where the time is: two 8-bit passes plus the key fill plus the
+compaction come to 11-19 us, so a faster select has at most that to win, and the wait for indexer_score's whole fan-in
+(63-125 chunk tasks, all of them, before one task can start) is 54 pct of the node. Second, L20's tail is not a tail:
+after releasing it runs a second full radix select over the 1/8 block keys to write candidates_out for the Reindex
+layers (21.89 us against 5-8 us elsewhere). It sits after the release, so it delays nothing downstream, but it is
+30 pct of L20's own span.
+
+## 13.ar.79 Faster atomics in the select are a loss, and that is a proof the atomics were never the bottleneck
+
+The select's hot loop is 256 threads x 125 iterations of a shared-memory atomicAdd into 256 bins, and the indexer's
+scores concentrate, so same-address serialisation looked like the cost. Three ways to cut it were measured end to end,
+paired against the same baseline build:
+
+| variant | mean step | delta |
+| --- | --- | --- |
+| default (IT_CTAS=1) | 2899-2902 us | - |
+| warp-aggregated add (match_any + popc, 0 B extra smem) | 3354.2 us | +455 |
+| IT_CTAS=2 (positions split across CTAs) | 3354.8 us | +448 |
+| IT_CTAS=4 | 3137.2 us | +237 |
+| IT_CTAS=8, cluster variants | does not compile | CSRC layers stay on the 1-CTA path |
+
+Both reduce same-address traffic and both are slower, which rules out atomics as the bottleneck: if they were, cutting
+them could not cost 455 us. The warp-aggregated arm pays match/popc/ffs instructions plus the divergence they add for
+a contention that is not there; the split arms pay a cross-CTA histogram reduction and still serialise on the
+release. Together with 13.ar.78 this closes the select as a lever.
+
+## 13.ar.80 Measurement discipline: a fresh compile is not a slowdown, and it had to be proved
+
+The three arms above all landed 237-455 us above the baseline, and every one of them was also a fresh compile, while
+the 2899-2902 us runs reused a cached binary (static_cache_hop_a/<hash>). A comment-only edit to indexer_topk.cuh (no
+semantic change, new translation-unit hash, forced rebuild, 1.7 min) measured 2901.7 us. The compile is neutral, so
+the deltas above are real regressions and not build artefacts. Do this whenever several arms share an offset: change
+nothing but the hash and measure.
+
+Also recorded, because both silently produced no data: --task-times reaches e2e_decode.py through E2E_ARGS, not
+through run_e2e40.sh's own arguments; and it writes nothing at all unless DSV41_STATIC_TIMING=1.
