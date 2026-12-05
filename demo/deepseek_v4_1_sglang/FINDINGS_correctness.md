@@ -13023,16 +13023,18 @@ The two shapes do it differently and both are fully serial:
 
 - `s = 0`, the window: the 4-round loop reads global straight into registers, 4 rounds with a full HBM latency each
   (measured: `/tmp/ht8A.json` `start -> SA_MARK(0)` = 12.96-13.79 us on plain layers).
-- `s > 0`, a compressed pair: `sa_stage_k<128>` issues `cp.async`, then `cp.async.wait_all` immediately, then
-  `sa_unpack_k` dequantizes into `ks`. Nothing overlaps: 75 KB in, 128 KB of shared writes, two dependent round trips.
+- `s > 0`, a compressed pair: a chain of 16 dependent global loads per warp, one row on the wire at a time (13.ar.90
+  corrects this bullet: the layers are `V4`, so there is no `cp.async` staging here at all).
 
 The window prefetch above the `s = 0` loop does not reach it: `SA_NO_PF_WIN=1` leaves `start -> SA_MARK(1)` at 14.02 us
 on L5 against 14.02 (mean step 3002.4 against 2833.9, so the prefetch is worth its 168 us elsewhere, just not here --
 it is issued immediately before the rounds that need it).
 
-Moving the `s = 0` dequant past the input waits (`SA_WIN_LATE`, a temporary flag) does work where it applies: L0's
-`start -> SA_MARK(10)` falls from 14.91 to 1.95 us, i.e. the same 64 KB costs 2 us once the prefetch has lead.
-It changes nothing at the step, and the reason is worth recording: **only 2 of the 40 layers are `NC == 0`** (L0, L1,
+Moving the `s = 0` dequant past the input waits (`SA_WIN_LATE`, a temporary flag) changes nothing: L0's
+`start -> SA_MARK(10)` falls from 14.91 to 1.95 us, but `SA_MARK(10)` is after q's parts and the dequant moved into the
+next bracket, so `SA_MARK(10) -> SA_MARK(1)` rises from 0.38 to 13.82 and the prologue is 15.77 instead of 15.29. The
+1.95 is q, not the dequant: giving the bring-in prefetch lead does not make it cheaper (13.ar.90). It changes nothing at
+the step anyway, and the reason is worth recording: **only 2 of the 40 layers are `NC == 0`** (L0, L1,
 `swa`). The schedule shows the rest as `[1, 2, 5]` with `NC = 512` (`L3 [1, 2, 5] [8, 512, 128, 64, ..., 512, 16128, 1]`),
 so their 4 compressed tasks each run the `s > 0` shape instead, and `sa_bf16k` is false for them (`H / HL = 2 <
 NC / 128 = 4`), so the pair is staged in the task rather than dequantized once per token. `SA_WIN_LATE` was reverted
@@ -13065,3 +13067,83 @@ tracks `sparse_attn` in every row, by up to 4.3 us on L1. So the 12 us bring-in 
 Next: pipeline the bring-in instead of shortening it -- `cp.async` group 0 committed, group 1 in flight, unpack group 0,
 then group 1, for both the `s > 0` stage/unpack and the `s = 0` rounds. 128 rows of 586 B is 4 chunks of 32; the
 expected shape is two round trips instead of one, and the number to beat is the 11.7-14.6 us above.
+
+## 13.ar.90 the 12 us is 16 dependent global loads, and it is not the span
+
+13.ar.89 described the `s > 0` prologue as `cp.async` staging plus a wait plus an unpack, and prescribed pipelining it.
+Both halves of that were wrong, and the measurements that settle it are cheap enough to have been run first.
+
+**The staging is a no-op and the dequant is not a dequant.** A mark after `cp.async.wait_all` (`SA_MARK(47)`), read as
+`SA_STAMP0=47 SA_STAMP1=0`, splits the pair's prologue in two (`/tmp/stg.json`, 40 layers, 76-80 samples a row):
+
+| bracket | us |
+| --- | --- |
+| start -> `SA_MARK(47)` (stage and its wait) | 1.86 |
+| `SA_MARK(47)` -> `SA_MARK(0)` (the unpack) | 10.35 |
+
+1.86 us is too fast for 2304 `cp.async` of 16 B against a flushed L2, and the reason is `V4`: `kv_post`'s params are
+`[512, 128, 64, 507307272, 1]`, so the last one, which is `sparse_attn_task`'s `V4` template argument, is 1. With `V4`
+both `sa_stage_k` and `sa_unpack_k` take their `if constexpr (V4)` branch, which never touches the staging area: the
+unpack is
+
+```
+for (int r = w; r < KEYS; r += 8) sa_v4_load16(cache, ids[pair * KEYS + r], l, ks + r * SA_QLD + 16 * l);
+```
+
+under `#pragma unroll 1` -- 16 rows a warp, each a global load whose address comes from another global load (`ids[...]`),
+with no second row in flight. 16 x ~640 ns is the 10.3 us.
+
+Three probes agree that the arithmetic is irrelevant and that this is the only cost:
+
+- `SA_NDQ=1` replaces the e2m1/e4m3 math in `sa_dequant_rows` with the raw bytes: 10.34 against 10.35, no change.
+- `SA_NDQ=1`'s logits are **bit-identical** to the control's (1552 dumped tensors, 0 differ), because with `V4` that
+  function is not compiled into the task at all -- which is what proves the branch, independently of the params.
+- marking the unpack's own end (`SA_MARK(48)`) gives 10.3 for the call and 0.1 for everything after it, so the whole
+  10.3 is inside the 16-row loop.
+
+So the fix is not a pipeline over a staging buffer; it is to stop having one row in flight.
+
+**Batching four rows does shorten the node, and does not shorten the step.** `SA_V4_PIPE` splits `sa_v4_load16` into
+`sa_v4_issue` and `sa_v4_place` and runs four rows' loads before any of them converts, in both shapes (the compressed
+pair's 16 rows, and the `s = 0` window's 4 rows a round). The node moves: `SA_MARK(47) -> SA_MARK(0)` falls from 10.35
+to 7.31 us, and the pair's task from 21.2 to 20.3. Paired 40-layer arms, alternating `0 1 1 0`, 20 reps
+(`/tmp/v4pipe.log`):
+
+| arm | `SA_V4_PIPE` | p10 us | mean us | relRMS | argmax |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 0 | 2301.9 | 2825.0 | 0.03816 | 343/343 |
+| 2 | 1 | 2322.4 | 2832.1 | 0.03816 | 343/343 |
+| 3 | 1 | 2326.5 | 2832.7 | 0.03816 | 343/343 |
+| 4 | 0 | 2303.8 | 3216.0 (the 18 ms stall) | 0.03816 | 343/343 |
+
+p10 is 20 us *worse*, which the node measurement cannot explain and the span can. Counting, per layer, which node ends
+last (`/tmp/v4p1.json` control against `/tmp/v4p2.json`):
+
+| | `sparse_attn` ends last | margin of the last node over `sparse_attn` |
+| --- | --- | --- |
+| `SA_V4_PIPE=0` | 24/40 layers | median 1.5 us, max 32.5 (L20) |
+| `SA_V4_PIPE=1` | 0/40 layers | median 2.1 us, max 38.4 (L20) |
+
+The batching does exactly what it was meant to: it takes `sparse_attn` off the critical path on all 40 layers. There was
+only 0-1.5 us of headroom to take, because `hc_post_combine` was already ending within a microsecond of it. So 13.ar.89's
+"the span really does follow `sparse_attn`" holds only where the two are tied within noise, and the 12 us bring-in is
+worth at most the ~1.5 us by which `sparse_attn` led. The 20 us regression is the price of 4 rows in registers in the
+window loop, which is not worth paying for 1.5.
+
+`SA_V4_PIPE` is kept, defaulted to 0, because it is the prerequisite for the node below: once `hc_post_combine` is shorter
+than `sparse_attn` again, this is a 3 us a layer saving that has already been written and checked bit-exact.
+
+## 13.ar.91 the span is `hc_coef` -> `hc_post_combine`, two single-CTA nodes back to back
+
+With `sparse_attn` out of the way the last node on 40/40 layers is `hc_post_combine`, and it starts as soon as `hc_coef`
+ends: L4 `hc_coef` 0.00 -> 10.00, `hc_post_combine` 10.11 -> 21.38; L5 0.00 -> 10.47, 10.59 -> 21.95; L6 0.00 -> 10.24,
+10.24 -> 22.30. So the layer's span is these two in series, 11 us and 11 us.
+
+`hc_coef`'s grid is `[1, 1, 1]`: **one CTA, one SM, 11 us**, doing the token's sum of squares over `HC * H` (80 values a
+thread over 256 threads), the `KS` K parts of the mixes, and then Sinkhorn on warp 0's lanes. `hc_post_combine` is
+`[4, 1, 1]` at `HC_PARTS=4`, which 13.ar.81 already measured as its optimum (8 costs 7 us, 16 costs 92 us), so it has no
+headroom left at this structure.
+
+That makes `hc_coef` the only untouched item on the span path, and 11 us on a single SM for 20480 values is the same
+shape of problem as `sparse_attn`'s: a serial node with one unit of parallelism. Nothing was changed here; it is what the
+next experiment has to open.

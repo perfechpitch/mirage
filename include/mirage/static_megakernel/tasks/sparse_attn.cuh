@@ -507,6 +507,16 @@ __device__ __forceinline__ void sa_q_parts(float const *part,
 #ifndef SA_DRY_PASS
 #define SA_DRY_PASS 0
 #endif
+// (13.ar.90) SA_V4_PIPE: the V4 reader's rows' loads batched, 4 in flight, instead of one row at a time.
+// sa_v4_load16 is a dependent global load per row and the loops around it carried #pragma unroll 1, so a warp's 16
+// rows cost 16 round trips: 10.35 us of a compressed pair's task (SA_MARK(47) -> SA_MARK(0)) against 1.86 for
+// everything before it. Batching takes that to 7.31 us and takes sparse_attn off the critical path on 40/40 layers --
+// where hc_post_combine then ends 2.1 us later, which is the whole of what it can buy. At the step it measured 20 us
+// worse on p10 (2322.4/2326.5 against 2301.9/2303.8, paired 0 1 1 0) for 4 rows of registers, so it is off. It is the
+// prerequisite for shortening hc_post_combine first: then this is a 3 us a layer saving already verified bit-exact.
+#ifndef SA_V4_PIPE
+#define SA_V4_PIPE 0
+#endif
 #define SA_DMARK(p)                                                            \
   if (pass == SA_DRY_PASS) {                                                   \
     SA_MARK(p)                                                                 \
@@ -642,6 +652,39 @@ __device__ __forceinline__ void sa_v4_load16(
     auto const *rope = row + 448 + (l - 28) * 32;
     a = ld16_relaxed(rope);
     b = ld16_relaxed(rope + 16);
+  }
+  reinterpret_cast<uint4 *>(dst)[0] = a;
+  reinterpret_cast<uint4 *>(dst)[1] = b;
+}
+
+// (13.ar.91) sa_v4_load16 split into its load (issue) and its conversion (place), so a group of rows' loads is in
+// flight together instead of one round trip per row. issue leaves a = b = 0 for id < 0, which place then writes as
+// the zeros sa_v4_load16 writes.
+__device__ __forceinline__ void sa_v4_issue(unsigned char const *cache, int id,
+                                            int l, uint4 &a, uint4 &b,
+                                            uint32_t &sf) {
+  a = make_uint4(0, 0, 0, 0);
+  b = a;
+  sf = 0;
+  if (id >= 0) {
+    auto const *row = sa_v4_data(cache, id);
+    if (l < 28) {
+      auto const *sfp = row - (id % 128) * 576 + 128 * 576 + (id % 128) * 8;
+      a = ld16_relaxed(row + 16 * l);
+      sf = sfp[l / 4];
+    } else {
+      auto const *rope = row + 448 + (l - 28) * 32;
+      a = ld16_relaxed(rope);
+      b = ld16_relaxed(rope + 16);
+    }
+  }
+}
+
+__device__ __forceinline__ void sa_v4_place(uint4 a, uint4 b, uint32_t sf,
+                                            int l, int id, __nv_bfloat16 *dst) {
+  if (id >= 0 && l < 28) {
+    sa_dequant16(a, (int)sf, dst);
+    return;
   }
   reinterpret_cast<uint4 *>(dst)[0] = a;
   reinterpret_cast<uint4 *>(dst)[1] = b;
@@ -1003,9 +1046,31 @@ __device__ __forceinline__ void sa_unpack_k(unsigned char const *cache,
     int const l = threadIdx.x & 31, w = threadIdx.x >> 5;
     auto *ks = gk ? gk : reinterpret_cast<__nv_bfloat16 *>(sm + SA_OFF_K);
     if (!real) return; // keep the dry pass's existing stand-in K in ks
+    if (SA_V4_PIPE) {
+      // (13.ar.91) 16 rows a warp (r = w, then + 8), 4 of their loads in flight: 4 round trips instead of 16
+      constexpr int RPW = KEYS / 8, G = 4;
+#pragma unroll 1
+      for (int base = 0; base < RPW; base += G) {
+        uint4 a[G], b[G];
+        uint32_t sf[G];
+        int id[G];
+#pragma unroll
+        for (int g = 0; g < G; g++) {
+          int const r = w + 8 * (base + g);
+          id[g] = ids[pair * KEYS + r];
+          sa_v4_issue(cache, id[g], l, a[g], b[g], sf[g]);
+        }
+#pragma unroll
+        for (int g = 0; g < G; g++) {
+          int const r = w + 8 * (base + g);
+          sa_v4_place(a[g], b[g], sf[g], l, id[g], ks + r * SA_QLD + 16 * l);
+        }
+      }
+    } else {
 #pragma unroll 1
     for (int r = w; r < KEYS; r += 8) {
       sa_v4_load16(cache, ids[pair * KEYS + r], l, ks + r * SA_QLD + 16 * l);
+    }
     }
   }
 }
@@ -1275,7 +1340,15 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
         sa_stage_k<CK, V4>(ccache, ids, s - 1, true, sm);
         asm volatile("cp.async.wait_all;" ::: "memory");
         __syncthreads();
+#ifdef STATIC_TIMING_BUILD
+        // (measurement, 13.ar.90) start -> 47 is the pair's stage and its wait, 47 -> SA_MARK(0) the dequant
+        SA_MARK(47)
+#endif
         if constexpr (!V4_TILE) sa_unpack_k<CK, V4>(ccache, ids, s - 1, true, sm);
+#ifdef STATIC_TIMING_BUILD
+        __syncthreads();
+        SA_MARK(48)
+#endif
       }
     }
   }
@@ -1288,14 +1361,33 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
   for (int h = key0 / 32; !V4_TILE && win && h < key1 / 32; h++) {
     uint4 v[4];
     uint32_t s[4];
+    // (13.ar.91) SA_V4_PIPE: this round's 4 rows' loads issued before any of them is converted. As one row at a time
+    // (sa_v4_load16 in the store loop below) a round is 4 dependent round trips: measured 3.6 us of the window's
+    // 14.59, and 4 rows in flight make it one.
+    uint4 pa[4], pb[4];
+    uint32_t ps[4];
+    int pid[4];
 #pragma unroll
     for (int i = 0; i < 4; i++) {
       int const li = w + 8 * (4 * h + i);
+      pid[i] = -1;
       if (li < W - 1 && li >= lo) {
         if constexpr (!V4) {
           unsigned char const *row = cache + (size_t)wr[W - 1 - li] * ROW;
           v[i] = *reinterpret_cast<uint4 const *>(row + 16 * l);
           s[i] = row[D + l / 2];
+        } else if (SA_V4_PIPE) {
+          pid[i] = wr[W - 1 - li];
+          sa_v4_issue(cache, pid[i], l, pa[i], pb[i], ps[i]);
+        }
+      }
+    }
+    if constexpr (V4) {
+      if (!SA_V4_PIPE) {
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+          int const li = w + 8 * (4 * h + i);
+          if (li < W - 1 && li >= lo) pid[i] = wr[W - 1 - li];
         }
       }
     }
@@ -1304,8 +1396,10 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
       int const li = w + 8 * (4 * h + i);
       __nv_bfloat16 *dst = ks + li * SA_QLD + 16 * l;
       if (li < W - 1 && li >= lo) {
-        if constexpr (V4) sa_v4_load16(cache, wr[W - 1 - li], l, dst);
-        else sa_dequant16(v[i], s[i], dst);
+        if constexpr (V4) {
+          if (SA_V4_PIPE) sa_v4_place(pa[i], pb[i], ps[i], l, pid[i], dst);
+          else sa_v4_load16(cache, pid[i], l, dst);
+        } else sa_dequant16(v[i], s[i], dst);
       } else if (li < W - 1) {
         reinterpret_cast<uint4 *>(dst)[0] = make_uint4(0, 0, 0, 0);
         reinterpret_cast<uint4 *>(dst)[1] = make_uint4(0, 0, 0, 0);
@@ -1400,6 +1494,7 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
         __syncthreads();
         if (real) {
           SA_MARK(20)
+          SA_MARK(47)
         }
         if constexpr (!V4_TILE) sa_unpack_k<CK, V4>(ccache, ids, s - 1, real, sm);
       }
