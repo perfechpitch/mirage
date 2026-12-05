@@ -12746,3 +12746,9 @@ nothing but the hash and measure.
 
 Also recorded, because both silently produced no data: --task-times reaches e2e_decode.py through E2E_ARGS, not
 through run_e2e40.sh's own arguments; and it writes nothing at all unless DSV41_STATIC_TIMING=1.
+
+13.ar.80 continued -- where the occasional stall actually sits. Across the 26 archived 20-rep runs, three carried a
+stall: fin2 at step 20 (18147.6 us), itc1 at steps 19-20 (8634.2 / 13141.6), ic1 at step 20 (17097.5). Every one is in
+the last two steps; none is mid-run. So the outlier is a property of the end of the timed loop, not of the replay, and
+the rule for reading a mean is: drop the final step (or use >= 30 reps) and compare trimmed means. With that, the
+26 runs separate cleanly into the shipped default at 2898-2908 us and each real regression at its own offset.
