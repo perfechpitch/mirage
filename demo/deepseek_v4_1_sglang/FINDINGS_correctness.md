@@ -13278,3 +13278,60 @@ span of 36.0-36.8 on those layers: **most of the node is already hidden behind `
 headroom on L2/L8/L14/L20/L24/L28/L32/L36 is 3.17 us on L2 and 0.19 on L14 rather than the 16.67 the median over the
 eight suggests. L20's 17.54 and L36's 17.54 are the real ones.
 
+## 13.ar.94 indexer_topk: a vectorized bitmask compaction is bit-exact and 1.7 us slower, and the node's 49 us is 54 pct waiting
+
+The previous section closed the select's atomics and the multi-CTA split. Two of the three cost centres were still
+described by ranges taken from a single dump (`select 6.9-12.0`, `compaction 7.7-24.2`), so the next step was to
+rebuild the compaction and to measure the interior properly. Both are done here.
+
+**`IT_MASK`: the compaction in one vectorized pass, and it does not pay.** `it_compact` read all n keys twice, two
+bytes at a time: once to count the keys above tk per thread, once to emit. The replacement reads 8 keys per `uint4`,
+sets a bit per key >= tk into a shared mask (a thread owns whole 32-bit words, so no atomics), and the emission walks
+only the set bits -- `k` plus the ties at the threshold, not n. Every thread's run is a multiple of 32 positions, so
+ascending set bits are position order, which is the order the output already has. The selection is unchanged and the
+dump confirms it: 1552 of 1552 tensors identical.
+
+Paired `0 1 1 0`, 40 layers, 12 reps, `indexer_topk`'s own duration in each arm:
+
+| arm | `IT_MASK` | node median | mean step | p10 |
+| --- | --- | --- | --- | --- |
+| 1 | 0 | 49.49 | 2831.9 | 2299.8 |
+| 2 | 1 | **50.90** | 2852.3 | 2320.3 |
+| 3 | 1 | **50.74** | 2851.4 | 2318.2 |
+| 4 | 0 | 48.82 | (4357.4) | 2299.6 |
+
+The compaction's element work is 8x cheaper in loads and about 30x cheaper in emission iterations, and the node is
+1.7 us slower: the mask stores, the re-read of `keys[i]` for each set bit, and the extra code cost more than the two
+scalar passes did. Arm 4's mean is the intermittent stall this ledger already tracks; its p10 (2299.6) matches arm 1.
+
+**That closes the element loops.** With `IT_AGG` (13.ar.93) making the select's atomics cheaper and slower, and
+`IT_MASK` making the compaction's loops cheaper and slower, the elements of both are not where the time is.
+
+**Where the time is.** `IT_MARK` points 1 (scores ready, after `cnt_wait`), 2 (keys filled), 4 (after `it_select`),
+5 (after `it_compact`), read from `stage0`/`stage1` of every task. Four builds, 40 layers, 10 reps, medians of the
+8 compressed layers (n=8 each, 40-layer build):
+
+| segment | us | share | min-max |
+| --- | --- | --- | --- |
+| wait for `indexer_score` (start -> 1) | **27.18** | **54 pct** | 18.88-29.06 |
+| keys fill (1 -> 2) | 4.13 | 8 pct | 2.91-4.61 |
+| `it_select`, 2 radix passes (2 -> 4) | 9.01 | 18 pct | 5.92-11.65 |
+| `it_compact` (4 -> 5) | 8.94 | 18 pct | 7.01-10.24 |
+| list out + release (5 -> end) | 0.67 | 1 pct | 0.64-13.63 |
+| whole node | 49.3-50.4 | | 35.5-69.7 |
+
+The four brackets close on each other, which is what makes them usable: the `1 -> 5` bracket is 22.13 against
+4.13 + 9.01 + 8.94 = 22.08, `start -> 2` is 31.31 against 27.18 + 4.13 = 31.31, and `start -> 1 + 1 -> 5 + 5 -> end`
+is 49.23 against the whole node at 49.55.
+
+So the node is **54 pct a wait for its producer**, 36 pct interior work that is structural (two radix passes each
+with four barriers and a 256-bin warp scan; one compaction with `it_scan2`'s five shuffle rounds and two barriers),
+and 1 pct writing the list. `IT_STAMP0/IT_STAMP1` are the two marks a build records, so each row above is one build.
+
+The lever this leaves is the wait, and it is the open `cnt` item of this ledger: `indexer_score`'s NCH chunk tasks
+add +1 to one counter address and the drain after the last chunk is what `indexer_topk` sits in. The counter sharding
+that would shorten it is the stashed WIP recorded in 13.ar.93, and its own blocker is unchanged: the REARM's
+last-one detection reads that counter. `IT_MASK` is kept at its default 0, and its 2 KB of shared memory is free
+because `smem_launch_bytes` takes the max over nodes and `gemm_fp8_tile` (FP8_SMEM, capped by the 227 KB ring
+budget) is far above `indexer_topk`'s 38.5 KB.
+

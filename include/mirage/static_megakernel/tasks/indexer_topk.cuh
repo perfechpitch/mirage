@@ -67,15 +67,48 @@ __host__ __device__ constexpr size_t it_cta_scratch_bytes(int tokens, int ktop,
     }                                                                          \
   }
 
+// (13.ar.95 probes) IT_NO_DRY skips this task's warm-up pass (the stand-in select) so the wait alone is
+// measured; IT_SPIN_PRE_NS delays the release (and the exit), IT_SPIN_POST_NS only the exit -- the pair
+// tests whether indexer_topk's publish or its occupancy is on the step's chain. Inert at the defaults.
+#ifndef IT_NO_DRY
+#define IT_NO_DRY 0
+#endif
+#ifndef IT_SPIN_PRE_NS
+#define IT_SPIN_PRE_NS 0
+#endif
+#ifndef IT_SPIN_POST_NS
+#define IT_SPIN_POST_NS 0
+#endif
+__device__ __forceinline__ void it_spin_ns(unsigned long long ns) {
+  unsigned long long t0, t;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+  do {
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+  } while (t - t0 < ns);
+}
 constexpr int IT_KEY_PINF = 0xFFFF; // above every bf16 key (a forced block)
 // shared memory: keys [CAP] and block keys [CAP / 8] (16-bit), then (16-B
 // aligned) the histogram (256 + 2 ints), the scan's 16 ints and the list
 // (KTOP ints)
+// (13.ar.94) IT_MASK: the compaction in one vectorized pass plus a bitmask. The two scalar passes
+// (count, then emit) read all n keys two bytes at a time. One pass over uint4 (8 keys a load) can set
+// a bit per key >= tk instead, and the emission then walks only the set bits -- about k + the ties at
+// the threshold, not n. The selection is unchanged: threads own ascending position runs, so set bits
+// in ascending order are position order, which is what the output already is.
+#ifndef IT_MASK
+#define IT_MASK 0
+#endif
+
+// one 32-bit word per 32 positions, per thread: a thread owns whole words, so no atomics
+__host__ __device__ constexpr int it_mask_words(int cap) {
+  return 256 * (((cap + 255) / 256 + 31) / 32);
+}
+
 __host__ __device__ constexpr int it_hist_off(int cap) {
   return ((cap + cap / 8) * 2 + 15) / 16 * 16;
 }
 __host__ __device__ constexpr int it_smem(int cap, int ktop) {
-  return it_hist_off(cap) + (260 + 16 + ktop) * 4;
+  return it_hist_off(cap) + (260 + 16 + ktop) * 4 + it_mask_words(cap) * 4;
 }
 __device__ __forceinline__ uint32_t it_key(uint32_t b) { // bf16 bits -> key
   return (b & 0x8000u) ? (~b & 0xFFFFu) : (b | 0x8000u);
@@ -187,7 +220,65 @@ __device__ __forceinline__ void it_compact(uint16_t const *keys,
                                            uint32_t tk,
                                            int eq,
                                            int *red,
+                                           uint32_t *mask,
                                            EMIT emit STAGE_STAMP_PARAM) {
+  if (IT_MASK && mask) {
+    // per is a multiple of 32, so a thread's run is whole words: it clears, sets and reads its own
+    int const per = ((n + 255) / 256 + 31) & ~31,
+              lo = min(n, (int)threadIdx.x * per), hi = min(n, lo + per),
+              nw = per >> 5;
+    uint32_t *const my = mask + (size_t)threadIdx.x * nw;
+    int ngt = 0, neq = 0;
+    uint4 const *const src = reinterpret_cast<uint4 const *>(keys);
+#pragma unroll 1
+    for (int w = 0; w < nw; w++) {
+      int const base = lo + (w << 5); // 32 positions: 4 uint4
+      int const qn = min(4, (hi - base + 7) >> 3);
+      uint32_t m = 0;
+#pragma unroll
+      for (int q = 0; q < 4; q++) {
+        if (q < qn) {
+          uint4 const v = src[(base >> 3) + q];
+          uint32_t const wv[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+          for (int j = 0; j < 8; j++) {
+            int const i = base + (q << 3) + j;
+            if (i < hi) {
+              uint32_t const key = (wv[j >> 1] >> (16 * (j & 1))) & 0xFFFFu;
+              bool const g = key > tk;
+              ngt += g;
+              neq += key == tk;
+              m |= (uint32_t)(g | (key == tk)) << ((q << 3) + j);
+            }
+          }
+        }
+      }
+      my[w] = m;
+    }
+    int pg, pe;
+    it_scan2(ngt, neq, pg, pe, red);
+    IT_MARK(7)
+    int o = pg + min(pe, eq), es = pe;
+#pragma unroll 1
+    for (int w = 0; w < nw; w++) {
+      uint32_t m = my[w];
+      int const base = lo + (w << 5);
+      while (m) {
+        int const b = __ffs(m) - 1;
+        m &= m - 1;
+        int const i = base + b;
+        if (keys[i] > tk) { // only >= tk is set, so the other case is the tie
+          emit(i, o++);
+        } else {
+          if (es < eq) {
+            emit(i, o++);
+          }
+          es++;
+        }
+      }
+    }
+    return;
+  }
   int const per = (n + 255) / 256, lo = min(n, (int)threadIdx.x * per),
             hi = min(n, lo + per);
   int ngt = 0, neq = 0;
@@ -227,10 +318,12 @@ __device__ __forceinline__ void indexer_topk_task(__nv_bfloat16 const *scores,
   int *const hist = reinterpret_cast<int *>(sm + it_hist_off(CAP)); // 258
   int *const red = hist + 260;                                      // 16
   int *const sel = red + 16;                                        // KTOP
+  uint32_t *const imask =
+      reinterpret_cast<uint32_t *>(sel + KTOP); // it_mask_words(CAP)
   __syncthreads(); // the shared memory may be the ring's of a GEMM before
   int *const out = idx + (size_t)t * KTOP;
 #pragma unroll 1
-  for (int pass = warm ? 1 : 0; pass < 2; pass++) {
+  for (int pass = (warm || IT_NO_DRY) ? 1 : 0; pass < 2; pass++) {
     bool const real = pass == 1;
     if (real) {
       if (tid == 0) {
@@ -269,7 +362,7 @@ __device__ __forceinline__ void indexer_topk_task(__nv_bfloat16 const *scores,
       if (real) {
         IT_MARK(4)
       }
-      it_compact(keys, n, tk, k - gt, red, [&](int i, int j) {
+      it_compact(keys, n, tk, k - gt, red, imask, [&](int i, int j) {
         if (real) {
           sel[j] = i;
         }
@@ -282,6 +375,9 @@ __device__ __forceinline__ void indexer_topk_task(__nv_bfloat16 const *scores,
 #endif
   for (int j = tid; j < KTOP; j += 256) { // the list, coalesced; -1 after
     out[j] = j < k ? sel[j] : -1;
+  }
+  if (IT_SPIN_PRE_NS) { // probe: the release (and the exit) later
+    it_spin_ns(IT_SPIN_PRE_NS);
   }
   __syncthreads();
   if (tid == 0) {
@@ -306,11 +402,14 @@ __device__ __forceinline__ void indexer_topk_task(__nv_bfloat16 const *scores,
       uint32_t tk;
       int gt;
       it_select(bkeys, nb, kb, hist, tk, gt);
-      it_compact(bkeys, nb, tk, kb - gt, red, [&](int b, int) {
+      it_compact(bkeys, nb, tk, kb - gt, red, nullptr, [&](int b, int) {
         cb[b] = bkeys[b] != IT_KEY_NINF; // a block of -inf: not reachable
       });
     }
     __syncthreads();
+  }
+  if (IT_SPIN_POST_NS) { // probe: the CTA's exit only (the release is done)
+    it_spin_ns(IT_SPIN_POST_NS);
   }
 }
 
@@ -619,7 +718,7 @@ __device__ __forceinline__ void
           uint32_t tk2;
           int gt2;
           it_select(bkeys, nb, kb, lhist, tk2, gt2);
-          it_compact(bkeys, nb, tk2, kb - gt2, lhist + 260, [&](int b, int) {
+          it_compact(bkeys, nb, tk2, kb - gt2, lhist + 260, nullptr, [&](int b, int) {
             cb[b] = bkeys[b] != IT_KEY_NINF;
           });
         }
