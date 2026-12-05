@@ -584,6 +584,11 @@ def score_chunks(heads: int, cap: int, sms: int) -> int:
     """indexer_score's tasks a token: chunks of 256 x the fewest halves that fit its tasks in one round on the SMs without a
     sparse_attn task (H < 64: a task per pair) or an indexer_topk task. TP4 at 4096 positions: 2 halves, 9 chunks, 72 tasks on
     100 SMs, instead of 136 in 2 rounds; full_r2 there: 9 chunks of 256."""
+    ov = os.environ.get("INDEXER_CHUNKS")   # (13.ar.101) measurement: force the task count a token
+    if ov:
+        # the kernel's is_ch requires NCH == ceil((cap/256) / ceil((cap/256)/NCH)); a wrong value trips its
+        # static_assert at build time, so this does not need its own check
+        return int(ov)
     ch, free = cap // 256, sms - T * max(1, heads // 16) * (1 + NC // 128 if heads < 64 else 1) - T
     n = -(-ch // -(-T * ch // free)) if free > 0 else ch
     # T > 8 (11-21): fewer free SMs a token, so larger chunks: at most 2048 positions a task (8 halves; its index K in shared

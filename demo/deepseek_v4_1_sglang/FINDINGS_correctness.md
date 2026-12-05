@@ -13535,3 +13535,38 @@ place, and each attempt was a full 40-layer paired sweep. The bracket (`IT_STAMP
 "before the release" from "after" is what settled it; running it before writing either fix would have shown the tail
 was already 13.86 with the original select in place, i.e. the same as with the fix, and no sweep was needed.
 
+
+
+### 13.ar.101 indexer_score's chunk size is not a knob: 63 is the floor and coarsening is a loss
+
+The index-layer span was attributed (13.ar.99) to `indexer_score` injecting load DURING the projection GEMM
+phase: +1057 SM us a layer against a standard layer, 980 of it this node. The plan was to cut it by making the
+chunks bigger, on the model that 63 tasks of 256 positions carry 63 x (fixed prologue) that a coarser split would
+not. **The model is wrong in a way that reverses the knob's direction.**
+
+`score_chunks` (demo.py) computes, for T = 1, `free = 148 - 1 x 2 x 1 - 1 = 145` and `n = ceil(63 / ceil(63/145))
+= 63`. So a token's positions are 63 tasks of 256, and **63 tasks do not fill 145 free SMs**. The node is parallel-
+ism-limited, not prologue-limited: every task it would need to add is a task it cannot add, because `is_ch` makes a
+chunk a whole 256-position half (`CH = ceil((cap/256) / NCH) x 256`, with `CH >= 256`), so 63 is the finest split
+there is and 63 < 145 already.
+
+Measured with `INDEXER_CHUNKS` (a new env knob in `score_chunks`, build-time checked by the kernel's
+`static_assert`, default off), 8 layers, two reps an arm, in order:
+
+| `INDEXER_CHUNKS` | step (rep 1 / rep 2) | mean |
+| --- | --- | --- |
+| 63 (default) | 608.3 / 619.0 | 613.7 us |
+| 32 | 619.6 | 619.6 us |
+| 16 | 624.6 / 613.5 | 619.1 us |
+| 7 | 632.6 / 635.4 | 634.0 us |
+
+Coarser is monotonically slower, and 32 and 16 are bit-identical (1552 of 1552), so the loss is purely lost
+parallelism: at 7 chunks seven SMs do eight times the work each. The finer direction is closed by the 256-position
+granularity, and splitting heads instead would need a cross-task reduction over the 32 heads of the score, which
+changes the summation order and so is no longer bit-exact.
+
+**So the ~8.9 us is a 63-row x 4096 GEMM's time on 63 of 148 SMs, and the chunk count cannot improve it.** The
+remaining lever on the 980 SM us is to give the node more than 63 tasks' worth of rows, i.e. T > 1, or to overlap
+it with something, neither of which is available at B = 1 inside the two-launch invariant. This closes the
+index-layer line: `indexer_topk` is closed by 13.ar.96/13.ar.100 (only its producer wait is left, 13.ar.97) and
+`indexer_score` by this entry.

@@ -37,6 +37,11 @@ import subprocess
 import sysconfig
 from typing import Dict, List, Optional
 
+# (13.ar.98) NODRY: comma-separated task names whose per-SM first-task dry pass (the warm flag) is skipped:
+# the generated loop declares `warm_{idx} = true` for them, so no task of that node runs its stand-in pass.
+# At B = 1 most nodes get one task per SM, so a dry pass never amortises. Empty by default (inert).
+NO_DRY_TASKS = frozenset(t for t in os.environ.get('NODRY', '').split(',') if t)
+
 
 # ---------------- schedule file ----------------
 def check_deadlock_free(all_tasks: List[dict], queues: List[List[int]], groups: List[List[int]] = ()) -> None:
@@ -403,7 +408,7 @@ def kernel_code(nodes: Dict[str, dict], profile: bool = False, *, name="layer_ke
     if slot_lists is not None:
         lines.insert(lines.index("// ---- the kernel ----") + 1,
                      f"__device__ __constant__ int {name}_lists[] = {{{', '.join(map(str, slot_lists))}}};")
-    lines += [f"  bool warm_{idx} = false;   // a task of node {idx} ran on this SM: its code is in the instruction cache"
+    lines += [f"  bool warm_{idx} = {'true' if node['name'] in NO_DRY_TASKS else 'false'};   // a task of node {idx} ran on this SM: its code is in the instruction cache"
               for idx, node in sorted(nodes.items(), key=lambda kv: int(kv[0])) if node["dry"]]
     lines += [
              "  for (int ti = 0; ti < static_mk::MAX_TASKS_PER_SM; ti++) {",
