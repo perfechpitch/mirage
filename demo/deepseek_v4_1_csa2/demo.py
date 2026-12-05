@@ -731,6 +731,7 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
     # budget lets the plan carry more lists for the unclustered slots (Mega attention) instead of holding the
     # whole plan at the narrowest slot's ceiling (STATIC_CLUSTER_CTAS overrides the budget for measurement).
     cluster_sms = min(sms, int(os.environ.get("STATIC_CLUSTER_CTAS", 120)))
+    a_off, a_mod = (m, sms - m) if os.environ.get("TOPK_SM_EXCL") else (n, sms - n)
     for i, tk in enumerate(tk for tk in after if tk not in hcp):
         idx, pos = tk
         if idx in cluster_nodes:
@@ -744,7 +745,10 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
                 cluster_bases[idx] = base + 8
             lists[placed_groups[key] + rank].append(tk)
         else:
-            lists[(n + i) % sms].append(tk)
+            # indexer_topk holds its own SM for the whole layer (it waits for every score chunk), so a node placed
+            # behind it waits for that hold. TOPK_SM_EXCL keeps the nodes after sparse_attn off its SMs: measured,
+            # L20s last gemm_tile was queued behind it and set the layer span at topk_end + 5 us.
+            lists[a_off + (i % a_mod)].append(tk)
     if egt and eg_wob:
         wob = next(idx for idx, name in names.items() if idx in publishers or name == "wo_b_part")
         cand = [sm for sm in range(m, sms) if any(t[0] == wob for t in lists[sm])]

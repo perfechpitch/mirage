@@ -103,6 +103,12 @@ export DSV41_XSETS_FLAG=${XSETS:+-DSTATIC_EXCHANGE_SETS=${XSETS}}
 # (943186ff19c16d, relRMS 0.03816 against golden), because the dry pass loads and stores nothing real.
 SA_DRY=${SA_DRY:-0}
 export SA_DRY
+# TOPK_SM_EXCL (13.ar.85): indexer_topk holds its own SM for a whole layer (it waits for every indexer_score
+# chunk), and the nodes after sparse_attn used to round-robin from SM n, i.e. onto that SM: L20/24/28/32/36 each
+# had their last gemm_tile queued behind it, span = topk_end + ~5 us. Keeping those nodes off its SMs measured
+# 2791.2 and 2791.5 us mean over two runs against 2899-2902, fast peak 2545 -> 2275, logits relRMS 0.03816 and
+# argmax 343/343 unchanged. 1 is the default; 0 restores the round-robin that includes it.
+export TOPK_SM_EXCL=${TOPK_SM_EXCL:-1}
 HT=${HT:-4}
 case "${EXTRA:-}" in *SA_HEAD_TASK*) HTFLAG=;; *) HTFLAG="-DSA_HEAD_TASK=${HT}";; esac
 if [ "${HT}" -lt 8 ]; then

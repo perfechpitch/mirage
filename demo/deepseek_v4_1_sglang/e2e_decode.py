@@ -301,6 +301,9 @@ if MEGA_FUSE_CHAIN or MEGA_GRAPH_SLOTS:
         "DSV41_SA_WINDOW64": "1",
         # A 2-CTA barrier cannot share the 8-CTA wo_a launch contract.
         "DSV41_SA_WINDOW64_CLUSTER": "0",
+        # (13.ar.85) indexer_topk holds its own SM for a whole layer; the nodes after sparse_attn used to
+        # round-robin onto that SM, so 5 of the 8 index layers had their last gemm_tile queued behind it.
+        "TOPK_SM_EXCL": os.environ.get("TOPK_SM_EXCL", "1"),
         # Fused FlashMLA measured 4070.9 us against the 4085.4 us baseline; 0 selects the previous attention.
         "DSV41_SA_FLASHMLA_FUSED": os.environ.get("DSV41_SA_FLASHMLA_FUSED", _ht_small),
         "DSV41_WO_A_BF16": "1",

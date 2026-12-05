@@ -12752,3 +12752,145 @@ stall: fin2 at step 20 (18147.6 us), itc1 at steps 19-20 (8634.2 / 13141.6), ic1
 the last two steps; none is mid-run. So the outlier is a property of the end of the timed loop, not of the replay, and
 the rule for reading a mean is: drop the final step (or use >= 30 reps) and compare trimmed means. With that, the
 26 runs separate cleanly into the shipped default at 2898-2908 us and each real regression at its own offset.
+
+## 13.ar.81 The index layers' span is indexer_topk's hold, and 5 of 8 had their last GEMM queued behind it
+
+Per-layer span with the last task of each attention launch, from --task-times on the shipped default:
+
+| layer | span us | last node |
+| --- | --- | --- |
+| window (30 layers) | 29.3-33.6 | hc_post_combine |
+| L2 / L8 / L14 | 46.11 / 47.78 / 48.74 | hc_post_combine |
+| L20 / L24 / L28 / L32 / L36 | 73.66 / 55.94 / 54.50 / 55.42 / 56.67 | gemm_tile |
+
+indexer_topk is one task per token, so at B=1 it is a single CTA that waits for every indexer_score chunk and
+therefore holds its SM for the whole layer: 37.98 us (L2, 63 chunks), 68.35 us (L20, 125 chunks). The planner put the
+nodes after sparse_attn on `lists[(n + i) % sms]`, which starts at SM n -- exactly the SM indexer_topk was given (SMs
+n .. m-1 are its own, one per token). So in the five layers below the topk's end is followed immediately by a 4.4-4.8 us
+gemm_tile and the span is topk_end + 5:
+
+    L20  indexer_topk 0.26 -> 68.61, then gemm_tile 68.90 -> 73.66 (the layer's end)
+    L24  indexer_topk 0.19 -> 51.39, span 55.94
+    L28  indexer_topk 0.32 -> 50.02, span 54.50
+    L32  indexer_topk 0.32 -> 50.72, span 55.42
+    L36  indexer_topk 0.22 -> 52.35, span 56.67
+
+The SM that hosts it ran exactly two tasks: indexer_topk, then that one GEMM. So the wait is not contention on the SM,
+it is a single queue entry behind a task that holds for 50-68 us.
+
+## 13.ar.82 indexer_topk's own composition: the select is 6-10 us, the wait and the compaction are the rest
+
+Two mark pairs on the same node (IT_STAMP0/IT_STAMP1, read through --task-times):
+
+| layer | busy us | wait for scores | key fill | 2 radix passes | compaction |
+| --- | --- | --- | --- | --- | --- |
+| L2 | 37.54 | 20.74 | 2.20 | 6.85 | 7.74 |
+| L8 | 37.15 | 20.03 | 2.21 | 5.92 | 7.81 |
+| L14 | 36.99 | 18.34 | 2.14 | 6.82 | 7.55 |
+| L20 | 68.93 | 27.94 | 2.70 | 11.97 | 24.22 |
+| L24/28/32/36 | ~50-52 | 26.0-28.4 | ~1.6 | 9.1-9.8 | 9.5-10.1 |
+
+So the radix select itself is 6-10 us and the compaction 7.7-10.1: a faster select has at most ~7 us a layer to win,
+which is why the atomic experiments below could not have paid even if they had worked. L20's compaction is 24.22 against
+9.47-10.11 for L24-36 at the same CAP and the same n = 31907: the extra ~14.7 us is the second radix select over the
+1/8 block keys that writes candidates_out for the Reindex layers. It runs after the release, so nothing downstream waits
+for it, but it is inside the hold that sets L20's span.
+
+## 13.ar.83 Warp-aggregated atomics in the select: 4x slower at the node, and that closes the atomics
+
+The select's hot loop is 256 threads x 63-125 iterations of a shared-memory atomicAdd into 256 bins, and the indexer's
+scores concentrate, so same-address serialisation was the hypothesis. Measured with the same marks as 13.ar.82, so the
+two patched arms are comparable to the table above:
+
+| | 2 radix passes, L2 | L20 |
+| --- | --- | --- |
+| default | 6.85 us | 11.97 us |
+| warp-aggregated (match_any + popc + ffs, 0 B extra smem) | 29.34 us | 45.54 us |
+
+It is 4x slower at the node, not just end to end (+455 us on the step, 13.ar.79). Both cross-CTA splitting and warp
+aggregation reduce same-address traffic and both lose badly, so the atomics are not the bottleneck: the loop is served
+fast enough that any added instruction per iteration costs more than the serialisation it removes. The select is closed.
+
+## 13.ar.84 The wait for the scores has a 3.65 / 11.65 us tail after the last chunk ends, and it is not the poll pause
+
+indexer_topk's wait ends at its stage mark 1; compared against indexer_score's last task end in the same layer:
+
+| layer | chunks | score's last end us | topk sees the scores us | gap |
+| --- | --- | --- | --- | --- |
+| L2 | 63 | 17.15 | 20.80 | 3.65 |
+| L20 | 125 | 16.54 | 28.19 | 11.65 |
+
+The gap scales with the chunk count (63 -> 3.65, 125 -> 11.65), which points at the release itself: every chunk ends
+with `red.release.gpu.global.add.u32` on the same word, so 125 of them serialise, and the arrival window is only 2.9 us
+wide (ends at 13.66-16.54), so the queue drains ~11 us after the last arrival.
+
+The consumer's pause is not the cause: rebuilding with `-DSTATIC_CNT_POLL_NS=0` (pure spin) moved the gap by -2.1 to
++2.1 us with no consistent sign, and moved the holds by the same noise. So it is the producer's same-address release
+serialisation, not the poll.
+
+Not fixed here, and why: sharding the counter (each chunk adds to `s_cnt + t*S + c % S`, the consumer waits for S words)
+needs the REARM path too -- it uses `atom.add.acq_rel` and its return value to decide which of the token's chunks is the
+last one and so re-arms weights_proj's parts. Sharding breaks that "last one" detection, so the change is a protocol
+change across both kernels, not a local one. Recorded with the measurement so it can be done deliberately.
+
+## 13.ar.85 Shipped: the nodes after sparse_attn no longer round-robin onto indexer_topk's SMs (-108 us, -3.7 pct)
+
+The planner's `after` placement became
+
+    a_off, a_mod = (m, sms - m) if os.environ.get("TOPK_SM_EXCL") else (n, sms - n)
+    lists[a_off + (i % a_mod)].append(tk)
+
+so with the flag the pool is SMs m .. sms-1 instead of n .. sms-1, i.e. it excludes the SMs that own indexer_topk's
+tasks. Nothing about the dependency graph changes (a task's inputs are counters, not SM positions), the launch count
+and node count are the same (80), and only which SM a node's list lands on moves.
+
+Three runs with it as the default in run_e2e40.sh and e2e_decode.py:
+
+| run | mean step | fast peak | slow peak | relRMS | argmax | nodes |
+| --- | --- | --- | --- | --- | --- | --- |
+| TOPK_SM_EXCL=1 | 2791.2 | 2266-2283 | 3273-3294 | 0.03816 | 343/343 | 80 |
+| TOPK_SM_EXCL=1 | 2791.5 | 2268-2283 | 3272-3296 | 0.03816 | 343/343 | 80 |
+| default, no flag set | 2791.6 | 2271-2283 | 3273-3293 | 0.03816 | 343/343 | 80 |
+| previous default | 2899.3-2908.5 | 2545-2561 | 3218-3236 | 0.03816 | 343/343 | 80 |
+
+The fast peak moves -270 us and the slow peak +55 us; the mean, which is the throughput number while the two branches
+alternate, moves -108 us. The logits are unchanged to the digit (relRMS 0.03816, scale 0.994483, resid 0.03776, argmax
+343/343, |l| 2001.14), so this is a schedule change with no effect on the arithmetic, as expected.
+
+The remaining ~2.7x gap between the fast and slow peak is the rank drift (13.ar.10), unchanged by this.
+
+### 13.ar.85 continued -- every layer's span fell, and the model-wide utilisation went 12.2 -> 15.4 pct
+
+The same --task-times pair, before and after the flag, per layer:
+
+| layer | span before | span after | delta | last node after |
+| --- | --- | --- | --- | --- |
+| L2 | 46.11 | 37.89 | -8.22 | indexer_topk |
+| L8 | 47.78 | 35.30 | -12.48 | indexer_topk |
+| L14 | 48.74 | 37.41 | -11.33 | sparse_attn |
+| L20 | 73.66 | 67.46 | -6.21 | indexer_topk |
+| L24 | 55.94 | 50.11 | -5.82 | indexer_topk |
+| L28 | 54.50 | 50.50 | -4.00 | indexer_topk |
+| L32 | 55.42 | 50.59 | -4.83 | indexer_topk |
+| L36 | 56.67 | 50.43 | -6.24 | indexer_topk |
+| L17 (window) | 29.98 | 23.49 | -6.50 | sparse_attn |
+| L0 (swa) | 28.45 | 28.03 | -0.42 | gemm_fp8_tile |
+
+The five layers whose last node was a gemm_tile queued behind indexer_topk now end at indexer_topk's own end, which is
+the mechanism the flag was for. The window layers moved too, because a GEMM that used to trail sparse_attn on the
+topk's SM now runs on a free one.
+
+Utilisation on the objective's basis (50.5 MB for the two swa layers), and model-wide:
+
+| | before | after |
+| --- | --- | --- |
+| L0 | 21.8 pct | 22.5 pct |
+| L13 | 19.1 pct | 22.2 pct |
+| L2 / L8 / L14 | 13.1 / 12.3 / 13.0 | 15.9 / 17.0 / 16.1 |
+| L20 | 7.5 pct | 8.0 pct |
+| whole model | 12.2 pct (1423 us of spans) | 15.4 pct (1132 us of spans) |
+
+The attention spans shed 291 us while the step shed 108: the attention and MoE launches overlap, so a span that shortens
+does not shorten the step one for one. The 80 pct target is still far away and the ~2.7 us-per-layer floor of 13.ar.71
+is unchanged; what this establishes is that the span was not at that floor -- it was carrying a 5-12 us scheduler
+artifact on 8 of 40 layers.
