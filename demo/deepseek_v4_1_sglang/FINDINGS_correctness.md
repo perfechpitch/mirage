@@ -12997,3 +12997,71 @@ the cluster, and any win would have to first pay back what HT=4 already won.
 Recorded so that the next attempt does not re-run the sweep: the knob is correct and reachable in code, but the
 configuration it needs is not the one being shipped. If the cluster merge is ever worth evaluating, it has to be as part
 of an HT=8 comparison that prices the head split's own cost, not as a flag on the current default.
+
+## 13.ar.89 `sparse_attn`'s prologue is a serial 128-row KV bring-in on every layer
+
+The task list (13.ar.87/88) closed the dequant line at "about 1 us of the task". That was measured with `SA_MARK(41)`
+inside the loop, and it is wrong about the prologue: the task's own two stamps say otherwise. `SA_MARK(0)` sits
+immediately after the window dequant and `SA_MARK(1)` immediately after the real pass's input waits, so the timing build
+already brackets the whole prologue -- no new instrumentation is needed to read it.
+
+Building with `SA_STAMP0=0 SA_STAMP1=1`, 40 layers, position 31906, HT=4 (`/tmp/mk01.json`):
+
+| task | start -> `SA_MARK(0)` | `SA_MARK(0)` -> `SA_MARK(1)` | task |
+| --- | --- | --- | --- |
+| s = 0 (the window) | 14.59 | 1.49 | 22.69 |
+| s = 1, a compressed pair | 12.05 | 1.50 | 21.15 |
+| s = 2 | 11.97 | 1.79 | 21.15 |
+| s = 3 | 11.68 | 1.73 | 21.12 |
+| s = 4 | 11.94 | 1.65 | 21.09 |
+
+(medians over 76-80 samples, one per SM.) So every `sparse_attn` task on every layer spends 12-15 us of its 21-22 us
+moving 128 KV rows into shared memory, then 1.5 us waiting, then ~7 us in the core. The 13 us that the earlier
+attribution called "fixed entry, not rows, not code in L2, not the inputs" is this bring-in.
+
+The two shapes do it differently and both are fully serial:
+
+- `s = 0`, the window: the 4-round loop reads global straight into registers, 4 rounds with a full HBM latency each
+  (measured: `/tmp/ht8A.json` `start -> SA_MARK(0)` = 12.96-13.79 us on plain layers).
+- `s > 0`, a compressed pair: `sa_stage_k<128>` issues `cp.async`, then `cp.async.wait_all` immediately, then
+  `sa_unpack_k` dequantizes into `ks`. Nothing overlaps: 75 KB in, 128 KB of shared writes, two dependent round trips.
+
+The window prefetch above the `s = 0` loop does not reach it: `SA_NO_PF_WIN=1` leaves `start -> SA_MARK(1)` at 14.02 us
+on L5 against 14.02 (mean step 3002.4 against 2833.9, so the prefetch is worth its 168 us elsewhere, just not here --
+it is issued immediately before the rounds that need it).
+
+Moving the `s = 0` dequant past the input waits (`SA_WIN_LATE`, a temporary flag) does work where it applies: L0's
+`start -> SA_MARK(10)` falls from 14.91 to 1.95 us, i.e. the same 64 KB costs 2 us once the prefetch has lead.
+It changes nothing at the step, and the reason is worth recording: **only 2 of the 40 layers are `NC == 0`** (L0, L1,
+`swa`). The schedule shows the rest as `[1, 2, 5]` with `NC = 512` (`L3 [1, 2, 5] [8, 512, 128, 64, ..., 512, 16128, 1]`),
+so their 4 compressed tasks each run the `s > 0` shape instead, and `sa_bf16k` is false for them (`H / HL = 2 <
+NC / 128 = 4`), so the pair is staged in the task rather than dequantized once per token. `SA_WIN_LATE` was reverted
+after measuring; the flag only ever reaches L0 and L1.
+
+Two corrections this forces on the earlier record:
+
+- 13.ar.87's "the dequant is ~1 us" stands only for the loop body it removed; the loop's *loads* are 12-14 us, which is
+  what `SA_WIN_UNROLL` was trying to overlap and what spilling registers cost 130 us to attempt.
+- The HT=8 window win in 13.ar.88 is L0/L1 only. L1 at HT=4 is 20.77 us and at HT=8 16.38, but L3-L39 sit at 21-24 us
+  under both (`/tmp/ht8A.json` against `/tmp/ht8B.json`: A total 1126.0 us, B total 1134.2 us). **A per-variant head
+  split has no subject**: the 4 us it would buy exists on 2 layers and is a cold-start effect, and the `s > 0` shape is
+  what the other 38 layers run. The plan to split HT by variant is withdrawn.
+
+### The span really does follow `sparse_attn`
+
+Checked on the two builds that moved it, since 13.ar.82 recorded `hc_post_combine` ending within ~0.1 us and it was not
+established which one sets the layer:
+
+| layer | HT=4 `sa` / `hc_post` / span | HT=8 `sa` / `hc_post` / span |
+| --- | --- | --- |
+| L1 | 20.77 / 12.16 / 20.77 | 16.38 / 13.06 / 17.41 |
+| L4 | 22.69 / 21.60 / 22.69 | 21.47 / 19.74 / 21.47 |
+| L5 | 22.82 / 22.94 / 22.94 | 24.54 / 21.12 / 24.54 |
+| L6 | 23.58 / 22.59 / 23.58 | 22.43 / 22.72 / 22.72 |
+
+`hc_post_combine` is a follower, not a floor: on L1 it finishes at 12.16 while `sparse_attn` runs to 20.77. The span
+tracks `sparse_attn` in every row, by up to 4.3 us on L1. So the 12 us bring-in is worth its own 12 us at the step.
+
+Next: pipeline the bring-in instead of shortening it -- `cp.async` group 0 committed, group 1 in flight, unpack group 0,
+then group 1, for both the `s > 0` stage/unpack and the `s = 0` rounds. 128 rows of 586 B is 4 chunks of 32; the
+expected shape is two round trips instead of one, and the number to beat is the 11.7-14.6 us above.
