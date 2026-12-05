@@ -12894,3 +12894,106 @@ The attention spans shed 291 us while the step shed 108: the attention and MoE l
 does not shorten the step one for one. The 80 pct target is still far away and the ~2.7 us-per-layer floor of 13.ar.71
 is unchanged; what this establishes is that the span was not at that floor -- it was carrying a 5-12 us scheduler
 artifact on 8 of 40 layers.
+#### 13.ar.86 Two measurements came back void before anything was learned: a hard-coded env override, and a run window that
+is not ours
+
+Both were found while trying to attribute the 12 us in front of a window layer's `sparse_attn` pass loop, and both are
+worth recording because each one produces a *plausible* number rather than an error.
+
+**1. `DSV41_SA_WINDOW64_CLUSTER` was unreachable from the environment.** `e2e_decode.py` set it in a dict literal as
+`"DSV41_SA_WINDOW64_CLUSTER": "0"`, so every arm of a four-way sweep (`0 1 1 0`) built the same kernel. The evidence is
+in the sweep's own log: all four arms printed the identical `sparse_attn#27': [1, 2, 1]` grid, and their means were
+2901.1 / 2902.3 / 2898.4 / 2901.7 -- a 4 us spread, which reads as "the cluster merge is neutral" and is actually "nothing
+was tested". This is the same failure mode as 13.ar.73 (a prefetch list that never changed), and the same fix: print
+what the arm actually built, not what was asked for. The line now reads
+`os.environ.get("DSV41_SA_WINDOW64_CLUSTER", "0")`.
+
+**2. An hourly job on this host owns `:00`-`:02`.** Two punch-mark runs overlapped it and read:
+
+| run | started | mean step |
+| --- | --- | --- |
+| `sa442` (44 -> 42) | 01:57:03, crossed 02:00 | 9814.9 us |
+| `sa444` (the NODEQ control) | 02:00:04, inside the window | 12381.6 us |
+| the same build outside the window | -- | 2791-2935 us |
+
+Neither run printed an error, and their dump files are well-formed; only the step time moved, by 4x. Two claims made
+from them in the working notes are retracted here: that deleting the dequant loop made the stage *longer* (that was the
+12.4 ms run), and that the `SA_WIN_NODEQ` arm was invalid because its garbage shared-memory values take `expf`'s slow
+path (that inference rested on the same run). A run takes about 130 s, so `demo/deepseek_v4_1_sglang/wait_window.sh`
+now refuses to start one that would not finish before the next `:00` and waits past `:02` instead; two void runs cost
+more than a two-minute wait.
+
+#### 13.ar.87 The window dequant rounds are about 1 us of a window task, and unrolling them to 4 costs 130 us: the loop is
+closed
+
+With the two voids excluded, the measurement of the dequant loop is a paired A/B on a *bit-identical* change: the same
+four rounds, the same `uint4` loads and the same stores, only the issue order (`SA_WIN_UNROLL`, 1 against 4). That is the
+one form of this experiment that cannot be confounded by numerics, so its result stands on its own.
+
+| `SA_WIN_UNROLL` | mean step | p10 | median |
+| --- | --- | --- | --- |
+| 1 (default, the tree's code) | 2793.3 | 2271.2 | 3276.0 |
+| 4 | 2923.5, 2921.5 | 2369.8, 2365.3 | 3439.6, 3440.6 |
+
+Four rounds in flight is **+130 us on the step and +100 us on p10, reproduced**, so the serialisation it removes is not
+worth its register pressure and code size. What the loop is worth at all is bounded by the clean arm of the deleted-loop
+test (01:47, mean 2903.1, inside the window): marks 41 -> 42 go 12.06 -> 11.07 us when the loop's body is removed, and
+the step moves about 10 us over 40 layers, i.e. **~0.25 us a layer**.
+
+The loop was also never scalar: it loads `uint4` per lane and dequantises 16 e4m3 values with `cvt.rn.f16x2.e4m3x2` plus
+`__floats2bfloat162_rn`; the only scalar byte is the per-row scale. So "vectorise it" had no room, and of the 12 us
+between marks 41 and 42 the loop accounts for about 1 us and the unroll experiment accounts for the rest being
+structural, not serial.
+
+The fine-grained marks themselves remain unreliable in this region -- marking the interval 44 -> 42 after emptying it of
+all code still reported 11.5 us on a clean run, which is the third appearance of the same instrument problem
+(13.ar.70's `SA_MARK(40)` gave 18.29 us for window against 2.16 for Full). Recorded so the next attempt does not start by
+trusting them; the A/B above is the trustworthy form and it says the lever is not here.
+
+The tree is back to the loop's original code: `SA_WIN_UNROLL` and `SA_WIN_NODEQ` were removed after the measurement, and
+only the `DSV41_SA_WINDOW64_CLUSTER` wiring fix and `wait_window.sh` remain.
+#### 13.ar.88 The DSM window cluster merge is unreachable at the shipped default, by construction: it needs `H == HL == 8`,
+which `HT=4` rules out
+
+13.ar.86 recorded that `DSV41_SA_WINDOW64_CLUSTER`'s env value was overwritten by a hard-coded `"0"` in
+`e2e_decode.py`, making an earlier four-arm sweep four copies of one build. Fixing that wiring was necessary and is in
+the tree, but re-running the sweep with the fix shows the flag is still inert, and the reason is structural rather than
+another wiring bug.
+
+The builder only builds the cluster arrangement when
+
+```python
+cluster_pair_params=(window_cluster_params
+                     if not mega_dsm and not flashmla and not ctensors and splits == 2
+                     and os.environ.get("DSV41_SA_WINDOW64_CLUSTER", "0") == "1" else None)
+```
+
+and `splits == 2` for a window layer comes from one branch only:
+
+```python
+elif not mega_dsm and T == 1 and H == HL == 8 and os.environ.get("DSV41_SA_WINDOW64", "0") == "1":
+    splits, concurrent = 2, 2
+```
+
+`HL = min(H, 16, SA_HEAD_TASK)` (`static_megakernel.py`), so with TP8's `H = 8` the condition `H == HL == 8` holds only
+at `SA_HEAD_TASK >= 8`. The shipped runner sets `HT=4`, i.e. `HL = 4`, so `H != HL`, the two-CTA window split is never
+selected, `splits` stays 1, and `cluster_pair_params` is never passed. There is no window cluster to merge because there
+is no window split.
+
+The paired sweep confirms both halves of that reading: the two arms print the identical `sparse_attn#27': [1, 2, 1]`
+grid (`splits = 1`), and their step times are indistinguishable.
+
+| `DSV41_SA_WINDOW64_CLUSTER` | mean step | p10 | grid |
+| --- | --- | --- | --- |
+| 0 | 2792.7 | 2275.2 | `[1, 2, 1]` |
+| 1 | 2796.6, 2791.1 | 2270.1, 2273.5 | `[1, 2, 1]` |
+
+So the line closes for a reason that is stronger than "neutral": **testing the cluster merge requires `HT=8`**, one task
+per head, and `HT=8` is not the configuration under study -- 13.ar.59 chose `HT=4` because it is the faster one, and
+13.ar.64 shows the dry pass (which the one-task-per-head shape amortises) is worth keeping at HT=8 and is 200 us of pure
+overhead at HT=4. Comparing a cluster-merge build against an HT=8 baseline would therefore measure the head split, not
+the cluster, and any win would have to first pay back what HT=4 already won.
+
+Recorded so that the next attempt does not re-run the sweep: the knob is correct and reachable in code, but the
+configuration it needs is not the one being shipped. If the cluster merge is ever worth evaluating, it has to be as part
+of an HT=8 comparison that prices the head split's own cost, not as a flag on the current default.

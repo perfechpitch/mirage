@@ -299,8 +299,11 @@ if MEGA_FUSE_CHAIN or MEGA_GRAPH_SLOTS:
         "STATIC_FREE_SMS_ATTN": str(sm_count - sms),
         "DSV41_SA_LOCAL_SOFTMAX": "1",
         "DSV41_SA_WINDOW64": "1",
-        # A 2-CTA barrier cannot share the 8-CTA wo_a launch contract.
-        "DSV41_SA_WINDOW64_CLUSTER": "0",
+        # A 2-CTA barrier cannot share the 8-CTA wo_a launch contract, so the cluster merge is off unless it is asked
+        # for. (13.ar.86) this used to be the literal "0", which made every DSV41_SA_WINDOW64_CLUSTER=1 arm the same
+        # build as its control -- the same failure mode as 13.ar.73. (13.ar.88) even wired, the flag is inert at this
+        # HT: the builder's two-CTA window split needs H == HL == 8, i.e. SA_HEAD_TASK >= 8, and HT=4 gives HL=4.
+        "DSV41_SA_WINDOW64_CLUSTER": os.environ.get("DSV41_SA_WINDOW64_CLUSTER", "0"),
         # (13.ar.85) indexer_topk holds its own SM for a whole layer; the nodes after sparse_attn used to
         # round-robin onto that SM, so 5 of the 8 index layers had their last gemm_tile queued behind it.
         "TOPK_SM_EXCL": os.environ.get("TOPK_SM_EXCL", "1"),
