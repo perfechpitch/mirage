@@ -13216,3 +13216,65 @@ in 13.ar.90 (2301.9/2303.8 against 2322.4/2326.5). Part of that sum is L20, whos
 Two levers, two different nodes, both measured: shortening a node that is not the last one moves work rather than
 removing it. The next experiment has to name the node that is last on the layer and move that one, or overlap the chain.
 
+## 13.ar.93 top-k: the atomics are not the cost, and the multi-CTA path hangs at 40 layers
+
+The open question was whether `indexer_topk`'s select and compaction can be made cheaper for B=1. Three things were
+measured; all three close rather than open a lever, and one of them was already closed in this ledger.
+
+**The tree was not clean, and that has to be recorded first.** Two builds failed with
+`AssertionError: more than 16 counter lines` -- including a run with no flags at all -- and the reason was an
+uncommitted change in the working tree (`IS_REL_SHARDS = 8`, `counters=T * IS_REL_STRIDE` on `indexer_score`,
+`cnt_wait_sum` in `runtime.cuh`), the counter sharding this ledger lists as an open item. It multiplies the counter
+lines by 256, so it cannot build. It was stashed, not deleted (`git stash list`: "wip: indexer_score counter
+sharding"). Every measurement below is on the clean tree.
+
+**Warp-aggregated atomics (`IT_AGG`) are 2x worse.** 15953 keys over 256 threads is ~62 `atomicAdd` per thread into
+256 shared bins; `__match_any_sync` groups the lanes on one bin and the leader adds the popcount. The histogram is a
+sum of counts, so the result is bit-identical (1552 dumped tensors, 0 differ). Paired on the node itself, 40 layers:
+
+| arm | `IT_AGG` | `indexer_topk` duration | mean step | p10 |
+| --- | --- | --- | --- | --- |
+| 1 | 0 | 57.92 | 2885.6 | 2361.2 |
+| 2 | 1 | **121.46** | 3334.2 | 2818.0 |
+| 3 | 1 | **121.14** | 3336.9 | 2814.0 |
+
+`__match_any_sync` is a multi-cycle cross-lane operation and the bins within a warp are mostly distinct, so it pays
+that cost for almost no reduction. This is the same result as the `atomics` line already closed in this ledger
+("warp-aggregated is 4x slower at the node, 6.85 -> 29.34 us"). **Repeating a cancelled experiment is the mistake
+here**, not the measurement: the ledger said it first.
+
+**The multi-CTA path runs at 8 layers and deadlocks at 40.** `IT_CTAS=4` (grid `(T, 4, 1)`, per-CTA histograms in a
+global scratch, `concurrent_along_axis`) builds and completes at 8 layers -- 628.8 us median -- but it is not the same
+computation. Compared against the pristine 8-layer build:
+
+| layer | tensors differing |
+| --- | --- |
+| L0 | 0 of 104 |
+| L1 | 0 of 88 |
+| **L2** | **24 of 144** |
+| L3 | 88 of 88 |
+
+The divergence starts at L2, the first layer with a compressed cache, and then cascades. The selection's tie-break is
+"among the scores equal to the K-th, the lowest positions", and with 15953 bf16 scores the value at rank 512 has
+duplicates, so a per-CTA merge that orders by CTA rather than by position picks a different set -- a different but
+equally valid top-k, and therefore a different `compress_idx`, which is a numeric change and not a free one.
+
+At 40 layers the same build does not finish: the NCCL watchdog fired at 7 min 30 s
+(`failure detected by watchdog at work sequence id: 4`, every rank, `SIGABRT`). The path's own comment says the CTAs
+must be co-located "so dry barrier joins"; at 40 layers the extra CTAs are not guaranteed residency, so the join
+cannot complete. It is a deadlock, not a slow path.
+
+So the three cost centres of the node, and where each stands:
+
+| bracket | us | status |
+| --- | --- | --- |
+| wait for `indexer_score` | 20.7-28 | the only remaining lever; it is producer-bound, and the counter sharding that targets it is the stashed WIP |
+| key fill | 2.2 | - |
+| 2 x radix select | 6.9-12.0 | atomics are not the cost (measured twice now); a faster select is not available from this shape |
+| compaction | 7.7-24.2 | 2 passes plus a block scan, inherent to position-ordered output |
+
+The node's whole duration at 40 layers is 48.69 us median (8 samples, the layers with a compressed cache), against a
+span of 36.0-36.8 on those layers: **most of the node is already hidden behind `sparse_attn`**, which is why the
+headroom on L2/L8/L14/L20/L24/L28/L32/L36 is 3.17 us on L2 and 0.19 on L14 rather than the 16.67 the median over the
+eight suggests. L20's 17.54 and L36's 17.54 are the real ones.
+
