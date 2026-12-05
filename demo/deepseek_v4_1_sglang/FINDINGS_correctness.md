@@ -13495,3 +13495,43 @@ In flight when this was written: arm 5 (a closing baseline for the same window) 
 one stage per arm with the header's existing stamps -- 1 -> 2 the fill, 2 -> 4 the two select passes, 4 -> 5 the
 compaction. 13.ar.100 records them.
 
+### 13.ar.100 L20's 14 us candidate-block tail is not its select: skipping the select and the bkeys fill is a loss
+
+13.ar.97's open item was "L20's compaction is 24.22 us against 9.47-10.11 for the same CAP/n on L24-36; the ~14.7 us is
+the second radix select writing candidates_out". The tag path was decomposed and rebuilt three ways. **The
+attribution was wrong.**
+
+What the code does when `CSRC` is on (L20 only): per 8 positions take the block's max key into `bkeys`, then
+`it_select(bkeys, nb, kb)` with `nb = (n + 7) / 8 = 1995` and `kb = min(TOPB, nb) = min(2048, 1995) = 1995`. So
+`kb == nb`: **every block is selected**, the threshold is the minimum, the compaction emits all 1995 of them, and the
+only thing either computes is `bkeys[b] != IT_KEY_NINF`. Measured per phase (`start -> 1 -> 5 -> end`), the tail
+(5 -> end, i.e. after the release) is 13.86 us on L20 against 0.67-0.70 on L2/L8/L14/L24/L28/L32/L36, and it is a
+single-CTA task on the layer's last SM, so it sets the span.
+
+Two fixes were built and both are bit-exact (1552 of 1552 dumped tensors at 8 layers, and the 40-layer `cmp_logits`
+gate is 0.03816 / 343 of 343 on every arm):
+
+1. `IT_CSRC_FAST` with the select skipped: compute `cb[b] = bkeys[b] != IT_KEY_NINF` directly. Tail unchanged
+   (13.92); node 29.30 against 28.43.
+2. `IT_CSRC_FAST` with `bkeys` gone entirely -- the mask read from `keys` (a block is selected unless all 8 of its
+   keys are -inf, and the last block keeps its pin), so no 4 KB array, no clear, no two barriers. Tail unchanged
+   (13.79-14.02); node 28.67-28.74 against 28.86-28.93.
+
+Paired `0 1 1 0` at 40 layers, `IT_CSRC_FAST` 0 first:
+
+| arm | `IT_CSRC_FAST` | median step | mean step | p10 | L20 tail max |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 0 | 3286.0 | 2768.1 | 2205.6 | 12.70 |
+| 2 | 1 | 3279.8 | 2766.8 | 2201.7 | 14.02 |
+| 3 | 1 | 3286.3 | (3725.4: the tracked stall) | 2207.6 | 13.79 |
+| 4 | 0 | 3282.0 | 2766.4 | 2205.8 | 12.70 |
+
+The on arms are not faster and the tail is not shorter, so **L20's 14 us is not in the candidate-block selection, not
+in the bkeys fill, and not in the degenerate select's cost**. Deleting the whole block is a loss, which is the useful
+part of the result: whatever the 14 us is, it survives with none of that code present. `IT_CSRC_FAST` ships at 0.
+
+**What the measurement discipline cost here.** Two of the three tags I tried were later shown to be in the wrong
+place, and each attempt was a full 40-layer paired sweep. The bracket (`IT_STAMP0=1 IT_STAMP1=5`) that separates
+"before the release" from "after" is what settled it; running it before writing either fix would have shown the tail
+was already 13.86 with the original select in place, i.e. the same as with the fix, and no sweep was needed.
+

@@ -67,6 +67,14 @@ __host__ __device__ constexpr size_t it_cta_scratch_bytes(int tokens, int ktop,
     }                                                                          \
   }
 
+// (13.ar.99) IT_CSRC_FAST: when TOPB >= nb the candidate blocks' select is a no-op -- every block is selected, so
+// the threshold is the minimum and the compaction emits all of them, and the only thing either computes is
+// `bkeys[b] != IT_KEY_NINF`. At n = 15953, nb = 1995 and TOPB = 2048, so that is always the case here. 0 restores
+// the select for a paired measurement.
+#ifndef IT_CSRC_FAST
+#define IT_CSRC_FAST 0
+#endif
+
 // (13.ar.96) IT_DRY_N: with the warm-up pass kept, bound it. Its only job is to execute every loop body
 // once, so IT_DRY_N runs it on the first IT_DRY_N keys, never below k so the select is still a valid k-th
 // largest. Measured at 2048: 9.2 us on the node for 0.7 us of the 4.46 it could recover, so keeping it is
@@ -474,7 +482,21 @@ __device__ __forceinline__ void indexer_topk_task(__nv_bfloat16 const *scores,
       cb[b] = 0;
     }
     __syncthreads();
-    if (kb > 0) {
+    if (kb >= nb && IT_CSRC_FAST) {
+      // (13.ar.99/100) kb == nb: every block is selected, so the threshold is the minimum and the compaction
+      // emits all nb of them. The only thing either computes is `bkeys[b] != IT_KEY_NINF`, and bkeys is only the
+      // per-block minimum with the last block pinned -- so read `keys` directly and skip the bkeys array, the
+      // clear, and both barriers. Skipping the select alone left the tail at 13.9 us: it was in the bkeys fill.
+      // Same predicate, same bytes: a block is selected unless all 8 of its keys are -inf, and the last block's
+      // pin (PINF) makes it selected, which IT_KEY_PINF != IT_KEY_NINF already says.
+      for (int b = tid; b < nb; b += 256) {
+        uint32_t m = 0;
+        for (int i = 8 * b; i < min(8 * b + 8, n); i++) {
+          m = max(m, (uint32_t)keys[i]);
+        }
+        cb[b] = b == (n - 1) / 8 || m != IT_KEY_NINF; // the last block keeps its pin
+      }
+    } else if (kb > 0) {
       uint32_t tk;
       int gt;
       it_select(bkeys, nb, kb, hist, tk, gt);
